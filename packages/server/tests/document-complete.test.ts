@@ -77,6 +77,11 @@ import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { cascadeDeleteUser } from '../src/utils/cascadeDelete.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
 import { authHeader, createTestUser, getCsrf, type TestUser } from './helpers.js';
+import {
+  UNKNOWN_OUTCOMES,
+  invalidateNextInsert,
+  loseNextInsertReply,
+} from './support/documentWrites.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 
 const BYTES_PER_MB = 1024 * 1024;
@@ -1573,13 +1578,13 @@ describe('POST /documents/uploads/:id/complete', () => {
       expect(await Document.countDocuments({})).toBe(0);
     });
 
-    it('deletes the stored object when the document row cannot be written', async () => {
+    it('deletes the stored object when the document row is refused before it is sent', async () => {
       const seeded = await seedTransfer(user);
-      vi.spyOn(Document, 'create').mockRejectedValueOnce(new Error('write concern failed'));
+      invalidateNextInsert();
 
       const res = await complete(user, seeded.id);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
       expect(await Document.countDocuments({})).toBe(0);
       // Not left for the hourly collector: until it ran, the user would be charged
       // bucket space for a document they cannot see, let alone remove.
@@ -1588,6 +1593,56 @@ describe('POST /documents/uploads/:id/complete', () => {
       expect(
         await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
       ).toBe(0);
+    });
+
+    it('keeps the stored object when the row was written but its replication was not confirmed', async () => {
+      // A write-concern error does not undo what the primary applied: the row is
+      // there, holding the only wrapped key, and these are its only bytes.
+      const seeded = await seedTransfer(user);
+      const [, writeConcernError] = UNKNOWN_OUTCOMES.find(
+        ([name]) => name === 'MongoWriteConcernError',
+      )!;
+      loseNextInsertReply(writeConcernError());
+
+      const res = await complete(user, seeded.id);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(await Document.countDocuments({ _id: seeded.id })).toBe(1);
+      expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+      expect(
+        await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
+      ).toBe(0);
+    });
+
+    it('looks for the committed row on the primary at each of the three places it asks', async () => {
+      // A replica that has not caught up answers "no such document" for one that was
+      // just committed: the retry of a lost reply would then be told its upload does
+      // not exist, and a duplicate insert would be reported as a failure.
+      const reads = recordReads();
+      const documentReads = (): (string | undefined)[] =>
+        reads
+          .splice(0)
+          .filter((read) => read.model === 'Document' && read.op === 'findOne')
+          .map((read) => read.readPreference);
+      const seeded = await seedTransfer(user);
+
+      expect((await complete(user, seeded.id)).status).toBe(201);
+      expect(documentReads(), 'under the upload lock').toEqual(['primary']);
+
+      const lockName = documentCompleteLockName(user.id, seeded.id);
+      const held = await acquireJobLock(lockName, 60_000);
+      expect((await complete(user, seeded.id)).status).toBe(201);
+      expect(documentReads(), 'while another completion holds the lock').toEqual(['primary']);
+      await releaseJobLock(lockName, held!);
+
+      const raced = await seedTransfer(user);
+      const create = Document.create.bind(Document) as unknown as (doc: never) => Promise<unknown>;
+      vi.spyOn(Document, 'create').mockImplementationOnce((async (doc: never) => {
+        await create(doc);
+        return create(doc);
+      }) as never);
+      expect((await complete(user, raced.id)).status).toBe(201);
+      expect(documentReads(), 'after a duplicate insert').toEqual(['primary', 'primary']);
     });
   });
 });

@@ -30,7 +30,7 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import {
@@ -64,6 +64,7 @@ vi.mock('../src/services/storage/index.js', async (importOriginal) => {
 
 import app from '../src/app.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
+import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { Document } from '../src/models/Document.js';
 import { JobLock } from '../src/models/JobLock.js';
 import { acquireJobLock, releaseJobLock } from '../src/utils/jobLock.js';
@@ -74,6 +75,13 @@ import { partUploadSemaphore } from '../src/utils/partSemaphore.js';
 import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
 import { authHeader, createTestUser, getCsrf, type TestUser } from './helpers.js';
+import {
+  UNKNOWN_OUTCOMES,
+  failNextInsertBeforeItLands,
+  onNextInsert,
+} from './support/documentWrites.js';
+import { gate, untilParked } from './support/parking.js';
+import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 
 /** The wrapped-DEK and framing columns a staging row carries. Opaque here. */
 const FRAMING = {
@@ -606,120 +614,6 @@ describe('refusing a part', () => {
     expect(await stateOf(seeded)).toEqual(UNTOUCHED);
   });
 
-  /**
-   * A single-segment part whose staging row disappears while `putObject` runs:
-   * `before` runs inside the storage call, AFTER the row lookup and BEFORE the
-   * object is written, which is exactly where a cancel's claim-then-delete lands.
-   */
-  async function partWhoseRowVanishes(
-    before: (seeded: Seeded) => Promise<void>,
-  ): Promise<{ seeded: Seeded; res: request.Response }> {
-    const seeded = await seedUpload(user, {
-      chunks: 1,
-      finalPlaintextBytes: 1024 - DOCUMENT_TAG_BYTES,
-    });
-    const base = storageRef.current!;
-    storageRef.current = {
-      ...base,
-      putObject: async (key: string, body: Uint8Array) => {
-        await DocumentUpload.deleteOne({ _id: seeded.id });
-        await before(seeded);
-        await base.putObject(key, body);
-      },
-    };
-    const res = await putPart(user, seeded.id, 1, { body: pattern(1024) });
-    storageRef.current = base;
-    return { seeded, res };
-  }
-
-  it('does not resurrect a staging row that disappeared while the part was being stored', async () => {
-    // A real race: the row's TTL fires, or the caller cancels from another tab,
-    // between the lookup and the ledger write. The update must not upsert — a
-    // recreated row would hold quota nothing can release and would be listed as a
-    // transfer that can never complete.
-    const { seeded, res } = await partWhoseRowVanishes(async () => undefined);
-
-    expect(res.status, JSON.stringify(res.body)).toBe(404);
-    expect(res.body.message).toBe('Upload not found');
-    expect(await DocumentUpload.findById(seeded.id).lean()).toBeNull();
-    expect(await DocumentUpload.countDocuments({ userId: user.id })).toBe(0);
-  });
-
-  it('deletes the object a single-segment part stored after its row was gone, when no document owns it', async () => {
-    // A cancel claims the row and deletes the object while this part is still
-    // inside `putObject`; the part then writes the object again. Left alone, those
-    // bytes sat in the bucket for the orphan sweep's 25 hours, charged to nobody.
-    const { seeded, res } = await partWhoseRowVanishes(async () => undefined);
-
-    expect(res.status, JSON.stringify(res.body)).toBe(404);
-    expect(storageRef.current!.storedKeys()).not.toContain(seeded.objectKey);
-    expect(storageRef.current!.storedKeys()).toEqual([]);
-    // The completion lock it took to decide is handed back.
-    expect(
-      await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
-    ).toBe(0);
-  });
-
-  it('still answers 404, and releases the lock, when deleting that object fails', async () => {
-    // Best-effort, like every delete that follows a vanished row: nothing is left
-    // to retry against, so the failure is logged, the object is left for the
-    // collector's orphan sweep, and the lock the decision was made under is
-    // handed back rather than held until its TTL.
-    const deletes: string[] = [];
-    const { seeded, res } = await partWhoseRowVanishes(async () => {
-      storageRef.current!.deleteObject = async (key: string) => {
-        deletes.push(key);
-        throw new Error('storage engine unavailable');
-      };
-    });
-
-    expect(res.status, JSON.stringify(res.body)).toBe(404);
-    expect(res.body.message).toBe('Upload not found');
-    expect(deletes).toEqual([seeded.objectKey]);
-    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
-    expect(
-      await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
-    ).toBe(0);
-  });
-
-  it('keeps that object when a document already names it, in any state', async () => {
-    // A completion claims the row the same way and commits a `documents` row naming
-    // this very key. A TRASHED, purge-pending document still owns its object: the
-    // purge deletes it, and deleting it here would leave a row that never opens.
-    const { seeded, res } = await partWhoseRowVanishes(async (s) => {
-      await Document.collection.insertOne({
-        _id: new mongoose.Types.ObjectId(s.id),
-        userId: new mongoose.Types.ObjectId(user.id),
-        objectKey: s.objectKey,
-        deletedAt: new Date(),
-        purgePending: true,
-      });
-    });
-
-    expect(res.status, JSON.stringify(res.body)).toBe(404);
-    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
-    expect(await Document.countDocuments({ objectKey: seeded.objectKey })).toBe(1);
-  });
-
-  it('keeps that object while a completion of the upload holds its lock', async () => {
-    // A completion between its claim and its insert holds this lock, and no
-    // document exists yet. Deleting then would destroy the bytes it is committing,
-    // so the part leaves them; if that completion fails, it deletes them itself.
-    let lockId: string | null = null;
-    const { seeded, res } = await partWhoseRowVanishes(async (s) => {
-      lockId = await acquireJobLock(documentCompleteLockName(user.id, s.id), 60_000);
-    });
-
-    expect(lockId).not.toBeNull();
-    expect(res.status, JSON.stringify(res.body)).toBe(404);
-    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
-    // The part did not take over, or release, a lock it never held.
-    expect(
-      await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
-    ).toBe(1);
-    await releaseJobLock(documentCompleteLockName(user.id, seeded.id), lockId!);
-  });
-
   it('refuses a body whose length disagrees with its declared Content-Length', async () => {
     // Node's own HTTP parser makes this unreachable over the wire — measured, both
     // ways: a body shorter than `Content-Length` and a body longer than it are each
@@ -753,6 +647,292 @@ describe('refusing a part', () => {
     expect(String((next.mock.calls[0]![0] as Error).message)).toMatch(/delivered/i);
     expect(res.json).not.toHaveBeenCalled();
     expect(await stateOf(seeded)).toEqual(UNTOUCHED);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A part that outlives its staging row
+// ---------------------------------------------------------------------------
+
+describe('a single-segment part whose staging row disappears while its bytes are being stored', () => {
+  const BODY = pattern(1024, 4);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const seedSingle = (): Promise<Seeded> =>
+    seedUpload(user, { chunks: 1, finalPlaintextBytes: BODY.length - DOCUMENT_TAG_BYTES });
+
+  /**
+   * Sends the transfer's one part and parks it INSIDE `putObject`: past its row
+   * lookup, its bytes not stored yet. `finish` stores them and returns the answer.
+   */
+  async function holdPart(seeded: Seeded): Promise<{ finish: () => Promise<request.Response> }> {
+    const parked = gate();
+    const released = gate();
+    const engine = storageRef.current!;
+    const store = engine.putObject.bind(engine);
+    vi.spyOn(engine, 'putObject').mockImplementationOnce(async (key: string, body: Uint8Array) => {
+      parked.open();
+      await released.opened;
+      await store(key, body);
+    });
+    const response = putPart(user, seeded.id, 1, { body: BODY });
+    await untilParked(parked.opened, response, 'part');
+    return {
+      finish: () => {
+        released.open();
+        return response;
+      },
+    };
+  }
+
+  /** One authenticated request to the upload itself, with a real CSRF pair. */
+  async function send(
+    method: 'delete' | 'post',
+    path: string,
+    body: Record<string, unknown> = {},
+  ): Promise<request.Response> {
+    const agent = request.agent(app);
+    const pair = await getCsrf(agent);
+    return agent[method](path)
+      .set('Authorization', authHeader(user.accessToken))
+      .set('Cookie', pair.cookie)
+      .set('x-csrf-token', pair.token)
+      .send(body);
+  }
+
+  async function cancel(seeded: Seeded): Promise<void> {
+    const res = await send('delete', `/api/v1/documents/uploads/${seeded.id}`);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  }
+
+  const complete = (seeded: Seeded): Promise<request.Response> =>
+    send('post', `/api/v1/documents/uploads/${seeded.id}/complete`, {
+      encryptedMeta: 'document-metadata-ciphertext',
+      metaIv: 'meta-iv',
+      metaTag: 'meta-tag',
+      encryptedDek: 'completion-dek-ciphertext',
+      dekIv: 'completion-dek-iv',
+      dekTag: 'completion-dek-tag',
+      vaultKeyVersion: 0,
+    });
+
+  async function expectDownloads(seeded: Seeded): Promise<void> {
+    const segment = await request(app)
+      .get(`/api/v1/documents/${seeded.id}/segments/0`)
+      .set('Authorization', authHeader(user.accessToken));
+    expect(segment.status, JSON.stringify(segment.body)).toBe(200);
+    expect((segment.body as Buffer).equals(BODY)).toBe(true);
+  }
+
+  const locksHeld = (seeded: Seeded): Promise<number> =>
+    JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) });
+
+  function expectGone(res: request.Response): void {
+    expect(res.status, JSON.stringify(res.body)).toBe(404);
+    expect(res.body.message).toBe('Upload not found');
+  }
+
+  it('does not resurrect the staging row', async () => {
+    // A real race: the row's TTL fires, or the caller cancels from another tab,
+    // between the lookup and the ledger write. The update must not upsert — a
+    // recreated row would hold quota nothing can release and would be listed as a
+    // transfer that can never complete.
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await DocumentUpload.deleteOne({ _id: seeded.id });
+
+    expectGone(await part.finish());
+
+    expect(await DocumentUpload.findById(seeded.id).lean()).toBeNull();
+    expect(await DocumentUpload.countDocuments({ userId: user.id })).toBe(0);
+  });
+
+  it('deletes what it stored once the owner has cancelled the transfer', async () => {
+    // The cancel deletes the object while this part is still inside `putObject`; the
+    // part then writes it again. Left alone, those bytes sat in the bucket for the
+    // orphan sweep's 25 hours, charged to nobody.
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await cancel(seeded);
+
+    expectGone(await part.finish());
+
+    expect(storageRef.current!.storedKeys()).toEqual([]);
+    expect(await Document.countDocuments({})).toBe(0);
+    // The completion lock it took to decide is handed back.
+    expect(await locksHeld(seeded)).toBe(0);
+  });
+
+  it('leaves the object, and the upload lock, alone when the row is gone and nothing says why', async () => {
+    // A TTL, a cancel whose record was not written, or a completion that claimed the
+    // row: from here they look the same, and one of them owns these bytes.
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await DocumentUpload.deleteOne({ _id: seeded.id });
+    const remove = vi.spyOn(storageRef.current!, 'deleteObject');
+    const lock = vi.spyOn(JobLock, 'findOneAndUpdate');
+
+    expectGone(await part.finish());
+
+    expect(remove).not.toHaveBeenCalled();
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    // Taking it would answer a completion being retried right now with a conflict.
+    expect(lock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the bytes of a completion that failed while its insert was still running', async () => {
+    // The completion took the staging row, lost its connection to the database and
+    // released its lock; its insert has not landed yet. No row, no lock, no staging
+    // row: everything the part can see says "nobody's", and it is somebody's.
+    const seeded = await seedSingle();
+    expect((await putPart(user, seeded.id, 1, { body: BODY })).status).toBe(200);
+    const part = await holdPart(seeded);
+    const [, networkTimeout] = UNKNOWN_OUTCOMES[0]!;
+    const land = failNextInsertBeforeItLands(networkTimeout());
+    expect((await complete(seeded)).status).toBe(500);
+    expect(await locksHeld(seeded), 'the completion must have let go').toBe(0);
+
+    expectGone(await part.finish());
+
+    expect(await Document.countDocuments({}), 'the insert landed too early').toBe(0);
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+
+    await land();
+    const retried = await complete(seeded);
+    expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+    expect((retried.body.data as { _id: string })._id).toBe(seeded.id);
+    await expectDownloads(seeded);
+  });
+
+  it('keeps the bytes of a completion that outlived its own lock', async () => {
+    const seeded = await seedSingle();
+    expect((await putPart(user, seeded.id, 1, { body: BODY })).status).toBe(200);
+    const part = await holdPart(seeded);
+    const inserting = gate();
+    const resume = gate();
+    onNextInsert(async (doc, insert) => {
+      inserting.open();
+      await resume.opened;
+      return insert(doc);
+    });
+    const completion = complete(seeded);
+    await untilParked(inserting.opened, completion, 'completion');
+    // Its two minutes are up: anyone may now take the lock it still believes it holds.
+    const lapsed = await JobLock.updateOne(
+      { jobName: documentCompleteLockName(user.id, seeded.id) },
+      { $set: { expiresAt: new Date(Date.now() - 1) } },
+    );
+    expect(lapsed.modifiedCount).toBe(1);
+
+    expectGone(await part.finish());
+    resume.open();
+
+    expect((await completion).status).toBe(201);
+    await expectDownloads(seeded);
+  });
+
+  it.each([
+    ['one that has expired', { expiresAt: () => new Date(Date.now() - 1000) }],
+    ["another account's", { userId: () => new mongoose.Types.ObjectId() }],
+    ['one naming another object', { objectKey: () => 'u/somebody/d/something-else' }],
+    ["another upload's", { _id: () => new mongoose.Types.ObjectId() }],
+  ])('does not take %s for the proof of a cancel', async (_which, wrong) => {
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await DocumentUpload.deleteOne({ _id: seeded.id });
+    // Correct in every field but one, so that field alone is what refuses it.
+    await DocumentUploadAbort.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(seeded.id),
+      userId: new mongoose.Types.ObjectId(user.id),
+      objectKey: seeded.objectKey,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      ...Object.fromEntries(Object.entries(wrong).map(([field, value]) => [field, value()])),
+    });
+
+    expectGone(await part.finish());
+
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+  });
+
+  it('asks the primary for the proof, and leaves the object when it cannot be read', async () => {
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await cancel(seeded);
+    const reads = recordReads();
+    const exec = vi.mocked(mongoose.Query.prototype.exec);
+    const recording = exec.getMockImplementation()!;
+    exec.mockImplementation(function (this: mongoose.Query<unknown, unknown>) {
+      const run = recording.call(this);
+      if (this.model !== DocumentUploadAbort) return run;
+      return run.then(() => {
+        throw new Error('the database is restarting');
+      });
+    } as never);
+
+    expectGone(await part.finish());
+
+    expectReadFromPrimary(reads, 'DocumentUploadAbort', 'expiresAt');
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    expect(await locksHeld(seeded)).toBe(0);
+  });
+
+  it('still answers 404, and releases the lock, when deleting that object fails', async () => {
+    // Best-effort, like every delete that follows a vanished row: nothing is left
+    // to retry against, so the failure is logged, the object is left for the
+    // collector's orphan sweep, and the lock the decision was made under is
+    // handed back rather than held until its TTL.
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await cancel(seeded);
+    const remove = vi
+      .spyOn(storageRef.current!, 'deleteObject')
+      .mockRejectedValueOnce(new Error('storage engine unavailable'));
+
+    expectGone(await part.finish());
+
+    expect(remove).toHaveBeenCalledExactlyOnceWith(seeded.objectKey);
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    expect(await locksHeld(seeded)).toBe(0);
+  });
+
+  it('keeps that object when a document names it, in any state, whatever the proof says', async () => {
+    // The second guard, for a proof that should be impossible beside a document. A
+    // TRASHED, purge-pending document still owns its object: the purge deletes it,
+    // and deleting it here would leave a row that never opens.
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await cancel(seeded);
+    await Document.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(seeded.id),
+      userId: new mongoose.Types.ObjectId(user.id),
+      objectKey: seeded.objectKey,
+      deletedAt: new Date(),
+      purgePending: true,
+    });
+
+    expectGone(await part.finish());
+
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    expect(await Document.countDocuments({ objectKey: seeded.objectKey })).toBe(1);
+  });
+
+  it('keeps that object while a completion of the upload holds its lock, whatever the proof says', async () => {
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await cancel(seeded);
+    const lockName = documentCompleteLockName(user.id, seeded.id);
+    const lockId = await acquireJobLock(lockName, 60_000);
+    expect(lockId).not.toBeNull();
+
+    expectGone(await part.finish());
+
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    // The part did not take over, or release, a lock it never held.
+    expect(await locksHeld(seeded)).toBe(1);
+    await releaseJobLock(lockName, lockId!);
   });
 });
 

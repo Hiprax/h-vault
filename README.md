@@ -1757,9 +1757,10 @@ h-vault/
 │   │   │   ├── middleware/      #   JWT auth, validation, CSRF, rate limiting (+ its Mongo store),
 │   │   │   │                    #   body sanitising, upload and 30 MB request admission
 │   │   │   ├── models/          #   User, VaultItem, Folder, Document, DocumentUpload,
-│   │   │   │                    #   RefreshToken, TrustedDevice, AuditLog, BackupLog,
-│   │   │   │                    #   JobLock, Migration, PwnedRangeCache, UpdateCheckState,
-│   │   │   │                    #   Invitation, Challenge, DeviceProof
+│   │   │   │                    #   DocumentUploadAbort, RefreshToken, TrustedDevice,
+│   │   │   │                    #   AuditLog, BackupLog, JobLock, Migration,
+│   │   │   │                    #   PwnedRangeCache, UpdateCheckState, Invitation,
+│   │   │   │                    #   Challenge, DeviceProof
 │   │   │   ├── routes/          #   Express routers
 │   │   │   ├── services/        #   auditService
 │   │   │   ├── jobs/            #   backup scheduler, token cleanup, trash purge, document GC, release check,

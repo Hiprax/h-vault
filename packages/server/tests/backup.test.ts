@@ -7,6 +7,7 @@ import { User } from '../src/models/User.js';
 import { VaultItem } from '../src/models/VaultItem.js';
 import { JobLock } from '../src/models/JobLock.js';
 import { Document } from '../src/models/Document.js';
+import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { DOCUMENT_PLAINTEXT_CHUNK_BYTES, DOCUMENT_TAG_BYTES } from '@hvault/shared';
 import {
@@ -409,6 +410,21 @@ describe('Backup routes', () => {
       expect(serialized).not.toContain('encryptedDek');
       expect(serialized).not.toContain('objectKey');
       expect(serialized).not.toContain('noncePrefix');
+    });
+
+    it('carries nothing of an upload the account cancelled', async () => {
+      const uploadId = new Types.ObjectId();
+      await DocumentUploadAbort.create({
+        _id: uploadId,
+        userId: user.id,
+        objectKey: buildObjectKey(user.id, uploadId.toHexString()),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      });
+
+      const payload = await downloadPayload();
+
+      expect(JSON.stringify(payload)).not.toContain(uploadId.toHexString());
+      expect(payload.documentSummary).toEqual({ count: 0, totalBytes: 0 });
     });
 
     it('counts only active documents, so a trashed one is not reported as missing from the backup', async () => {

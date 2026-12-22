@@ -27,6 +27,7 @@ import { Migration } from '../src/models/Migration.js';
 import { PwnedRangeCache } from '../src/models/PwnedRangeCache.js';
 import { Document } from '../src/models/Document.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
+import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { UpdateCheckState } from '../src/models/UpdateCheckState.js';
 
 export const indexedModels = [
@@ -45,5 +46,6 @@ export const indexedModels = [
   { name: 'PwnedRangeCache', model: PwnedRangeCache },
   { name: 'Document', model: Document },
   { name: 'DocumentUpload', model: DocumentUpload },
+  { name: 'DocumentUploadAbort', model: DocumentUploadAbort },
   { name: 'UpdateCheckState', model: UpdateCheckState },
 ];

@@ -76,12 +76,14 @@ vi.mock('../src/services/storage/index.js', async (importOriginal) => {
 import app from '../src/app.js';
 import { config } from '../src/config/index.js';
 import { Document } from '../src/models/Document.js';
+import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
 import { Folder } from '../src/models/Folder.js';
 import { User } from '../src/models/User.js';
 import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
 import { authHeader, createTestUser, getCsrf, sampleFolder, type TestUser } from './helpers.js';
+import { gate, untilParked } from './support/parking.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 
 const BYTES_PER_MB = 1024 * 1024;
@@ -718,6 +720,12 @@ describe('GET /documents/uploads', () => {
 });
 
 describe('DELETE /documents/uploads/:id abandons a transfer', () => {
+  // The `create` spies are on the MODELS, which outlive the test; the storage spies
+  // die with their per-test double.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('aborts the engine-side upload and deletes the staging row', async () => {
     const init = await call('post', UPLOADS_PATH, user, initBody(3));
     const uploadId = (init.body.data as { uploadId: string }).uploadId;
@@ -731,6 +739,80 @@ describe('DELETE /documents/uploads/:id abandons a transfer', () => {
     // The parts the engine was holding are released, not merely forgotten.
     expect(await storageRef.current!.listMultipartUploads()).toEqual([]);
     expect(storageRef.current!.storedKeys()).toEqual([]);
+    // No proof: this branch never claimed anything against a completion (it answers
+    // 200 even when one has just assembled the object), so it has nothing to vouch for.
+    expect(await DocumentUploadAbort.countDocuments({})).toBe(0);
+  });
+
+  it('records a single-segment cancel BEFORE it deletes the object, and nothing but the cancel', async () => {
+    // A part still being stored looks for this record once its bytes are in. Written
+    // after the delete, it would leave a gap in which the part stores its object,
+    // finds no record and leaves the bytes to nobody; written first, whatever the
+    // part stored before the record existed is removed by the delete that follows.
+    const uploadId = await seedUpload(user);
+    const staged = await DocumentUpload.findById(uploadId).lean();
+    const engine = storageRef.current!;
+    const remove = engine.deleteObject.bind(engine);
+    let atDelete: unknown;
+    vi.spyOn(engine, 'deleteObject').mockImplementationOnce(async (key: string) => {
+      atDelete = await DocumentUploadAbort.collection.findOne({});
+      return remove(key);
+    });
+
+    const res = await call('delete', `${UPLOADS_PATH}/${uploadId}`, user);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const proof = {
+      _id: new mongoose.Types.ObjectId(uploadId),
+      userId: new mongoose.Types.ObjectId(user.id),
+      objectKey: buildObjectKey(user.id, uploadId),
+      // The transfer's own deadline, not one counted from the cancel.
+      expiresAt: staged!.expiresAt,
+    };
+    expect(atDelete).toEqual(proof);
+    expect(await DocumentUploadAbort.collection.find({}).toArray()).toEqual([proof]);
+  });
+
+  it('cancels as before when that record cannot be written', async () => {
+    const uploadId = await seedUpload(user, {
+      parts: [{ partNumber: 1, bytes: 1024 + DOCUMENT_TAG_BYTES }],
+      receivedBytes: 1024 + DOCUMENT_TAG_BYTES,
+    });
+    const objectKey = buildObjectKey(user.id, uploadId);
+    await storageRef.current!.putObject(objectKey, Buffer.alloc(1024 + DOCUMENT_TAG_BYTES, 5));
+    const record = vi
+      .spyOn(DocumentUploadAbort, 'create')
+      .mockRejectedValueOnce(new Error('the database is restarting'));
+
+    const res = await call('delete', `${UPLOADS_PATH}/${uploadId}`, user);
+
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toEqual({ success: true, message: 'Upload cancelled' });
+    expect(await DocumentUpload.findById(uploadId).lean()).toBeNull();
+    expect(storageRef.current!.storedKeys()).toEqual([]);
+    expect(await DocumentUploadAbort.countDocuments({})).toBe(0);
+  });
+
+  it('shows the record of a cancel to nobody: no list, no usage figure and no export carries it', async () => {
+    const uploadId = await seedUpload(user);
+    expect((await call('delete', `${UPLOADS_PATH}/${uploadId}`, user)).status).toBe(200);
+    expect(await DocumentUploadAbort.countDocuments({ userId: user.id })).toBe(1);
+
+    const answers = [
+      await call('get', UPLOADS_PATH, user),
+      await call('get', '/api/v1/documents', user),
+      await call('get', '/api/v1/documents/trash', user),
+      await call('get', '/api/v1/documents/usage', user),
+      await call('post', '/api/v1/tools/export', user, { authHash: user.rawPassword }),
+    ];
+
+    for (const res of answers) {
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      // The upload's id, which the object key contains as well.
+      expect(res.text).not.toContain(uploadId);
+    }
+    expect((await call('get', `${UPLOADS_PATH}/${uploadId}`, user)).status).toBe(404);
   });
 
   it('reclaims the object a single-segment transfer already stored, and aborts nothing', async () => {
@@ -811,12 +893,6 @@ describe('DELETE /documents/uploads/:id abandons a transfer', () => {
     };
     const PART_BYTES = 1024 + DOCUMENT_TAG_BYTES;
 
-    // `Document.create` is spied on the MODEL, which outlives the test; the storage
-    // spies die with their per-test double.
-    afterEach(() => {
-      vi.restoreAllMocks();
-    });
-
     /** A finished single-segment transfer: its object stored, its ledger recording it. */
     async function seedFinished(): Promise<{ id: string; objectKey: string }> {
       const id = await seedUpload(user, {
@@ -826,34 +902,6 @@ describe('DELETE /documents/uploads/:id abandons a transfer', () => {
       const objectKey = buildObjectKey(user.id, id);
       await storageRef.current!.putObject(objectKey, Buffer.alloc(PART_BYTES, 9));
       return { id, objectKey };
-    }
-
-    /**
-     * Resolves once `parked` opens, and fails fast instead of timing out if the
-     * request it is waiting on is answered without ever reaching the park.
-     */
-    async function untilParked(
-      parked: Promise<void>,
-      response: Promise<request.Response>,
-      what: string,
-    ): Promise<void> {
-      await Promise.race([
-        parked,
-        response.then((res) => {
-          throw new Error(
-            `the ${what} was answered before it was parked: ${String(res.status)} ${JSON.stringify(res.body)}`,
-          );
-        }),
-      ]);
-    }
-
-    /** A promise and the function that settles it, for parking one request. */
-    function gate(): { opened: Promise<void>; open: () => void } {
-      let open!: () => void;
-      const opened = new Promise<void>((resolve) => {
-        open = resolve;
-      });
-      return { opened, open };
     }
 
     it('wins when it claims first: the completion is refused and no document names a deleted object', async () => {
@@ -915,6 +963,8 @@ describe('DELETE /documents/uploads/:id abandons a transfer', () => {
       expect(deleteSpy).not.toHaveBeenCalled();
       expect(engine.storedKeys()).toEqual([objectKey]);
       expect(await Document.countDocuments({ _id: id })).toBe(1);
+      // A cancel that lost claimed nothing, so it must not say it did.
+      expect(await DocumentUploadAbort.countDocuments({})).toBe(0);
     });
 
     it('loses the CLAIM itself when the completion commits between its read and its claim', async () => {
@@ -958,6 +1008,8 @@ describe('DELETE /documents/uploads/:id abandons a transfer', () => {
       expect(deleteSpy).not.toHaveBeenCalled();
       expect(engine.storedKeys()).toEqual([objectKey]);
       expect(await Document.countDocuments({ _id: id })).toBe(1);
+      // A cancel that lost claimed nothing, so it must not say it did.
+      expect(await DocumentUploadAbort.countDocuments({})).toBe(0);
     });
   });
 

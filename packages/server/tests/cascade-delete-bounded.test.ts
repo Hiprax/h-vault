@@ -25,6 +25,7 @@ import { AuditLog } from '../src/models/AuditLog.js';
 import { BackupLog } from '../src/models/BackupLog.js';
 import { Document } from '../src/models/Document.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
+import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { DeviceProof } from '../src/models/DeviceProof.js';
 import { TrustedDevice } from '../src/models/TrustedDevice.js';
 import { cascadeDeleteUser } from '../src/utils/cascadeDelete.js';
@@ -40,6 +41,7 @@ const TENANT_MODELS = {
   BackupLog,
   Document,
   DocumentUpload,
+  DocumentUploadAbort,
   DeviceProof,
   TrustedDevice,
 } as const;
@@ -53,6 +55,7 @@ const BULKY = [
   'BackupLog',
   'Document',
   'DocumentUpload',
+  'DocumentUploadAbort',
   'DeviceProof',
 ] as const;
 
@@ -64,6 +67,7 @@ const SIZES = {
   backupLogs: 400,
   documents: 60,
   uploads: 5,
+  uploadAborts: 7,
   deviceProofs: 50,
   trustedDevices: 10,
 };
@@ -176,6 +180,14 @@ async function seedAccount(
   await insertChunked(
     DocumentUpload.collection,
     Array.from({ length: sizes.uploads }, () => ({ userId: id, objectKey: hex() })),
+  );
+  await insertChunked(
+    DocumentUploadAbort.collection,
+    Array.from({ length: sizes.uploadAborts }, () => ({
+      userId: id,
+      objectKey: hex(),
+      expiresAt: future,
+    })),
   );
   await insertChunked(
     DeviceProof.collection,
@@ -449,6 +461,43 @@ describe('the erasure marks the account itself, and never spins', () => {
     expect(await User.countDocuments({ _id: victim.id, deletionPending: true })).toBe(1);
     expect(await AuditLog.countDocuments({ userId: null })).toBe(0);
   });
+
+  it('catches the proof of a cancel that was written while the batches ran', async () => {
+    // A cancel authenticated before the account was marked can still be in flight:
+    // its record appears after the batch that would have taken it.
+    const victim = await seedAccount({ auditRows: 1, items: 1, tombstones: 1, documents: 1 });
+    const bystander = await seedAccount({ auditRows: 1, items: 1, tombstones: 1, documents: 1 });
+    const straggler = new mongoose.Types.ObjectId();
+    const sweep = AuditLog.deleteMany.bind(AuditLog) as (
+      ...args: unknown[]
+    ) => PromiseLike<unknown>;
+    vi.spyOn(AuditLog, 'deleteMany').mockImplementationOnce((async (...args: unknown[]) => {
+      expect(await DocumentUploadAbort.countDocuments({ userId: victim.id })).toBe(0);
+      await DocumentUploadAbort.create({
+        _id: straggler,
+        userId: victim.id,
+        objectKey: `u/${victim.id.toHexString()}/d/${straggler.toHexString()}`,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      return sweep(...args);
+    }) as never);
+
+    expect(
+      await cascadeDeleteUser({
+        userId: victim.id,
+        userEmail: victim.email,
+        ip: 'ip',
+        userAgent: 'ua',
+        auditAction: 'account_delete',
+      }),
+    ).toBe(true);
+
+    expect(await DocumentUploadAbort.countDocuments({ _id: straggler })).toBe(0);
+    expect(await DocumentUploadAbort.countDocuments({ userId: bystander.id })).toBe(
+      SIZES.uploadAborts,
+    );
+  });
+
   it('a batch another run erased first is not a failure: the erasure goes on', async () => {
     const victim = await seedAccount({
       auditRows: 2_500,

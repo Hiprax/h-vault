@@ -120,6 +120,11 @@ describe('F-20: create-indexes with only the index configuration', () => {
     expect(ttl(await indexesOf('pwned_range_cache'), 'fetchedAt')).toBe(
       RETENTION.breach * 4 * DAY_S,
     );
+    // The proof of a cancelled upload goes at its own deadline, and an erasure finds
+    // an account's by owner.
+    const aborts = await indexesOf('document_upload_aborts');
+    expect(ttl(aborts, 'expiresAt')).toBe(0);
+    expect(aborts.map((index) => index.key)).toContainEqual({ userId: 1 });
     // Not only the TTL indexes: the unique index that refuses a second account.
     expect(
       (await indexesOf('users')).some((index) => index.key['email'] === 1 && index.unique),

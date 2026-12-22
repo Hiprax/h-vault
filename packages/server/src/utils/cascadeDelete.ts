@@ -10,6 +10,7 @@ import { AuditLog } from '../models/AuditLog.js';
 import { BackupLog } from '../models/BackupLog.js';
 import { Document } from '../models/Document.js';
 import { DocumentUpload } from '../models/DocumentUpload.js';
+import { DocumentUploadAbort } from '../models/DocumentUploadAbort.js';
 import { DeviceProof } from '../models/DeviceProof.js';
 import { Invitation } from '../models/Invitation.js';
 import { Challenge } from '../models/Challenge.js';
@@ -127,7 +128,9 @@ const CASCADE_BATCH_SIZE = 1_000;
 /**
  * The per-account collections that can grow large, erased in batches BEFORE the
  * final step: the audit log (up to its caps, plus a year of security rows), the
- * vault's items and folders, both document collections, the refresh tokens (a
+ * vault's items and folders, the documents with their transfers and the proofs of
+ * cancelled ones (one per cancel, each kept to its transfer's own deadline, so only
+ * the rate limits bound how many there are), the refresh tokens (a
  * spent token stays behind as a reuse-detection tombstone for seven days, one per
  * refresh), the backup log (a year of it), the device proofs, the invitations
  * the account minted and its second-factor challenges (one per proven password,
@@ -144,6 +147,7 @@ const BATCHED_TENANT_MODELS = [
   Folder,
   Document,
   DocumentUpload,
+  DocumentUploadAbort,
   RefreshToken,
   BackupLog,
   DeviceProof,
@@ -231,6 +235,7 @@ async function sweepRemainingRows(
   await Folder.deleteMany({ userId }, options);
   await Document.deleteMany({ userId }, options);
   await DocumentUpload.deleteMany({ userId }, options);
+  await DocumentUploadAbort.deleteMany({ userId }, options);
   await RefreshToken.deleteMany({ userId }, options);
   await BackupLog.deleteMany({ userId }, options);
   // The invitations this account minted (`userId` is the inviter). One it did not
