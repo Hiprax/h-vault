@@ -41,6 +41,7 @@ import { decryptVaultField, isBoundField } from '../services/crypto/vaultField';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
+import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
 import {
   completeBwkWrapper,
   hasBackupKeyCopy,
@@ -69,6 +70,7 @@ import { refreshInBackground } from '../lib/backgroundRefresh';
 import { isFullBackupFile } from '../services/backup/fullBackupMagic';
 import { loadFullBackupJob } from '../services/backup/loadFullBackupJob';
 import type { OpenedFullBackup } from '../services/backup/fullBackupFormat';
+import { documentsMutationGeneration } from '../stores/documentsStore';
 import { useVaultStore } from '../stores/vaultStore';
 
 /**
@@ -86,6 +88,49 @@ function historyCarriesBoundEntry(history: unknown): boolean {
     const iv = typeof entry === 'object' && entry !== null ? (entry as { iv?: unknown }).iv : null;
     return typeof iv === 'string' && isBoundField(iv);
   });
+}
+
+/** The session a restore was started from: who it is for, and the keys it may use. */
+interface RestoringSession {
+  userId: string | undefined;
+  vaultKey: CryptoKey | null;
+  mek: CryptoKey | null;
+  vaultKeyVersion: number;
+  generation: number;
+}
+
+/**
+ * Read the session in ONE snapshot: the generation names the key every row is sealed
+ * under, and a pair taken from two could name a combination that never existed.
+ */
+function captureRestoringSession(): RestoringSession {
+  const { user, vaultKey, mek, vaultKeyVersion } = useAuthStore.getState();
+  return {
+    userId: user?.userId,
+    vaultKey,
+    mek,
+    vaultKeyVersion,
+    generation: documentsMutationGeneration(),
+  };
+}
+
+/**
+ * Whether the session that started the restore is still the one on screen.
+ *
+ * The documents store's generation is what says so first: only a lock and a sign-out
+ * move it, and a sign-out moves it BEFORE the request it waits for, while the vault key
+ * and the user id are dropped only after it.
+ */
+function isSameSession(session: RestoringSession): boolean {
+  return (
+    session.generation === documentsMutationGeneration() &&
+    session.userId === useAuthStore.getState().user?.userId
+  );
+}
+
+/** The same session, still holding the very key the restore was started under. */
+function stillOwnsRestore(session: RestoringSession): boolean {
+  return isSameSession(session) && session.vaultKey === useAuthStore.getState().vaultKey;
 }
 
 const MIN_BACKUP_PASSWORD_SCORE = 3;
@@ -265,8 +310,9 @@ export default function BackupSettingsPage() {
   // auto-lock unmounts it through ProtectedRoute. Left unanswered, the awaiting
   // restore would never reach its `finally`, holding the unwrapped backup
   // wrapping key live for the rest of the tab's life and reporting no outcome at
-  // all. The state setter is skipped (there is nothing left to render); the toast
-  // still reaches the user because the toast provider outlives the route.
+  // all. The state setter is skipped (there is nothing left to render). Someone who
+  // only left the page still sees the toast, because the toast provider outlives the
+  // route; after a lock or a sign-out the restore says nothing.
   //
   // The flag is lowered in the SAME cleanup, so a prompt asked for after this
   // point is declined immediately rather than registering a resolver into the
@@ -634,6 +680,15 @@ export default function BackupSettingsPage() {
     if (restoreBusyRef.current) return;
     restoreBusyRef.current = true;
 
+    // Whose restore this is, before the first `await`: everything below takes seconds,
+    // and the vault can lock, or another account sign in, during any of it.
+    const owner = captureRestoringSession();
+    // What the restore has to say is said to its own session only.
+    const notify = (message: Parameters<typeof toast>[0]): void => {
+      if (isSameSession(owner)) toast(message);
+    };
+    let requestSent = false;
+
     setRestoring(true);
     try {
       // A full backup (`.hvbackup`) is told apart by its first eight bytes, BEFORE
@@ -653,7 +708,7 @@ export default function BackupSettingsPage() {
       // Client-side file size validation (25MB max, matching server BACKUP_MAX_SIZE_MB default)
       const MAX_RESTORE_FILE_SIZE = 25 * 1024 * 1024;
       if (!full && restoreFile.size > MAX_RESTORE_FILE_SIZE) {
-        toast({
+        notify({
           title: 'Backup file too large',
           description: `Maximum file size is 25 MB. Selected file is ${String(Math.ceil(restoreFile.size / (1024 * 1024)))} MB.`,
           type: 'error',
@@ -711,6 +766,10 @@ export default function BackupSettingsPage() {
       // the one 600k-iteration PBKDF2 it has always cost.
       const fileWrapper = completeBwkWrapper(backupData.backupEncryption);
 
+      // Reading a large file takes a while too. Past this point the account on screen
+      // is asked for its backup key, and the password typed above is tried on it.
+      if (!stillOwnsRestore(owner)) throw new SessionOwnershipError('stale');
+
       let accountWrapper: BwkWrapper | null = null;
       try {
         const profileRes = await getProfileApi();
@@ -730,7 +789,7 @@ export default function BackupSettingsPage() {
       }
 
       if (!accountWrapper && !fileWrapper) {
-        toast({
+        notify({
           title: 'Backup encryption is not configured and backup file has no encryption metadata',
           type: 'error',
         });
@@ -762,7 +821,7 @@ export default function BackupSettingsPage() {
         // where the two are the same key anyway.
         const decryptedBwk = fileBwk ?? accountBwk;
         if (!decryptedBwk) {
-          toast({ title: 'Incorrect backup password', type: 'error' });
+          notify({ title: 'Incorrect backup password', type: 'error' });
           return;
         }
 
@@ -812,7 +871,7 @@ export default function BackupSettingsPage() {
           // Deliberately NOT an accusation of tampering. A signature no available
           // key agrees with is equally a file signed under a backup password other
           // than the one entered, and nothing here can tell those two apart.
-          toast({
+          notify({
             title: 'This backup’s integrity signature does not match its contents.',
             description:
               'It may have been modified after it was downloaded, or it may be signed under a different backup password than the one you entered. Nothing was restored.',
@@ -833,15 +892,15 @@ export default function BackupSettingsPage() {
           const vaultKeyAtPrompt = useAuthStore.getState().vaultKey;
           const confirmed = await requestUnverifiedRestoreConfirmation(verdict.reason);
           if (!confirmed) {
-            toast({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
+            notify({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
             return;
           }
           // The answer has no time limit, so re-check the key before acting on one
           // that may be minutes old. A lock unmounts this page (which answers the
-          // prompt for the user), but a rotation in another tab does not, and every
-          // row below is re-encrypted to the key captured after this point.
+          // prompt for the user), but a rotation started on the Settings page and
+          // finishing here does not, and it deserves its own sentence.
           if (useAuthStore.getState().vaultKey !== vaultKeyAtPrompt) {
-            toast({
+            notify({
               title: 'Your vault key changed while the restore was waiting to be confirmed.',
               description: 'Nothing was restored. Reload the page and start the restore again.',
               type: 'error',
@@ -857,14 +916,13 @@ export default function BackupSettingsPage() {
         // not present in the backup) permanently undecryptable. Re-encryption
         // touches only the backup rows, so existing data is never endangered and
         // no privileged key-replacement / master-password re-auth is required.
-        // ONE read for all three: the generation names the key the rows below
-        // are re-encrypted to, and a pair taken from two snapshots could name a
-        // combination that never existed at the same instant.
-        const {
-          mek,
-          vaultKey: currentVaultKey,
-          vaultKeyVersion: currentVaultKeyVersion,
-        } = useAuthStore.getState();
+        //
+        // The keys are the ones captured when Restore was pressed, never a second
+        // read: after an account change, a second read would re-seal this backup
+        // under the NEW account's key, readable there. If they are no longer the
+        // session's, the restore stops here.
+        if (!stillOwnsRestore(owner)) throw new SessionOwnershipError('stale');
+        const { mek, vaultKey: currentVaultKey, vaultKeyVersion: currentVaultKeyVersion } = owner;
         // Whether the backup rows must be re-encrypted: true when the backup's
         // key differs from the current key (cross-account, or a same-account
         // backup taken before a vault-key rotation). When the keys match the
@@ -915,13 +973,13 @@ export default function BackupSettingsPage() {
                   cryptoService.clearKey(rawBackupVK);
                 }
               } catch {
-                toast({
+                notify({
                   title: 'Could not recover the backup’s vault key. Items may fail to decrypt.',
                   type: 'warning',
                 });
               }
             } else {
-              toast({
+              notify({
                 title:
                   'Could not recover the backup’s vault key. If restoring another account’s backup, items may fail to decrypt.',
                 type: 'warning',
@@ -1087,7 +1145,7 @@ export default function BackupSettingsPage() {
         const hasValidItems = Array.isArray(backupData.items) && backupData.items.length > 0;
         const hasValidFolders = Array.isArray(backupData.folders) && backupData.folders.length > 0;
         if (!hasValidItems && !hasValidFolders && filteredCount + filteredFolderCount > 0) {
-          toast({
+          notify({
             title: `All items and folders failed decryption. The backup may use a different encryption key.`,
             type: 'error',
           });
@@ -1098,6 +1156,16 @@ export default function BackupSettingsPage() {
         // re-encrypted to the current key above), so no vault-key adoption and no
         // master-password re-auth are sent — restore is a plain, unprivileged
         // add of rows already under this account's key.
+        //
+        // The last moment this can still be stopped, so ownership is checked once
+        // more with nothing awaited before the send: re-encrypting a large backup
+        // takes long enough for a lock, a sign-out or a departure to land in it. The
+        // request carries whatever bearer the store holds when it is dispatched, and
+        // rows sealed for one account but stored under another open for nobody.
+        if (!stillOwnsRestore(owner) || !mountedRef.current) {
+          throw new SessionOwnershipError('stale');
+        }
+        requestSent = true;
         const restoreResponse = await api.post<{
           success: boolean;
           data: Partial<Pick<IRestoreBackupResponse, 'itemSkipReasons' | 'folderSkipReasons'>> &
@@ -1112,13 +1180,19 @@ export default function BackupSettingsPage() {
         }>('/backup/restore', {
           conflictStrategy: restoreConflictStrategy,
           data: JSON.stringify(backupData),
-          // Every row above was re-encrypted to `currentVaultKey`, captured at
-          // the top of this handler. The server checks this immediately before
+          // Every row above was re-encrypted to `currentVaultKey`, captured when
+          // the restore started. The server checks this immediately before
           // its first write, so a rotation that commits while a large backup is
           // being re-encrypted refuses the restore instead of storing rows
           // sealed under a key the account has already replaced.
           vaultKeyVersion: currentVaultKeyVersion,
         });
+
+        // The rows are stored. If the session that sent them ended meanwhile, nothing
+        // more is done for it: no result shown, no list re-read, no document uploaded
+        // under whichever session is on screen now. A page that was merely left goes
+        // on, so the documents phase can report that it was.
+        if (!isSameSession(owner)) return;
 
         const trashedAutoRestoredCount = (restoreResponse.data.data.itemSkipReasons ?? []).filter(
           (r) => r.reason === 'trashed_auto_restored',
@@ -1229,6 +1303,16 @@ export default function BackupSettingsPage() {
         if (backupVaultKey) await cryptoService.clearCryptoKey(backupVaultKey);
       }
     } catch (err) {
+      // The session that asked has ended. Neither the failure nor the generation it may
+      // carry is about the session now on screen: recorded below, that number would
+      // put a "reload to continue" notice over a session that saves fine.
+      if (!isSameSession(owner)) return;
+      // Stopped before anything was sent, in a session that is still here: the page was
+      // left, or this session's own key was replaced.
+      if (!requestSent && isSessionOwnershipError(err)) {
+        toast({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
+        return;
+      }
       // A vault-key rotation committed elsewhere while this restore was being
       // prepared. Raise the app-wide notice, then report the failure as usual:
       // nothing was restored, nothing is retried, and no key is re-derived —

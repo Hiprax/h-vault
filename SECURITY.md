@@ -1690,6 +1690,10 @@ file (`.hvbackup`). It is built in the browser and never emailed. What it is, an
 Residuals, stated so the feature is not trusted for more than it does:
 
 - **The idle auto-lock waits for it** while it runs in a visible tab (see **Auto-lock** below).
+- **A lock or a sign-out while a restore is being sent** cannot take it back: it may still be
+  stored, and nothing reports the result afterwards. Before that, a
+  restore of either kind (vault backup or full backup) checks that the session and the vault key it
+  was started under are still the ones in use, and is not sent when they are not.
 - **Pace.** A restore re-uploads every document, so it spends the account's upload and part
   budgets: roughly sixty documents per fifteen minutes. A large restore waits these out; it can
   stop, and running it again with Skip finishes it.

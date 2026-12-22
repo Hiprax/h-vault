@@ -344,7 +344,9 @@ uploaded again under the same conflict choice (a document still in the trash is 
 A restored document shows the restore as the day it was added, and keeps its original capture time.
 Running the same restore again with **Skip** adds nothing, and finishes one that stopped. While a
 full backup or a full restore runs in a visible tab, the idle auto-lock waits for it; locking the
-vault or leaving the page stops it, and a full backup that was stopped saves nothing. A browser
+vault or leaving the page stops it, and a full backup that was stopped saves nothing. A restore of
+either kind also belongs to the session that started it: lock, sign out or leave the page while it
+is still being prepared, and it is cancelled with nothing changed. A browser
 without a save dialog builds the file in memory, up to 512 MB; desktop Chrome and Edge save
 straight to disk.
 

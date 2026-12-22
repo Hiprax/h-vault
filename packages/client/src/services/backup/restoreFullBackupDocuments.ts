@@ -31,6 +31,14 @@
  * already spent. "Retry" always re-sends the operation that failed. A refusal about
  * one document is recorded and the run goes on; a refusal that would refuse every
  * document after it stops the run, and every stop cancels the transfer in flight.
+ *
+ * A Stop, a departure and a lock end a registered transfer the moment they happen, not
+ * when it next ends by itself: a part on a dead connection, or a wait for the network,
+ * could hold the run and the backup's vault key for as long as the outage lasts. The
+ * one request of a transfer they leave alone is a completion already sent, because the
+ * server may be committing it: its answer is waited for, and a document it says was
+ * stored is counted as restored. The run's other requests (the lists, an upload start,
+ * a details write) take no signal, so a stop waits for the one that is out.
  */
 
 import type { AxiosError } from 'axios';
@@ -164,6 +172,11 @@ interface InFlightTransfer {
 /** A refusal about one document: recorded, and the run goes on. */
 class NotRestored extends Error {}
 
+/** Record progress for the auto-lock pause, unless the run was told to stop. */
+function noteProgress(signal: AbortSignal): void {
+  if (!isAborted(signal)) noteAutoLockProgress();
+}
+
 /** A backup entry's sealed metadata, opened under the backup's key, or `null`. */
 async function openEntryMeta(row: DocumentResponse, key: CryptoKey): Promise<DocumentMeta | null> {
   let dek: Uint8Array<ArrayBuffer> | null = null;
@@ -228,9 +241,16 @@ export async function restoreFullBackupDocuments(
     const sent = useDocumentsStore.getState().uploads[current.id]?.sentBytes ?? 0;
     if (sent > current.sent) {
       current.sent = sent;
-      noteAutoLockProgress();
+      noteProgress(signal);
     }
   });
+  // One listener for the whole job. `current.id` is only ever this job's own
+  // transfer, so a file the user is uploading themselves is never touched, and the
+  // store ends whichever attempt is live, one a resume started included.
+  const cancelInFlight = (): void => {
+    if (current.id !== null) useDocumentsStore.getState().cancelUpload(current.id);
+  };
+  signal.addEventListener('abort', cancelInFlight, { once: true });
   const retry = retryContext(signal, options.wait, (until) => {
     options.onProgress?.({ ...last, waitUntil: until });
   });
@@ -242,7 +262,8 @@ export async function restoreFullBackupDocuments(
     });
   } catch (error) {
     // Every abort reaches here as a JobStop: each step checks the signal and turns
-    // it into one. Anything else is a fault this run did not expect.
+    // it into one, its transfer already cancelled. Anything else is a refusal or a
+    // fault, whose transfer is still registered.
     if (current.id !== null) useDocumentsStore.getState().cancelUpload(current.id);
     const stop =
       error instanceof JobStop
@@ -250,6 +271,7 @@ export async function restoreFullBackupDocuments(
         : new JobStop('failed', getApiErrorMessage(error, 'The documents could not be restored.'));
     report.stopped = { stop: stop.stop, message: stop.message };
   } finally {
+    signal.removeEventListener('abort', cancelInFlight);
     release();
   }
   return report;
@@ -349,7 +371,7 @@ async function run(
         report.restoredFromTrash += 1;
         settled = true;
         await applyDetails(trashed, meta, entry.row, mapped, retry, report, name);
-        noteAutoLockProgress();
+        noteProgress(signal);
         continue;
       }
       if (match !== undefined && conflictStrategy === 'skip') {
@@ -360,7 +382,7 @@ async function run(
         const changed = await applyDetails(match, meta, entry.row, mapped, retry, report, name);
         if (changed) report.updated += 1;
         else report.alreadyPresent += 1;
-        noteAutoLockProgress();
+        noteProgress(signal);
         continue;
       }
 
@@ -399,7 +421,7 @@ async function run(
       usedBytes += meta.plaintextBytes;
       report.uploaded += 1;
       settled = true;
-      noteAutoLockProgress();
+      noteProgress(signal);
       if (entry.row.favorite) {
         const refusal = await sendWrite(() => store().setFavorite(id, true), retry);
         if (refusal !== null) report.notes.push(`${name}: ${refusal}.`);
@@ -447,7 +469,7 @@ async function readFromBackup(
           vaultKey: key,
           readSegment: async (index) => {
             const sealed = await backup.readSegment(entry, index);
-            noteAutoLockProgress();
+            noteProgress(signal);
             return sealed;
           },
         },
