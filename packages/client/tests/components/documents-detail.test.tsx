@@ -943,6 +943,26 @@ describe('DocumentDetail — a document in the trash', () => {
     expect(restoreDocument).toHaveBeenCalledWith(DOC_ID);
   });
 
+  it('restores the document it shows now, not the one it showed first', async () => {
+    const restoreDocument = vi.fn().mockResolvedValue(undefined);
+    useDocumentsStore.setState({ restoreDocument });
+    const other = '66c0f1a2b3c4d5e6f7a8b9c9';
+    const view = (id: string) => (
+      <MemoryRouter>
+        <DocumentDetail document={makeDocument({ id })} isTrashed />
+      </MemoryRouter>
+    );
+    const { rerender } = render(view(DOC_ID));
+    rerender(view(other));
+
+    fireEvent.click(screen.getByRole('button', { name: /restore/i }));
+
+    await waitFor(() => {
+      expect(harness.toast).toHaveBeenCalledWith({ title: 'Document restored', type: 'success' });
+    });
+    expect(restoreDocument.mock.calls).toEqual([[other]]);
+  });
+
   it('destroys the document permanently, and says the key goes with it', async () => {
     const purgeDocument = vi.fn().mockResolvedValue(undefined);
     const deleteDocument = vi.fn().mockResolvedValue(undefined);
@@ -1067,13 +1087,31 @@ describe('DocumentPage — the feature flag decides before anything is fetched',
 
   it('says the feature is unavailable, and asks for nothing, on a server without storage', async () => {
     const fetchDocuments = vi.fn().mockResolvedValue(undefined);
+    const fetchFolders = vi.fn().mockResolvedValue(undefined);
     useDocumentsStore.setState({ fetchDocuments });
+    useVaultStore.setState({ fetchFolders });
     harness.getDocumentsConfig.mockResolvedValue({ enabled: false });
 
     renderPage();
 
     expect(await screen.findByTestId('documents-unavailable')).toBeInTheDocument();
     expect(fetchDocuments).not.toHaveBeenCalled();
+    expect(fetchFolders).not.toHaveBeenCalled();
+  });
+
+  it('reads the folder names once the server has said it stores documents', async () => {
+    const answer = Promise.withResolvers<DocumentsConfig>();
+    const fetchFolders = vi.fn().mockResolvedValue(undefined);
+    useDocumentsStore.setState({ documents: [makeDocument()] });
+    useVaultStore.setState({ fetchFolders });
+    harness.getDocumentsConfig.mockReturnValue(answer.promise);
+
+    renderPage();
+    expect(fetchFolders).not.toHaveBeenCalled();
+
+    answer.resolve(ENABLED_CONFIG);
+    expect(await screen.findByRole('heading', { level: 1 })).toBeInTheDocument();
+    expect(fetchFolders).toHaveBeenCalledTimes(1);
   });
 });
 

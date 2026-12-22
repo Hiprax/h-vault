@@ -9,7 +9,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import mongoose from 'mongoose';
 import { config } from '../src/config/index.js';
-import { consoleIo, runInviteCli } from '../src/cli/inviteCli.js';
+import { consoleIo } from '../src/cli/cliIo.js';
+import { runInviteCli } from '../src/cli/inviteCli.js';
 
 const mutableConfig = config as unknown as Record<string, unknown>;
 const invitations = () => mongoose.connection.collection('invitations');

@@ -4,6 +4,7 @@ import { config } from '../config/index.js';
 import { Invitation } from '../models/Invitation.js';
 import { mintInvitation } from '../utils/invitations.js';
 import { createIndexesWithCurrentRetention } from '../utils/ttlIndexReconcile.js';
+import type { CliIo } from './cliIo.js';
 
 /**
  * `npm run invite -w packages/server -- someone@example.com` (inside the
@@ -19,22 +20,6 @@ import { createIndexesWithCurrentRetention } from '../utils/ttlIndexReconcile.js
  * coverage as an entry point.
  */
 
-/** Where the command writes: the link to `log`, everything that went wrong to `error`. */
-export interface InviteCliIo {
-  log: (message: string) => void;
-  error: (message: string) => void;
-}
-
-/** The terminal: the link to stdout, everything that went wrong to stderr. */
-export const consoleIo: InviteCliIo = {
-  log: (message) => {
-    console.log(message);
-  },
-  error: (message) => {
-    console.error(message);
-  },
-};
-
 const USAGE = [
   'Usage: invite <email>',
   '',
@@ -48,7 +33,7 @@ const USAGE = [
  * a usage error or a refusal. Connects to MongoDB only when the process is not
  * connected already, and disconnects only a connection it opened.
  */
-export async function runInviteCli(argv: readonly string[], io: InviteCliIo): Promise<number> {
+export async function runInviteCli(argv: readonly string[], io: CliIo): Promise<number> {
   if (argv.includes('--help') || argv.includes('-h')) {
     io.log(USAGE);
     return 0;

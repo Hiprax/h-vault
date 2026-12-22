@@ -1,0 +1,145 @@
+/**
+ * The scheduled breach-seed refresh holds its lock for as long as the seeder runs.
+ *
+ * `breach-seed-cron.test.ts` stubs the lock, the tracker and the model, so it can
+ * say which calls the tick makes and nothing about how long the lock lives. Here
+ * they are the real ones, against the suite's database; only node-cron (to fire a
+ * tick by hand) and the seeder (whose end the test decides) are replaced.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const h = vi.hoisted(() => ({
+  tick: undefined as undefined | (() => Promise<void>),
+  seed: vi.fn(),
+}));
+
+vi.mock('node-cron', () => ({
+  default: {
+    validate: () => true,
+    schedule: (_expression: string, tick: () => Promise<void>) => {
+      h.tick = tick;
+      return { stop: vi.fn() };
+    },
+  },
+}));
+vi.mock('../src/utils/breachSeed.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/utils/breachSeed.js')>()),
+  seedBreachCorpus: h.seed,
+}));
+
+import { config } from '../src/config/index.js';
+import { BREACH_SEED_LOCK_NAME, initBreachRangeCache } from '../src/jobs/breachSeed.js';
+import { JobLock } from '../src/models/JobLock.js';
+import { getRunningJobs } from '../src/utils/jobTracker.js';
+
+const mutableConfig = config as unknown as Record<string, unknown>;
+const saved = {
+  BREACH_SEED_REFRESH_CRON: mutableConfig.BREACH_SEED_REFRESH_CRON,
+  BREACH_SEED_AUTO: mutableConfig.BREACH_SEED_AUTO,
+};
+
+const RESULT = { fetched: 1, skipped: 0, failed: [], aborted: false };
+
+/** The next seeder run, ended by the test. */
+function holdSeeder(): { finish: () => void; fail: (error: Error) => void } {
+  let finish!: () => void;
+  let fail!: (error: Error) => void;
+  h.seed.mockImplementationOnce(
+    () =>
+      new Promise((resolve, reject) => {
+        finish = () => {
+          resolve(RESULT);
+        };
+        fail = reject;
+      }),
+  );
+  return {
+    finish: () => {
+      finish();
+    },
+    fail: (error) => {
+      fail(error);
+    },
+  };
+}
+
+const lockRow = () => JobLock.findOne({ jobName: BREACH_SEED_LOCK_NAME }).lean();
+
+beforeEach(async () => {
+  h.seed.mockReset();
+  mutableConfig.BREACH_SEED_REFRESH_CRON = '0 3 * * 0';
+  mutableConfig.BREACH_SEED_AUTO = true;
+  await initBreachRangeCache();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  Object.assign(mutableConfig, saved);
+});
+
+describe('the scheduled breach-seed refresh', () => {
+  it.each([
+    [
+      'finishes',
+      (seeder: ReturnType<typeof holdSeeder>) => {
+        seeder.finish();
+      },
+    ],
+    [
+      'fails',
+      (seeder: ReturnType<typeof holdSeeder>) => {
+        seeder.fail(new Error('disk full'));
+      },
+    ],
+  ])(
+    'keeps the lock and stays listed until the seeder %s, then releases its own lock once',
+    async (_label, end) => {
+      const seeder = holdSeeder();
+      const release = vi.spyOn(JobLock, 'deleteOne');
+
+      const running = h.tick!();
+      await vi.waitFor(() => {
+        expect(h.seed).toHaveBeenCalledTimes(1);
+      });
+
+      const held = await lockRow();
+      expect(held?.expiresAt.getTime()).toBeGreaterThan(Date.now());
+      const listed = getRunningJobs();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toBe(running);
+      expect(release).not.toHaveBeenCalled();
+
+      end(seeder);
+      // A failed refresh is logged, never thrown at the scheduler.
+      await expect(running).resolves.toBeUndefined();
+
+      expect(release.mock.calls).toEqual([
+        [{ jobName: BREACH_SEED_LOCK_NAME, lockedBy: held?.lockedBy }],
+      ]);
+      expect(await lockRow()).toBeNull();
+      expect(getRunningJobs()).toEqual([]);
+    },
+  );
+
+  it('refuses a second tick while the first still seeds, and admits one afterwards', async () => {
+    const seeder = holdSeeder();
+    const first = h.tick!();
+    await vi.waitFor(() => {
+      expect(h.seed).toHaveBeenCalledTimes(1);
+    });
+    const held = await lockRow();
+
+    await h.tick!();
+    expect(h.seed).toHaveBeenCalledTimes(1);
+    // The refused tick neither took nor released the lock it did not own.
+    expect(await lockRow()).toEqual(held);
+
+    seeder.finish();
+    await first;
+
+    h.seed.mockResolvedValueOnce(RESULT);
+    await h.tick!();
+    expect(h.seed).toHaveBeenCalledTimes(2);
+    expect(await lockRow()).toBeNull();
+  });
+});

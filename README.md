@@ -1371,6 +1371,21 @@ start** rather than run misconfigured.
 > docker compose exec hvault-app node packages/server/dist/cli/seedBreaches.js
 > ```
 >
+> Ctrl-C (SIGINT) or SIGTERM stops a run cleanly: downloads in flight finish, what was fetched is
+> stored, and the seed's lock is released. Running the same command again continues where it
+> stopped, because ranges already stored are skipped. After an interrupted `--force` (or
+> `--stale-days=0`), continue with `--stale-days=1` instead, which fetches every range stored more
+> than a day ago: the same command would start over, and a plain run would leave the older copies as
+> they are. A second Ctrl-C, more than a second after the first, exits at once without cleaning up,
+> and the next run can then be refused for up to 24 hours. Send a SIGTERM to the `node` process: sent
+> to `npm`, it can end `npm` alone and leave the seed running.
+>
+> | Exit status    | Meaning                                                                                                                                                |
+> | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+> | `0`            | Every range asked for is stored                                                                                                                        |
+> | `1`            | Something went wrong: a bad flag, another run holding the lock, an error, or ranges that failed after their retries (the output says how to fill them) |
+> | `130` or `143` | Interrupted by SIGINT or SIGTERM before it was complete. This comes before `1`, so read the output for errors reported along the way                   |
+>
 > A scheduled refresh of missing/stale ranges is available through `BREACH_SEED_REFRESH_CRON`
 > and `BREACH_SEED_AUTO` (see the table above).
 

@@ -3,9 +3,10 @@
  *
  * `parseArgs` is the pure, dependency-free half of the seeder that moved from
  * `scripts/seed-breaches.ts` into `src/cli/` (Phase 2). It only turns an argv
- * array into a plain shape; range/integer VALIDATION lives in the entry point
- * (`seedBreaches.ts`), so these tests assert the raw parsed values — including
- * the `NaN`/negative/out-of-range results the entry point then rejects.
+ * array into a plain shape; range/integer VALIDATION lives in the runner
+ * (`seedBreachesCli.ts`, `seed-breaches-runner.test.ts`), so these tests assert the
+ * raw parsed values — including the `NaN`/negative/out-of-range results the runner
+ * then rejects.
  */
 import { describe, it, expect } from 'vitest';
 import { parseArgs } from '../src/cli/seedBreachesArgs.js';
@@ -52,7 +53,7 @@ describe('parseArgs (breach-seeder CLI)', () => {
     });
   });
 
-  it("yields NaN for a non-hex range value (validation is the entry point's job)", () => {
+  it("yields NaN for a non-hex range value (validation is the runner's job)", () => {
     const args = parseArgs(['--from=ZZZ', '--to=GG']);
     expect(Number.isNaN(args.from)).toBe(true);
     expect(Number.isNaN(args.to)).toBe(true);

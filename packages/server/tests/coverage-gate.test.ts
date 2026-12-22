@@ -74,8 +74,9 @@ describe('the coverage scope matcher', () => {
     expect(inCoverageScope('packages/client/src/workers/passwordStrength.worker.ts')).toBe(false);
     expect(inCoverageScope('packages/shared/src/types/index.ts')).toBe(false);
     expect(inCoverageScope('packages/shared/src/generated/version.ts')).toBe(false);
-    // Its testable half stays in scope, which is why the exclusion is that one file.
+    // Its testable halves stay in scope, which is why the exclusion is that one file.
     expect(inCoverageScope('packages/server/src/cli/seedBreachesArgs.ts')).toBe(true);
+    expect(inCoverageScope('packages/server/src/cli/seedBreachesCli.ts')).toBe(true);
   });
 
   it('keeps the presentational primitives IN scope, unlike the mutation oracle', () => {

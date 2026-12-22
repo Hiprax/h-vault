@@ -228,6 +228,13 @@ describe('API Documentation', () => {
       expect(offenders).toEqual([]);
     });
 
+    it('the session list says an expired session is not in it', () => {
+      const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
+      const description = paths['/user/sessions']?.['get']?.description ?? '';
+      expect(description).toContain('newest first');
+      expect(description).toContain('expired is not listed');
+    });
+
     it('the permanent delete says the server’s key copy goes, and what a full backup still holds', () => {
       const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
       const description = paths['/documents/{id}/permanent']?.['delete']?.description ?? '';

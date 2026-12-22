@@ -14,6 +14,15 @@ import { fetchRangeFromHibp } from './hibp.js';
  * will skip prefixes already present (and still fresh, when `staleAfterDays` is
  * given). It never throws for a single failed prefix — those are collected in
  * {@link SeedResult.failed} so a re-run can fill the gaps.
+ *
+ * It settles only when every worker it started has: whoever holds the seed's job
+ * lock may release it as soon as the returned promise settles, because nothing
+ * fetches or writes after that. Two things stop a run early, and they differ in
+ * what happens to the ranges already in hand:
+ *
+ * - a FATAL error (a refused write, a throwing progress callback) discards them
+ *   and rejects with the first such error;
+ * - an ABORT through {@link SeedOptions.signal} keeps and flushes them.
  */
 
 /** 16^5 — the total number of 5-hex-char prefixes. */
@@ -24,6 +33,12 @@ const DEFAULT_BATCH_SIZE = 1000;
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 250;
 const MS_PER_DAY = 86_400_000;
+/**
+ * Rows per reply of the scan of what is already cached. The rows are ~36 KB on
+ * disk and only two small fields are returned, so the default reply size would have the
+ * database read gigabytes between two looks at the abort flag.
+ */
+const SKIP_SCAN_BATCH_SIZE = 1000;
 
 /** Cooperative abort handle (a plain mutable flag, so callers can trap SIGINT). */
 export interface SeedSignal {
@@ -63,7 +78,11 @@ export interface SeedResult {
   skipped: number;
   /** Prefixes that failed after all retries (candidates for a re-run). */
   failed: string[];
-  /** Whether the run stopped early because of a cooperative abort. */
+  /**
+   * Whether a cooperative abort left prefixes untried: never taken, or given up
+   * with attempts left. False when it came too late to cost anything, and a prefix
+   * that had used every attempt by then is in `failed`.
+   */
   aborted: boolean;
 }
 
@@ -80,16 +99,26 @@ async function sleep(ms: number): Promise<void> {
 async function loadSkipSet(
   force: boolean,
   staleAfterDays: number | undefined,
+  signal: SeedSignal | undefined,
 ): Promise<Set<string>> {
   if (force) return new Set<string>();
   const skip = new Set<string>();
-  const filter: Record<string, unknown> = {};
-  if (staleAfterDays !== undefined) {
-    filter.fetchedAt = { $gte: new Date(Date.now() - staleAfterDays * MS_PER_DAY) };
-  }
-  const cursor = PwnedRangeCache.find(filter, { prefix: 1 }).lean().cursor();
-  for await (const doc of cursor) {
-    skip.add(doc.prefix);
+  const freshSince =
+    staleAfterDays === undefined ? undefined : new Date(Date.now() - staleAfterDays * MS_PER_DAY);
+  // The age is judged here, not by the query: no index serves it, so a filter would
+  // let the database walk every stale row before it answered once.
+  const cursor = PwnedRangeCache.find({}, { prefix: 1, fetchedAt: 1 })
+    .lean()
+    .cursor({ batchSize: SKIP_SCAN_BATCH_SIZE });
+  try {
+    for await (const doc of cursor) {
+      // An incomplete set is harmless: after an abort no prefix is taken.
+      if (signal?.aborted) break;
+      if (freshSince === undefined || doc.fetchedAt >= freshSince) skip.add(doc.prefix);
+    }
+  } finally {
+    // Leaving the loop early does not close a Mongoose cursor.
+    await cursor.close();
   }
   return skip;
 }
@@ -104,28 +133,34 @@ export async function seedBreachCorpus(opts: SeedOptions = {}): Promise<SeedResu
   const signal = opts.signal;
   const total = Math.max(0, to - from + 1);
 
-  const skip = await loadSkipSet(opts.force ?? false, opts.staleAfterDays);
+  const skip = await loadSkipSet(opts.force ?? false, opts.staleAfterDays, signal);
 
   const result: SeedResult = { fetched: 0, skipped: 0, failed: [], aborted: false };
   let ops: AnyBulkWriteOperation<IPwnedRangeCache>[] = [];
   let cursor = from;
   let processed = 0;
+  // The first fatal error. Boxed, because `undefined` can be thrown too; read
+  // through a function, because another worker may set it during any await.
+  let fatal: { error: unknown } | undefined;
+  const failure = (): { error: unknown } | undefined => fatal;
 
   const flush = async (): Promise<void> => {
     if (ops.length === 0) return;
     const batch = ops;
     ops = [];
-    // A write failure here (e.g. disk exhaustion) is surfaced to the caller
-    // (the CLI logs it and exits non-zero); a re-run resumes from what landed.
+    // A write failure here (e.g. disk exhaustion) is fatal: it stops the run and
+    // reaches the caller (the CLI logs it and exits non-zero); a re-run resumes
+    // from what landed.
     // NOTE: validators are deliberately NOT run on these upserts — Mongoose's
     // `required` check on a String rejects '', and an EMPTY range is legitimate
     // (a prefix with no real breached suffixes). See the same note in getRange.
     await PwnedRangeCache.bulkWrite(batch, { ordered: false });
   };
 
-  const fetchWithRetry = async (prefix: string): Promise<string | null> => {
+  /** The range, `null` when every attempt failed, `undefined` when the run stopped first. */
+  const fetchWithRetry = async (prefix: string): Promise<string | null | undefined> => {
     for (let attempt = 0; attempt <= retries; attempt++) {
-      if (signal?.aborted) return null;
+      if (failure() || signal?.aborted) return undefined;
       try {
         return await fetchRangeFromHibp(prefix);
       } catch {
@@ -135,46 +170,59 @@ export async function seedBreachCorpus(opts: SeedOptions = {}): Promise<SeedResu
     return null;
   };
 
+  // A worker never rejects. `Promise.all` would otherwise reject at the first
+  // failure and leave the others fetching and writing after the caller had
+  // released its lock. The loop sits directly inside the `try` so that a
+  // synchronous throw is latched before any other worker runs again.
   const worker = async (): Promise<void> => {
-    for (;;) {
-      if (signal?.aborted) {
-        result.aborted = true;
-        return;
-      }
-      const n = cursor++;
-      if (n > to) return;
-      processed++;
-      const prefix = toPrefixHex(n);
-      if (skip.has(prefix)) {
-        result.skipped++;
-      } else {
-        const range = await fetchWithRetry(prefix);
-        if (range === null) {
-          if (signal?.aborted) {
+    try {
+      // The end of the range is checked before the abort: an abort that finds
+      // nothing left to take has left nothing undone.
+      while (cursor <= to) {
+        if (failure()) return;
+        if (signal?.aborted) {
+          result.aborted = true;
+          return;
+        }
+        const prefix = toPrefixHex(cursor++);
+        processed++;
+        if (skip.has(prefix)) {
+          result.skipped++;
+        } else {
+          const range = await fetchWithRetry(prefix);
+          // The run failed while this range was in flight: it is not written.
+          if (failure()) return;
+          if (range === undefined) {
             result.aborted = true;
             return;
           }
-          result.failed.push(prefix);
-        } else {
-          ops.push({
-            updateOne: {
-              filter: { prefix },
-              update: { $set: { range, source: 'seed', fetchedAt: new Date() } },
-              upsert: true,
-            },
-          });
-          result.fetched++;
-          if (ops.length >= batchSize) await flush();
+          if (range === null) {
+            result.failed.push(prefix);
+          } else {
+            ops.push({
+              updateOne: {
+                filter: { prefix },
+                update: { $set: { range, source: 'seed', fetchedAt: new Date() } },
+                upsert: true,
+              },
+            });
+            result.fetched++;
+            if (ops.length >= batchSize) await flush();
+          }
+        }
+        if (opts.onProgress && processed % 1000 === 0) {
+          opts.onProgress(processed, total, result.failed.length);
         }
       }
-      if (opts.onProgress && processed % 1000 === 0) {
-        opts.onProgress(processed, total, result.failed.length);
-      }
+    } catch (error: unknown) {
+      fatal ??= { error };
     }
   };
 
   const workerCount = Math.min(concurrency, Math.max(1, total));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const failed = failure();
+  if (failed) throw failed.error;
   await flush();
   if (opts.onProgress) opts.onProgress(processed, total, result.failed.length);
   return result;
