@@ -1,4 +1,4 @@
-import { rowsToRecords, toLowerKeyed, pick } from '../csv';
+import { rowsToRecords, toLowerKeyed, pick, pickCredential } from '../csv';
 import { buildLogin } from '../itemBuilders';
 import type { ParsedImportItem } from '../types';
 
@@ -17,8 +17,8 @@ export function parseChrome(text: string): ParsedImportItem[] {
     const lc = toLowerKeyed(rec);
     const name = pick(lc, 'name');
     const url = pick(lc, 'url');
-    const username = pick(lc, 'username');
-    const password = pick(lc, 'password');
+    const username = pickCredential(lc, 'username');
+    const password = pickCredential(lc, 'password');
     const notes = pick(lc, 'note', 'notes');
     if (!name && !url && !username && !password) continue;
     items.push(buildLogin({ name, urls: [url], username, password, notes }));

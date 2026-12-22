@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { parseImportData, detectCsvFormat } from '../../src/services/import';
 import { computeItemIdentity } from '../../src/services/import/identity';
 import type { ParsedImportItem } from '../../src/services/import';
+import { describeExactCredentialCells, FIXTURE_URL } from './credentialCells';
 
 function login(item: ParsedImportItem): Record<string, unknown> {
   expect(item.itemType).toBe('login');
@@ -211,5 +212,35 @@ describe('Chrome/Edge CSV', () => {
 
   it('is auto-detected', () => {
     expect(detectCsvFormat(csv)).toBe('chrome');
+  });
+});
+
+describeExactCredentialCells({
+  format: 'chrome',
+  headers: ['name', 'url', 'username', 'password', 'note'],
+  username: 'username',
+  password: 'password',
+  cells: { name: 'Example', url: FIXTURE_URL },
+  nameFor: () => 'Example',
+});
+
+describeExactCredentialCells({
+  format: 'firefox',
+  headers: ['url', 'username', 'password', 'httpRealm', 'formActionOrigin', 'guid'],
+  username: 'username',
+  password: 'password',
+  cells: { url: FIXTURE_URL, guid: '{guid-1}' },
+  // A blank username adds nothing to the derived name.
+  nameFor: (username) => (username.trim() === '' ? 'x.example' : `x.example (${username.trim()})`),
+});
+
+describe('Chrome/Edge CSV: an unquoted white-space cell', () => {
+  it('is imported exactly, at the very end of the file too', () => {
+    const { items } = parseImportData(
+      'chrome',
+      'name,url,username,password\nExample,https://x.example,bob,   ',
+    );
+    expect(items).toHaveLength(1);
+    expect(login(items[0]!).password).toBe('   ');
   });
 });

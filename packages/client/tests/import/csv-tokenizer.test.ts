@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { parseCsv, rowsToRecords, toLowerKeyed, pick } from '../../src/services/import/csv';
+import {
+  parseCsv,
+  rowsToRecords,
+  toLowerKeyed,
+  pick,
+  pickCredential,
+} from '../../src/services/import/csv';
 import { toUriEntry, hostFromUrl } from '../../src/services/import/uri';
 
 describe('parseCsv (RFC-4180)', () => {
@@ -72,6 +78,35 @@ describe('toLowerKeyed / pick', () => {
     expect(pick(lc, 'url')).toBe('https://x');
     expect(pick(lc, 'username', 'user')).toBe('bob');
     expect(pick(lc, 'missing')).toBe('');
+  });
+});
+
+describe('pickCredential', () => {
+  it.each(['   ', '\t', ' secret ', '\u00A0'])(
+    'returns %j exactly as the cell holds it',
+    (value) => {
+      expect(pickCredential(toLowerKeyed({ Password: value }), 'password')).toBe(value);
+    },
+  );
+
+  it('falls through an empty cell to the next name, and gives an empty string when none is left', () => {
+    const lc = toLowerKeyed({ Username: '', User: 'bob' });
+    expect(pickCredential(lc, 'username', 'user')).toBe('bob');
+    expect(pickCredential(lc, 'username')).toBe('');
+    expect(pickCredential(lc, 'missing')).toBe('');
+  });
+
+  it('takes a white-space cell over a later one, where pick treats it as absent', () => {
+    const lc = toLowerKeyed({ Username: '   ', User: 'bob' });
+    expect(pickCredential(lc, 'USERNAME', 'User')).toBe('   ');
+    expect(pick(lc, 'username', 'user')).toBe('bob');
+    expect(pick(lc, 'username')).toBe('');
+  });
+
+  it('reads a column named like an Object.prototype member as absent', () => {
+    // The inherited value is an object or a function, never a cell.
+    expect(pickCredential({}, '__proto__')).toBe('');
+    expect(pickCredential({}, 'constructor')).toBe('');
   });
 });
 

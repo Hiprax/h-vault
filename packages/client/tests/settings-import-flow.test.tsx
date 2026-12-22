@@ -283,20 +283,20 @@ function acceptImport(counts: { insertedCount: number; updatedCount: number }) {
 const OLD_PASSWORD = 'old-github-password';
 
 /** The vault already holds this GitHub login for `octocat`. */
-function existingGithubItem() {
+function existingGithubItem({ name = 'Work GitHub', password = OLD_PASSWORD } = {}) {
   return {
     _id: EXISTING_ID,
     userId: USER_ID,
     itemType: 'login',
     tags: [],
     favorite: false,
-    encryptedName: seal('Work GitHub'),
+    encryptedName: seal(name),
     nameIv: 'iv',
     nameTag: 'tag',
     encryptedData: seal(
       JSON.stringify({
         username: 'octocat',
-        password: OLD_PASSWORD,
+        password,
         uris: [{ uri: 'https://github.com', match: 'domain' }],
       }),
     ),
@@ -774,6 +774,91 @@ describe('SettingsPage import flow', () => {
     // …and the password it replaced is recoverable from history, bound to that row.
     expect(history).toHaveLength(1);
     expect(openHistoryEntry(history?.[0], EXISTING_ID)).toBe(OLD_PASSWORD);
+  });
+
+  describe('a password that differs from the stored one only in Unicode composition', () => {
+    // Drawn identically, different strings: precomposed, and "e" + combining acute.
+    const COMPOSED = 'caf\u00E9';
+    const DECOMPOSED = 'cafe\u0301';
+    const csv = (password: string): string =>
+      `url,username,password\nhttps://github.com,octocat,${password}`;
+
+    beforeEach(() => {
+      // Named as the Firefox parser names the row, so the password is the ONLY
+      // difference: any other one would make this an update whatever the key does.
+      mockListItemsApi.mockResolvedValue(
+        itemsPage([existingGithubItem({ name: 'github.com (octocat)', password: COMPOSED })]),
+      );
+    });
+
+    it('is confirmed as one password change and sent as one update', async () => {
+      mockImportVaultApi.mockImplementation(acceptImport({ insertedCount: 0, updatedCount: 1 }));
+      await renderSettings();
+      startFirefoxImport(csv(DECOMPOSED));
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+      });
+      await waitFor(() => expect(screen.getByText('Confirm import changes')).toBeInTheDocument());
+      expect(screen.getByText(/will modify 1 existing item\b/)).toBeInTheDocument();
+      expect(screen.getByText(/1 password.* will change/)).toBeInTheDocument();
+      expect(mockImportVaultApi).not.toHaveBeenCalled();
+
+      await act(async () => {
+        fireEvent.click(screen.getByText('Apply Changes'));
+      });
+      const summary = await importSummary();
+      // Not "already up to date".
+      expect(summary?.title).toBe('Imported 0 items, 1 updated (1 rows)');
+
+      const { inserts, updates } = lastImportBody().operations;
+      expect(inserts).toEqual([]);
+      expect(updates.map((update) => update.id)).toEqual([EXISTING_ID]);
+      const update = updates[0] ?? {};
+      const sent = JSON.parse(openSentField(update, 'data', dataAad('login', EXISTING_ID))) as {
+        password: string;
+      };
+      expect(sent.password).toBe(DECOMPOSED);
+      const history = update.passwordHistory as SentHistoryEntry[] | undefined;
+      expect(history).toHaveLength(1);
+      expect(openHistoryEntry(history?.[0], EXISTING_ID)).toBe(COMPOSED);
+    });
+
+    it('is already up to date, unasked and unsent, when the string is the same', async () => {
+      await renderSettings();
+      startFirefoxImport(csv(COMPOSED));
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+      });
+      const summary = await importSummary();
+      expect(summary?.title).toBe('Imported 0 items, 1 already up to date (1 rows)');
+      expect(screen.queryByText('Confirm import changes')).not.toBeInTheDocument();
+      expect(mockImportVaultApi).not.toHaveBeenCalled();
+    });
+  });
+
+  it('sends a password of three spaces exactly, from the last cell of the pasted text', async () => {
+    // Nothing between the text box and the parser may trim the file either.
+    mockImportVaultApi.mockImplementation(acceptImport({ insertedCount: 1, updatedCount: 0 }));
+    await renderSettings();
+    startFirefoxImport('url,username,password\nhttps://door.example,bob,   ', 'skip');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    });
+    await importSummary();
+    await settleImportFlow();
+
+    const { inserts, updates } = lastImportBody().operations;
+    expect(updates).toEqual([]);
+    expect(inserts).toHaveLength(1);
+    const insert = inserts[0] ?? {};
+    const rowId = await insertRowId(insert);
+    expect(JSON.parse(openSentField(insert, 'data', dataAad('login', rowId)))).toMatchObject({
+      username: 'bob',
+      password: '   ',
+    });
   });
 
   it('never asks for confirmation when nothing existing would be modified', async () => {

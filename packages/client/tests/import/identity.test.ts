@@ -2,7 +2,9 @@ import { describe, it, expect, vi } from 'vitest';
 import { vaultItemDataSchemas } from '@hvault/shared';
 import {
   canonicalJson,
+  computeContentKey,
   computeItemIdentity,
+  computeItemKeys,
   normalizeHost,
   normalizeUsername,
   siteUri,
@@ -30,6 +32,13 @@ vi.mock('../../src/stores/authStore', () => {
 /** The documented field separator (NUL). */
 const SEP = '\u0000';
 const HEX_64 = /^[0-9a-f]{64}$/;
+
+/**
+ * One word in its two Unicode forms: canonically equivalent, drawn identically, and
+ * different strings of different lengths. Escaped, so no editor can merge them.
+ */
+const COMPOSED = 'caf\u00E9'; // U+00E9, precomposed
+const DECOMPOSED = 'cafe\u0301'; // "e" + U+0301 combining acute
 
 type Data = Record<string, unknown>;
 
@@ -257,11 +266,31 @@ describe('canonicalJson', () => {
     expect(canonicalJson({ uris: ['a', 'b'] })).not.toBe(canonicalJson({ uris: ['b', 'a'] }));
   });
 
-  it('NFC-normalizes strings so equivalent encodings serialize identically', () => {
-    const composed = 'caf\u00E9'; // U+00E9, precomposed
-    const decomposed = 'cafe\u0301'; // "e" + U+0301 combining acute
-    expect(composed).not.toBe(decomposed);
-    expect(canonicalJson({ note: decomposed })).toBe(canonicalJson({ note: composed }));
+  it('keeps the exact characters of a string, so two Unicode forms of one word stay distinct', () => {
+    expect([COMPOSED.length, DECOMPOSED.length]).toEqual([4, 5]);
+    expect(COMPOSED.normalize('NFC')).toBe(DECOMPOSED.normalize('NFC'));
+
+    expect(canonicalJson({ note: DECOMPOSED })).toBe(`{"note":"${DECOMPOSED}"}`);
+    expect(canonicalJson({ note: COMPOSED })).toBe(`{"note":"${COMPOSED}"}`);
+    // At every depth, inside arrays too.
+    expect(canonicalJson({ a: [{ b: DECOMPOSED }] })).not.toBe(
+      canonicalJson({ a: [{ b: COMPOSED }] }),
+    );
+  });
+
+  it('keeps two property names that differ only in composition as two properties', () => {
+    // Folding the names would make one overwrite the other, and a value would
+    // vanish from the hash: two items differing only there would look identical.
+    const both = { [COMPOSED]: 'composed value', [DECOMPOSED]: 'decomposed value' };
+    const parsed = JSON.parse(canonicalJson(both)) as Record<string, unknown>;
+
+    expect(Object.keys(parsed)).toHaveLength(2);
+    expect(parsed[COMPOSED]).toBe('composed value');
+    expect(parsed[DECOMPOSED]).toBe('decomposed value');
+    // Still independent of the order the names were inserted in.
+    expect(canonicalJson({ [DECOMPOSED]: 'decomposed value', [COMPOSED]: 'composed value' })).toBe(
+      canonicalJson(both),
+    );
   });
 
   it('drops undefined properties and emits null for a top-level undefined', () => {
@@ -325,6 +354,40 @@ describe('computeItemIdentity — logins with a discriminating key', () => {
   it('is deterministic across calls', async () => {
     const item = login('GitHub', { username: 'octocat', uris: uris('https://github.com') });
     expect(await computeItemIdentity(item)).toBe(await computeItemIdentity(item));
+  });
+});
+
+describe('content keys are exact while the logical login key is not', () => {
+  const account = (username: string, password: string) =>
+    login('GitHub', { username, password, uris: uris('https://github.com') });
+
+  it('gives two passwords that differ only in composition different content keys', async () => {
+    const composed = await computeContentKey(account('octocat', COMPOSED));
+    const decomposed = await computeContentKey(account('octocat', DECOMPOSED));
+    expect(composed).not.toBe(decomposed);
+    // Positive control: the same bytes still give the same key.
+    expect(await computeContentKey(account('octocat', DECOMPOSED))).toBe(decomposed);
+  });
+
+  it('still matches one account whose username is written in the two forms', async () => {
+    const composed = await computeItemKeys(account('\u00C5ngstrom', 'pw'));
+    const decomposed = await computeItemKeys(account('A\u030Angstrom', 'pw'));
+    expect(decomposed.identityKey).toBe(composed.identityKey);
+    expect(composed.identityKey).toBe(['login', 'github.com', '\u00E5ngstrom'].join(SEP));
+    // The same account, but not the same content: an overwrite has something to write.
+    expect(decomposed.contentKey).not.toBe(composed.contentKey);
+  });
+
+  it('keeps two notes apart whose text differs only in composition', async () => {
+    const note = (content: string) =>
+      computeItemIdentity({ itemType: 'note', name: 'Recovery', data: { content } });
+    expect(await note(COMPOSED)).not.toBe(await note(DECOMPOSED));
+  });
+
+  it('keeps two items apart whose name differs only in composition', async () => {
+    const note = (name: string) =>
+      computeItemIdentity({ itemType: 'note', name, data: { content: 'c' } });
+    expect(await note(COMPOSED)).not.toBe(await note(DECOMPOSED));
   });
 });
 

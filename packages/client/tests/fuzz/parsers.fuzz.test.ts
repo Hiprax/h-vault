@@ -179,7 +179,7 @@ function assertParserContract(
  * fast-check's own `unit: 'binary'` is documented as "any possible code point
  * (except half surrogate pairs)", and half surrogate pairs are precisely what
  * a hostile file carries: they survive `JSON.parse`, they reach
- * `String.prototype.normalize` in the identity hash, and they are what a
+ * `String.prototype.normalize` in the login identity key, and they are what a
  * naive `TextDecoder` round trip mangles. Drawing code UNITS rather than code
  * POINTS is the difference.
  */

@@ -237,6 +237,66 @@ describe('resolveImport — intra-file exact duplicates', () => {
   });
 });
 
+describe('resolveImport — text that differs only in Unicode composition', () => {
+  // Canonically equivalent, drawn identically, different strings. The resolver must
+  // never report one as the other: what it calls identical is not written.
+  const COMPOSED = 'caf\u00E9';
+  const DECOMPOSED = 'cafe\u0301';
+  const github = (password: string, tags: string[] = []): Inc =>
+    inc('login', 'GitHub', login('octocat', 'github.com', password), tags);
+  const note = (content: string): Inc => inc('note', 'Recovery', { content });
+
+  it('overwrite updates a login whose password differs only in composition', async () => {
+    const existing = [ex('e1', 'login', 'GitHub', login('octocat', 'github.com', COMPOSED))];
+    const incoming = [github(DECOMPOSED)];
+
+    const r = await resolveImport({ existing, incoming, strategy: 'overwrite' });
+    expect(r.unchanged).toHaveLength(0);
+    expect(r.updates).toHaveLength(1);
+    expect(r.updates[0]?.existing.id).toBe('e1');
+    expect(r.updates[0]?.incoming.data.password).toBe(DECOMPOSED);
+    expect(r.inserts).toHaveLength(0);
+    expect(countAll(r)).toBe(1);
+  });
+
+  it('skip still recognises that account and leaves the stored password alone', async () => {
+    const existing = [ex('e1', 'login', 'GitHub', login('octocat', 'github.com', COMPOSED))];
+
+    const r = await resolveImport({ existing, incoming: [github(DECOMPOSED)], strategy: 'skip' });
+    expect(r.duplicateSkipped).toHaveLength(1);
+    expect(r.inserts).toHaveLength(0);
+    expect(r.updates).toHaveLength(0);
+  });
+
+  it.each(['skip', 'overwrite'] as const)(
+    'keeps both rows of one file that differ only in composition (%s)',
+    async (strategy) => {
+      const incoming = [github(COMPOSED), github(DECOMPOSED)];
+
+      const r = await resolveImport({ existing: [], incoming, strategy });
+      expect(r.duplicateInFile).toHaveLength(0);
+      expect(r.inserts.map((item) => item.data.password)).toEqual([COMPOSED, DECOMPOSED]);
+      expect(countAll(r)).toBe(2);
+    },
+  );
+
+  it.each(['skip', 'overwrite'] as const)(
+    'inserts a note beside a stored one it differs from only in composition (%s)',
+    async (strategy) => {
+      // A note is identified by its exact content, so this is another note: never a
+      // duplicate to skip, and never an overwrite of the stored one, which keeps no
+      // history to recover the replaced text from.
+      const existing = [ex('n1', 'note', 'Recovery', { content: COMPOSED })];
+
+      const r = await resolveImport({ existing, incoming: [note(DECOMPOSED)], strategy });
+      expect(r.inserts.map((item) => item.data.content)).toEqual([DECOMPOSED]);
+      expect(r.duplicateSkipped).toHaveLength(0);
+      expect(r.unchanged).toHaveLength(0);
+      expect(r.updates).toHaveLength(0);
+    },
+  );
+});
+
 describe('resolveImport — matching scope exclusions', () => {
   it('never matches a trashed existing item', async () => {
     const existing = [

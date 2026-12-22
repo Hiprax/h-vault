@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change: an import tells apart two entries that differ only in how an accented letter is encoded (client).** "é" can be stored as one character or as "e" plus a combining accent; the two look the same but are different text. A note, card, identity, secret, or login without a site or username that differs from a stored one only in this way is now added as a separate entry instead of being skipped as a duplicate, and an `overwrite` import may ask you to confirm an update whose only difference cannot be seen. A login is still recognised as the same account when only its username's encoding differs.
+- **Behaviour change: a CSV username or password cell holding only spaces or tabs is imported exactly, instead of as empty (client).** A row with nothing else in it is imported too, and when several columns can supply the username or password, such a cell now wins over a later one. An entry imported before this release has such a cell stored as empty: if it has no site, or no username beyond spaces, importing the same file again adds it a second time.
+
 ### Fixed
 
+- **An import no longer drops a changed password that differs from the stored one only in how an accented letter is encoded (client).** `overwrite` reported the entry as "already up to date" and kept the old password, and two such rows in one file were merged into one. A login matched by its site and username now gets the new password, with the previous one kept in its history.
+- **Usernames and passwords made only of spaces or tabs survive a CSV import (client)**, from Chrome/Edge, Firefox, LastPass, KeePass, 1Password, Bitwarden CSV and mapped generic CSV. Importing H-Vault's own Bitwarden or Chrome CSV export with `overwrite` replaced such a password with an empty one.
 - **Locking or signing out while a secret is still being copied no longer skips the clipboard erase (client).** The request was lost when that copy was the first one, or was waiting for an earlier secret's erase to finish, so the secret stayed on the clipboard behind the lock screen until its own deadline (30 seconds by default, up to 5 minutes). The erase now follows as soon as the copy completes and, like any other, is retried at your next interaction if the browser refuses it. Closing the tab in that moment asks for the same erase, but remains a best effort.
 
 ### Security

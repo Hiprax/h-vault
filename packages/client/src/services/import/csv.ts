@@ -113,14 +113,35 @@ export function toLowerKeyed(record: Record<string, string>): Record<string, str
 }
 
 /**
- * First non-empty value among the given (case-insensitive) column names.
+ * First non-blank value among the given (case-insensitive) column names: a cell
+ * holding only white space counts as absent. For names, URLs, notes, TOTP seeds and
+ * metadata; a username or password goes through {@link pickCredential}.
  * `lc` must be a lower-keyed record (see {@link toLowerKeyed}); `names` are
  * matched lower-cased.
  */
 export function pick(lc: Record<string, string>, ...names: string[]): string {
-  for (const n of names) {
-    const v = lc[n.toLowerCase()];
-    if (typeof v === 'string' && v.trim()) return v;
+  return firstCell(lc, names, (cell) => cell.trim() !== '');
+}
+
+/**
+ * {@link pick} for a username or password: the first cell that is not EMPTY,
+ * returned exactly as it is. White space is part of a credential, so a password of
+ * three spaces is a password; treating it as absent imported an empty one.
+ */
+export function pickCredential(lc: Record<string, string>, ...names: string[]): string {
+  return firstCell(lc, names, (cell) => cell !== '');
+}
+
+/** The first of the named cells that is `present`, verbatim, or `''`. */
+function firstCell(
+  lc: Record<string, string>,
+  names: readonly string[],
+  present: (cell: string) => boolean,
+): string {
+  for (const name of names) {
+    // A column named like an `Object.prototype` member reads back as that member.
+    const cell: unknown = lc[name.toLowerCase()];
+    if (typeof cell === 'string' && present(cell)) return cell;
   }
   return '';
 }
