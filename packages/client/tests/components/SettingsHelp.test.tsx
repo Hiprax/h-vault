@@ -20,7 +20,7 @@
  */
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { lazy } from 'react';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import SettingsHelp from '../../src/components/settings/SettingsHelp';
 import {
   SETTINGS_HELP_TOPICS,
@@ -54,6 +54,11 @@ const OUTLINES: Record<SettingsHelpTopic, readonly [string, ...string[]]> = {
 };
 
 const TOPICS = Object.keys(OUTLINES) as SettingsHelpTopic[];
+
+// The panel is a lazy chunk; loaded here so no query waits on a module load.
+beforeAll(async () => {
+  await import('../../src/components/ui/InfoTipPanel');
+});
 
 function renderTopic(topic: SettingsHelpTopic) {
   const { container } = render(<SettingsHelp topic={topic} />);

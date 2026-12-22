@@ -67,7 +67,8 @@ export const CHUNK_BUDGETS_KB = {
   // grammars. Every one of these was MEASURED from a real build.
   //
   // Only the chunks that need more than `DEFAULT_CHUNK_BUDGET_KB` have an entry,
-  // plus the entry chunk, which needs LESS. The rest — `decode`, `dom`, `image`,
+  // plus the ones held at or below it on purpose: the entry chunk, `pipeline`,
+  // and the two markup renderers whose parser moved to `vendor-parse5`. The rest — `decode`, `dom`, `image`,
   // `media`, `text`, `rehype-highlight`, `hast-util-to-dom`, all measured under
   // 20 KiB — sit under the default ceiling, which is itself far below anything
   // that could arrive there by accident.
@@ -95,10 +96,17 @@ export const CHUNK_BUDGETS_KB = {
    * language. A README with no code never fetches it.
    */
   lowlight: 960,
-  /** remark, micromark and the markdown-to-hast pipeline. Measured at ~264 KiB. */
-  markdown: 300,
-  /** `rehype-parse` (parse5), which reads a stored `.html` file. Measured at ~164 KiB. */
-  html: 200,
+  /** remark, micromark and the markdown-to-hast pipeline, without parse5. Measured at ~112 KiB. */
+  markdown: 128,
+  /** `rehype-parse`, which reads a stored `.html` file, without parse5. Measured at ~11 KiB. */
+  html: 24,
+  /**
+   * parse5 and its entity tables, the ONE copy both markup renderers share.
+   * Measured at ~160 KiB. Named by `sandboxManualChunks`, whose pattern also
+   * matches a nested install, so a second copy (what two parse5 majors in the tree
+   * used to cost) lands in this same chunk and breaches this ceiling.
+   */
+  'vendor-parse5': 192,
   /** The sanitize/highlight/to-DOM tail both markup renderers share. Measured at ~28 KiB. */
   pipeline: 48,
 

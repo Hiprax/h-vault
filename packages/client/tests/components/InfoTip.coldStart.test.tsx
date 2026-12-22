@@ -8,17 +8,29 @@
  * only thing that ever loads the panel. Splitting the steps into several tests
  * would make each one's starting state depend on the order the runner picks.
  *
- * The panel module is wrapped only to COUNT its loads; what it exports is the
- * real module, unchanged.
+ * The panel module is wrapped only to hold it back until the test says it has
+ * arrived, so "still on its way" is a state the test is in rather than one a slow
+ * or fast machine decides; what it then exports is the real module, unchanged.
  */
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { InfoTip } from '../../src/components/ui/InfoTip';
 
-const panelModule = vi.hoisted(() => ({ loads: 0 }));
+const panelModule = vi.hoisted(() => {
+  const signal = () => {
+    let fire!: () => void;
+    const fired = new Promise<void>((resolve) => {
+      fire = resolve;
+    });
+    return { fire, fired };
+  };
+  return { loads: 0, requested: signal(), arrival: signal() };
+});
 
 vi.mock('../../src/components/ui/InfoTipPanel', async (importOriginal) => {
   panelModule.loads += 1;
+  panelModule.requested.fire();
+  await panelModule.arrival.fired;
   return importOriginal<typeof import('../../src/components/ui/InfoTipPanel')>();
 });
 
@@ -44,7 +56,7 @@ describe('InfoTip: the first open', () => {
 
     // Focus alone starts both fetches, the caller's body and the panel, and opens nothing.
     fireEvent.focus(trigger);
-    await vi.dynamicImportSettled();
+    await panelModule.requested.fired;
     expect(onPreload).toHaveBeenCalledTimes(1);
     expect(panelModule.loads).toBe(1);
     expect(screen.queryByRole('dialog')).toBeNull();
@@ -59,6 +71,13 @@ describe('InfoTip: the first open', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(before);
 
+    // The panel arrives. Awaited itself, so its load time is not on the query's clock.
+    panelModule.arrival.fire();
+    await act(async () => {
+      await import('../../src/components/ui/InfoTipPanel');
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
     // The cancelled press's request for focus is gone: a hover then opens the
     // panel without taking focus from where it is.
     fireEvent.pointerEnter(trigger, { pointerType: 'mouse' });
@@ -68,7 +87,6 @@ describe('InfoTip: the first open', () => {
     // And a press now pins it and moves focus in, as on every later open.
     fireEvent.click(trigger);
     expect(document.activeElement).toBe(dialog);
-    expect(panelModule.loads).toBe(1);
     expect(onPreload).toHaveBeenCalledTimes(1);
   });
 });

@@ -253,15 +253,41 @@ describe('authController — login2fa record-integrity guards', () => {
 });
 
 describe('authController — a backup code is consumed exactly once under a concurrent race', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('issues tokens to exactly one of two simultaneous logins using the same backup code', async () => {
     const rawCode = 'abcdef0123456789';
     const { user } = await create2faUser([rawCode]);
+
+    // Two requests sent together need not overlap: on a busy machine one can finish
+    // before the other reads the account, which then sees no such code and is
+    // rightly told TWO_FA_INVALID. The race is the case where BOTH have verified
+    // the code, so each is held at the write that spends it until both are there.
+    const real = User.findOneAndUpdate.bind(User) as (...args: unknown[]) => {
+      select: (fields: string) => Promise<unknown>;
+    };
+    let arrived = 0;
+    let release!: () => void;
+    const bothArrived = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(User, 'findOneAndUpdate').mockImplementation(((...args: unknown[]) => ({
+      select: async (fields: string) => {
+        arrived += 1;
+        if (arrived === 2) release();
+        await bothArrived;
+        return real(...args).select(fields);
+      },
+    })) as never);
 
     const [a, b] = await Promise.all([
       post2fa(request.agent(app), await makeTempToken(user.id), rawCode),
       post2fa(request.agent(app), await makeTempToken(user.id), rawCode),
     ]);
 
+    expect(arrived).toBe(2);
     const statuses = [a.status, b.status].sort((x, y) => x - y);
     expect(statuses).toEqual([200, 401]);
 

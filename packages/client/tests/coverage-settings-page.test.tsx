@@ -15,7 +15,7 @@
  *    invalidated
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
@@ -33,6 +33,7 @@ import {
   MAX_DOCUMENTS_PER_ROTATION,
   deriveRowId,
 } from '@hvault/shared';
+import { loadSettingsLazyModules } from './settingsLazyModules';
 
 vi.hoisted(() => {
   if (typeof globalThis.window !== 'undefined') {
@@ -785,6 +786,8 @@ function documentRow(id: string) {
 function documentPage(rows: ReturnType<typeof documentRow>[], totalPages = 1) {
   return { data: { success: true, data: rows, pagination: { totalPages } } };
 }
+
+beforeAll(loadSettingsLazyModules);
 
 describe('SettingsPage — error paths and branches', () => {
   beforeEach(() => {

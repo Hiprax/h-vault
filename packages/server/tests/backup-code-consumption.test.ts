@@ -11,6 +11,7 @@ import bcrypt from 'bcryptjs';
 import { TOTP, Secret } from 'otpauth';
 import { CryptoManager } from '@hiprax/crypto';
 import app from '../src/app.js';
+import { RefreshToken } from '../src/models/RefreshToken.js';
 import { User } from '../src/models/User.js';
 // The helper moved with every other second-factor check into the one verifier.
 import { findMatchingBackupCodeIndex } from '../src/utils/secondFactor.js';
@@ -115,6 +116,7 @@ describe('2FA Backup Code Consumption', () => {
         .set('Cookie', cookie1)
         .send({ tempToken, code: rawCodes[0] });
       expect(res1.status).toBe(200);
+      const sessionsAfterFirst = await RefreshToken.countDocuments({ userId: user.id });
 
       // Create a new temp token for second attempt
       const tempToken2 = await signTwoFactorChallenge({ userId: user.id, purpose: '2fa_temp' });
@@ -127,6 +129,9 @@ describe('2FA Backup Code Consumption', () => {
         .set('Cookie', cookie2)
         .send({ tempToken: tempToken2, code: rawCodes[0] });
       expect(res2.status).toBe(401);
+      expect(res2.body.message).toBe('TWO_FA_INVALID');
+      expect(res2.headers['set-cookie']).toBeUndefined();
+      expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(sessionsAfterFirst);
     });
   });
 

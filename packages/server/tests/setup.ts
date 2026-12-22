@@ -1,13 +1,21 @@
 import type { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
-import { beforeAll, afterAll, afterEach, beforeEach } from 'vitest';
+import type request from 'supertest';
+import { beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { applyDeterminismPins, printSeedBannerOnce } from './determinism.js';
 import { installEgressGuard, withEgressAllowed } from './egressGuard.js';
 import { uninstallTestClock } from './clock.js';
 import { applyMongoKernelCompat } from './mongoKernelCompat.js';
 import { buildModelIndexes, createStandaloneMongo, setStandaloneUri } from './mongoHarness.js';
+import { stopSharedListeners, withSharedListeners } from './sharedListener.js';
 import { installRepoWriteGuard } from './tempDir.js';
 import { clearLoginThrottle } from '../src/utils/loginThrottle.js';
+
+// Every test file's `supertest` keeps one listener per app instead of opening one
+// per request, which exhausted the host's ephemeral ports (tests/sharedListener.ts).
+vi.mock('supertest', async (importOriginal) =>
+  withSharedListeners(await importOriginal<{ default: typeof request }>()),
+);
 
 // Vitest runs every test file in an isolated module graph but shares a single
 // `process`. The test harness (Vitest's per-file error handlers,
@@ -195,6 +203,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+  await stopSharedListeners();
   await mongoose.disconnect();
   await mongoServer.stop();
 });

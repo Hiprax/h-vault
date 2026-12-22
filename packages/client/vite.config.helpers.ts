@@ -138,6 +138,11 @@ export function manualChunks(id: string): string | undefined {
  *   - `vendor-prettier-markdown`
  *   - `vendor-prettier-yaml`
  *
+ * And ONE for parse5 with its entity tables, `vendor-parse5`. The `.html`
+ * renderer (`rehype-parse`) and the markdown one (`rehype-raw`) share a single
+ * copy, so without a name the bundler hoists it into `pipeline`, the tail both
+ * of them load, and that chunk's ceiling could then only be raised to fit it.
+ *
  * Everything else — the renderers, `lowlight`, `jsonrepair` — returns
  * `undefined` and keeps Vite's per-dynamic-import chunking, which is what put
  * each renderer in its own chunk in the first place. A blanket `node_modules`
@@ -151,6 +156,10 @@ export function manualChunks(id: string): string | undefined {
  */
 export function sandboxManualChunks(id: string): string | undefined {
   const path = id.replace(/\\/g, '/');
+
+  // Whole package names: `hast-util-from-parse5` and `stringify-entities` are
+  // other packages, and each stays with the renderer that imports it.
+  if (/\/node_modules\/(parse5|entities)\//.test(path)) return 'vendor-parse5';
 
   if (!path.includes('/node_modules/prettier/')) {
     // First-party source and every other dependency use Vite's default

@@ -20,12 +20,13 @@
  *  - Backup history display
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, type Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import React from 'react';
 import { deriveRowId } from '@hvault/shared';
 import { firstSkippedHeadingLevel, headingLevels } from './support/documentOutline';
+import { loadSettingsLazyModules } from './settingsLazyModules';
 
 // ---------------------------------------------------------------------------
 // Polyfill matchMedia for jsdom
@@ -450,6 +451,8 @@ function answerConfigWithoutDocuments(): void {
       : Promise.resolve({ data: {} }),
   );
 }
+
+beforeAll(loadSettingsLazyModules);
 
 describe('SettingsPage', () => {
   beforeEach(async () => {

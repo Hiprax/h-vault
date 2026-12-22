@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "recordedAt": "2026-11-25",
-  "commit": "beda891",
+  "recordedAt": "2026-12-22",
+  "commit": "5440a67",
   "tests": {
-    "count": 15124
+    "count": 15133
   },
   "coverage": {
     "diff": 100
@@ -21,8 +21,8 @@
     "moderate": 0
   },
   "suppressions": {
-    "count": 32,
-    "totalHits": 41
+    "count": 29,
+    "totalHits": 38
   },
   "packages": {
     "packages/shared": {
@@ -195,7 +195,7 @@
         ]
       },
       "tests": {
-        "count": 6226
+        "count": 6234
       }
     },
     "packages/client": {
@@ -474,7 +474,7 @@
         ]
       },
       "tests": {
-        "count": 7014
+        "count": 7015
       }
     },
     "e2e": {
@@ -553,6 +553,7 @@
       "bundle.budgetKb.pipeline",
       "bundle.budgetKb.sandbox",
       "bundle.budgetKb.vendor-core",
+      "bundle.budgetKb.vendor-parse5",
       "bundle.budgetKb.vendor-prettier-core",
       "bundle.budgetKb.vendor-prettier-json",
       "bundle.budgetKb.vendor-prettier-markdown",
@@ -713,19 +714,20 @@
       "spectral": 1
     }
   },
-  "reason": "App-shell scroll fix (0.23.1): bank the measured improvements of a fully green run on this tree - three new e2e tests (app-shell-scroll.spec.ts, 254 -> 257), client linesTotal 13895 -> 13896 (the railToggleLabel line), and the test counts earlier commits left unbanked (total 15104 -> 15124, server 6210 -> 6226, shared 1626 -> 1627).",
+  "reason": "pre-launch security update: three accepted advisories fixed, suppression ledger reduced, tighter viewer chunk budgets, server test listener reuse",
   "bundle": {
     "budgetKb": {
       "VaultItemForm": 230,
-      "html": 200,
+      "html": 24,
       "index_esm": 280,
       "lowlight": 960,
       "main": 850,
-      "markdown": 300,
+      "markdown": 128,
       "passwordStrength_worker": 850,
       "pipeline": 48,
       "sandbox": 24,
       "vendor-core": 220,
+      "vendor-parse5": 192,
       "vendor-prettier-core": 320,
       "vendor-prettier-json": 344,
       "vendor-prettier-markdown": 300,
@@ -828,7 +830,7 @@
     "unignored": 0
   },
   "osv": {
-    "accepted": 3,
+    "accepted": 0,
     "vulnerabilities": 0
   }
 }

@@ -15,7 +15,7 @@
  *    than resolving against an incomplete list.
  */
 import React from 'react';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, cleanup, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { createHash } from 'node:crypto';
@@ -26,6 +26,7 @@ import {
   importInsertItemSchema,
   importUpdateItemSchema,
 } from '@hvault/shared';
+import { loadSettingsLazyModules } from './settingsLazyModules';
 
 const mockToast = vi.fn();
 const mockGetProfileApi = vi.fn();
@@ -376,6 +377,8 @@ function lastImportBody() {
     };
   };
 }
+
+beforeAll(loadSettingsLazyModules);
 
 describe('SettingsPage import flow', () => {
   beforeEach(() => {

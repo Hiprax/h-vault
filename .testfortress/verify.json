@@ -386,7 +386,7 @@
       "area": "supply-chain provenance",
       "detail": "No SBOM is produced or published. The three release images are published to a public registry with a signed build-provenance attestation per index, but with no bill of materials beside it. The dependency surface is gated three ways (`audit:deps` advisories, `audit:licenses` allowlist, Trivy over all three images), but none of them emits a bill of materials a downstream consumer could read.",
       "ledger": ["SUP-0030"],
-      "review": "2026-12-23"
+      "review": "2027-01-20"
     },
     {
       "area": "rendered-output and degraded-network testing",
@@ -398,7 +398,7 @@
       "area": "fault injection beyond process death",
       "detail": "No chaos testing. The topology now has two stateful services (MongoDB and the Garage object store) and no service mesh. The failure modes driven today are process death and refusal: `test:recovery` SIGKILLs a real process at eight injection points over the vault and three over the document store, and the storage circuit breaker has its own suite. Nothing injects a partition, added latency or a stalled peer between the application and either service.",
       "ledger": ["SUP-0038"],
-      "review": "2026-12-23"
+      "review": "2027-01-20"
     },
     {
       "area": "platform matrix",

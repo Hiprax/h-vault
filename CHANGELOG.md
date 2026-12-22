@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Security
+
+- **Mongoose 9.13.5 and MongoDB driver 7.9.1 (server)**, fixing GHSA-25v4-hrwm-qj9f, GHSA-xfcm-rmv3-crmq and GHSA-5554-xpxf-j3jr (bypasses of Mongoose's `sanitizeFilter` and `sanitizeProjection`) and GHSA-c5cf-gf4q-92vj (OIDC sign-in to the database); H-Vault uses none of those three features. The driver also keeps connection-string credentials out of its error messages (CVE-2026-129930).
+- **parse5 8.1.1 in the isolated document viewer**, fixing GHSA-wp8c-jm64-5g84: a crafted HTML or Markdown document could crash its own preview. The two previews now share one copy of the parser, so the viewer's scripts are about 144 KiB smaller in total.
+- **cross-spawn 7.1.2 and semver 7.8.6** among the production packages npm installs (the application image already left cross-spawn out), fixing GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (Windows only) and GHSA-rfgr-cjwv-66j6.
+- **Development toolchain moved off vulnerable releases** of tar (8.0.5), glob (14), minimatch (11), terser (5.51.4) and the test database's own copy of the MongoDB driver, through root `overrides` where no released parent asks for the fixed version. The application image never contained them; the index-bootstrap image, which carries the development tree, gets the fixed versions with the next release image.
+
 ## [0.23.1] - 2026-11-25
 
 ### Fixed

@@ -3,7 +3,7 @@
  * mount, never over another modal, never while the first-run guide is showing,
  * never from a later refresh, and never again after a failed load.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { makeStatus, makeUpdate } from './fixtures';
@@ -67,6 +67,14 @@ async function mount() {
   }
   return view;
 }
+
+// Both are lazy chunks; loaded here so no query waits on a module load.
+beforeAll(async () => {
+  await Promise.all([
+    import('../../src/components/releases/UpdateAvailableBanner'),
+    import('../../src/components/releases/WhatsNewDialog'),
+  ]);
+});
 
 beforeEach(() => {
   _resetReleaseStoreForTests();

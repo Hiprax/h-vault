@@ -13,10 +13,11 @@
  * the placement RULES are pinned in `tests/lib/popoverPlacement.test.ts`, and
  * here only that the panel is placed from the trigger, the panel and the window.
  *
- * The panel is a lazy chunk (`InfoTipPanel`). The `beforeAll` below opens one
- * panel and waits for it, which resolves that lazy component for the whole file,
- * so every test here sees the panel render in the same act as the event that
- * opened it, in any order the runner picks. The first open, while the chunk is
+ * The panel is a lazy chunk (`InfoTipPanel`). The `beforeAll` below loads that
+ * module, then opens one panel, which resolves the lazy component for the whole
+ * file, so every test here sees the panel render in the same act as the event
+ * that opened it, in any order the runner picks. The module is awaited itself:
+ * loading it takes as long as the machine is busy, which no query timeout knows. The first open, while the chunk is
  * still on its way, is pinned on its own in `InfoTip.coldStart.test.tsx`.
  */
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -28,6 +29,7 @@ const LABEL = 'Help: what this setting does';
 const TITLE = 'This setting, explained';
 
 beforeAll(async () => {
+  await import('../../src/components/ui/InfoTipPanel');
   render(
     <InfoTip label="Warm-up" title="Warm-up">
       <p>Warm-up</p>

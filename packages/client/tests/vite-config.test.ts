@@ -214,6 +214,26 @@ describe('sandboxManualChunks (the document sandbox build)', () => {
     );
   });
 
+  it('gives the HTML parser both markup renderers share a chunk of its own', () => {
+    // `rehype-parse` (a stored `.html`) and `rehype-raw` (raw HTML inside
+    // markdown) resolve to ONE copy of parse5. Unnamed, the bundler hoists it into
+    // `pipeline`, the small tail whose 48 KiB ceiling is there to notice growth.
+    expect(sandboxManualChunks('/repo/node_modules/parse5/dist/index.js')).toBe('vendor-parse5');
+    expect(sandboxManualChunks('/repo/node_modules/entities/dist/decode.js')).toBe('vendor-parse5');
+    expect(sandboxManualChunks('C:\\repo\\node_modules\\parse5\\dist\\index.js')).toBe(
+      'vendor-parse5',
+    );
+    // Whole package names only: these are the small adapters around the parser
+    // and a different entity table, and each stays with the renderer that uses it.
+    expect(
+      sandboxManualChunks('/repo/node_modules/hast-util-from-parse5/lib/index.js'),
+    ).toBeUndefined();
+    expect(
+      sandboxManualChunks('/repo/node_modules/stringify-entities/lib/index.js'),
+    ).toBeUndefined();
+    expect(manualChunks('/repo/node_modules/parse5/dist/index.js')).toBeUndefined();
+  });
+
   it('groups nothing else at all', () => {
     // The renderers, the markdown substrate, `lowlight` and `jsonrepair` all keep
     // Vite's per-dynamic-import chunking, which is what put each renderer in its
@@ -251,25 +271,28 @@ describe('sandboxManualChunks (the document sandbox build)', () => {
     // ever returns is a ceiling that can never be exceeded and therefore a gate
     // that can never fire.
     const modules = [
-      'standalone.mjs',
-      'index.mjs',
-      'doc.mjs',
-      'plugins/babel.mjs',
-      'plugins/estree.mjs',
-      'plugins/markdown.mjs',
-      'plugins/yaml.mjs',
-      'plugins/acorn.mjs',
-      'plugins/glimmer.mjs',
-      'plugins/postcss.mjs',
-      'plugins/typescript.mjs',
+      'prettier/standalone.mjs',
+      'prettier/index.mjs',
+      'prettier/doc.mjs',
+      'prettier/plugins/babel.mjs',
+      'prettier/plugins/estree.mjs',
+      'prettier/plugins/markdown.mjs',
+      'prettier/plugins/yaml.mjs',
+      'prettier/plugins/acorn.mjs',
+      'prettier/plugins/glimmer.mjs',
+      'prettier/plugins/postcss.mjs',
+      'prettier/plugins/typescript.mjs',
+      'parse5/dist/index.js',
+      'entities/dist/decode.js',
     ];
     const emitted = new Set(
       modules
-        .map((file) => sandboxManualChunks(`/repo/node_modules/prettier/${file}`))
+        .map((file) => sandboxManualChunks(`/repo/node_modules/${file}`))
         .filter((name): name is string => name !== undefined),
     );
 
     expect([...emitted].sort()).toEqual([
+      'vendor-parse5',
       'vendor-prettier-core',
       'vendor-prettier-json',
       'vendor-prettier-markdown',
@@ -279,10 +302,10 @@ describe('sandboxManualChunks (the document sandbox build)', () => {
     for (const name of emitted) {
       expect(budgets[name], `${name} has no budget`).toBeGreaterThan(0);
     }
-    // And no budgeted `vendor-prettier-*` key is orphaned: every one of them is
-    // a name this function actually produces.
+    // And no budgeted `vendor-prettier-*` or `vendor-parse5` key is orphaned:
+    // every one of them is a name this function actually produces.
     const budgeted = Object.keys(CHUNK_BUDGETS_KB).filter((key) =>
-      key.startsWith('vendor-prettier-'),
+      /^vendor-(prettier-|parse5$)/.test(key),
     );
     expect(budgeted.sort()).toEqual([...emitted].sort());
   });
