@@ -3692,7 +3692,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Delete the account',
         description:
-          'Permanently deletes the account and everything it owns: vault items, folders, documents and their stored objects, uploads in progress, sessions, trusted devices, and its own audit and backup logs. Requires the password, and a current TOTP code (not a backup code) when two-factor authentication is enabled. Cannot be undone. ' +
+          'Permanently deletes the account and everything it owns: vault items, folders, documents and their stored objects, uploads in progress, sessions, trusted devices, and its own audit and backup logs. Requires the password, and a current TOTP code (not a backup code) when two-factor authentication is enabled. Cannot be undone. The refresh and CSRF cookies are cleared, unless the refresh cookie is the session of another account signed in on the same browser. ' +
           PASSWORD_VERIFY_BUDGET,
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('ReauthenticateWithCodeRequest'),

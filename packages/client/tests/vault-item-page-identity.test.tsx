@@ -219,11 +219,11 @@ describe('a history jump from one vault item to another', () => {
     });
   });
 
-  it("does not close the second item's editor when the first item's save finishes", async () => {
+  it("keeps the second item's editor and its draft when the first item's save finishes", async () => {
     const request = held();
     const reRead = held();
     // The re-read after a save empties the list and fills it again, as the real
-    // one does, so the editor is mounted afresh and shows what is stored.
+    // one does.
     const fetchItems = vi.fn(async () => {
       const { items } = useVaultStore.getState();
       useVaultStore.setState({ items: [], loading: true });
@@ -240,11 +240,14 @@ describe('a history jump from one vault item to another', () => {
     });
     await jumpToBravo();
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(username(), { target: { value: 'draft of bravo' } });
 
     await settle(request.release);
+    expect(useVaultStore.getState().items).toEqual([]);
+    expect(username()).toHaveValue('draft of bravo');
     await settle(reRead.release);
 
-    expect(username()).toHaveValue('bravo@example.com');
+    expect(username()).toHaveValue('draft of bravo');
     // The saved row still refreshes the offline copy, wherever the reader is.
     expect(fetchItems).toHaveBeenCalledTimes(1);
   });

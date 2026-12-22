@@ -63,6 +63,7 @@ import { UNOPENABLE_DOCUMENT_NAME } from '../src/services/documents/documentName
 import { loadUploadRecovery } from '../src/lib/lazyUploadRecovery.js';
 import { useAuthStore } from '../src/stores/authStore.js';
 import { DocumentDetailsRefusedError, useDocumentsStore } from '../src/stores/documentsStore.js';
+import { settleWithBackoff } from './support/realTurns.js';
 import {
   buildStoredDocument,
   memoryTarget,
@@ -1301,23 +1302,6 @@ describe('the rest of the paths', () => {
       vi.useRealTimers();
     });
 
-    async function settle<T>(promise: Promise<T>): Promise<T> {
-      let done = false;
-      const tracked = promise.finally(() => {
-        done = true;
-      });
-      // Real asynchronous work (Web Crypto, Blob reads) completes on the REAL event
-      // loop, so each step also yields one real macrotask before the fake clock
-      // moves again; the engine's 1, 2 and 4 s waits are then advanced as they arm.
-      for (let i = 0; i < 2_000 && !done; i += 1) {
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        });
-        await vi.advanceTimersByTimeAsync(1_000);
-      }
-      return tracked;
-    }
-
     it.each([
       [
         'a server fault on every part',
@@ -1329,7 +1313,7 @@ describe('the rest of the paths', () => {
       ],
     ])('stops on %s, cancelling the transfer', async (_label, list) => {
       refusals.part.push(...(list() as Refusal[]));
-      const { report } = await settle(restore({ backup: await backupOf([backupB]) }));
+      const { report } = await settleWithBackoff(restore({ backup: await backupOf([backupB]) }));
       expect(report.stopped?.stop).toBe('server-unavailable');
       expect(useDocumentsStore.getState().uploads).toEqual({});
     });

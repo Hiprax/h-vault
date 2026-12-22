@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import request from 'supertest';
@@ -19,6 +19,7 @@ import {
 } from './helpers.js';
 import type { TestUser } from './helpers.js';
 import { advanceClockBy, withTestClock } from './clock.js';
+import { recordReads } from './support/primaryReads.js';
 
 const SESSION_SECRET = process.env['SESSION_SECRET'] ?? 'TestSessionSecret4Testing!!12345';
 
@@ -2048,6 +2049,133 @@ describe('User routes', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(await User.findById(twoFaUser.id)).toBeNull();
+    });
+  });
+
+  // The bearer names the account; the cookie belongs to the whole browser, and after
+  // another tab signed in to a second account it is that account's session.
+  describe('DELETE /api/v1/user clears only the session cookies of the account it erases', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Every refresh row that is not the deleted account's, as stored. */
+    const rowsOfOthers = () =>
+      RefreshToken.find({ userId: { $ne: user.id } })
+        .sort({ _id: 1 })
+        .lean();
+
+    /** Deletes `user` while presenting `refreshCookie`, with no cookie jar. */
+    async function deletePresenting(
+      refreshCookie: string | undefined,
+      password = user.rawPassword,
+    ): Promise<request.Response> {
+      const browser = request(app);
+      const cookies = refreshCookie === undefined ? undefined : `refreshToken=${refreshCookie}`;
+      const { token, cookie } = await getCsrfBase(browser, cookies);
+      return browser
+        .delete('/api/v1/user')
+        .set('Authorization', authHeader(user.accessToken))
+        .set('x-csrf-token', token)
+        .set('Cookie', cookies === undefined ? cookie : `${cookie}; ${cookies}`)
+        .send({ password });
+    }
+
+    async function expectErased(res: request.Response): Promise<void> {
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ success: true, message: 'Account deleted successfully' });
+      expect(await User.findById(user.id)).toBeNull();
+      expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(0);
+    }
+
+    it("leaves another account's cookie alone, and that account can still refresh with it", async () => {
+      const other = await createTestUser({ email: 'other-tab@example.com' });
+      const before = await rowsOfOthers();
+      expect(before).toHaveLength(1);
+
+      const res = await deletePresenting(other.refreshToken);
+
+      await expectErased(res);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await rowsOfOthers()).toEqual(before);
+
+      const cookies = `refreshToken=${other.refreshToken}`;
+      const { token, cookie } = await getCsrfBase(request(app), cookies);
+      const refreshed = await request(app)
+        .post('/api/v1/auth/refresh')
+        .set('x-csrf-token', token)
+        .set('Cookie', `${cookie}; ${cookies}`);
+      expect(refreshed.status).toBe(200);
+    });
+
+    it.each([
+      // The other tab has just rotated: its new cookie may already be in the browser.
+      ['spent', () => ({ usedAt: new Date() })],
+      ['expired', () => ({ expiresAt: new Date(Date.now() - 1000) })],
+    ])("another account's %s row and the cookies stay as they are", async (_state, change) => {
+      const other = await createTestUser({ email: 'other-tab@example.com' });
+      await RefreshToken.updateOne({ userId: other.id }, { $set: change() });
+      const before = await rowsOfOthers();
+
+      const res = await deletePresenting(other.refreshToken);
+
+      await expectErased(res);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await rowsOfOthers()).toEqual(before);
+    });
+
+    it.each([
+      ["the account's own cookie", () => user.refreshToken],
+      ['a value no row stores', () => 'never-issued-refresh-token'],
+      ['no cookie', () => undefined],
+      ['a value the cookie parser turns into an object', () => 'j%3A%7B%22a%22%3A1%7D'],
+    ])('with %s both session cookies are cleared', async (_cookie, value) => {
+      const res = await deletePresenting(value());
+
+      await expectErased(res);
+      const cookies = [...((res.headers['set-cookie'] as unknown as string[] | undefined) ?? [])];
+      expect(cookies.sort()).toEqual([
+        expect.stringMatching(/^__csrf=;.*Expires=Thu, 01 Jan 1970 00:00:00 GMT/),
+        expect.stringMatching(/^refreshToken=;.*Expires=Thu, 01 Jan 1970 00:00:00 GMT/),
+      ]);
+    });
+
+    it('asks the PRIMARY whose cookie it is', async () => {
+      const other = await createTestUser({ email: 'other-tab@example.com' });
+
+      const reads = recordReads();
+      const res = await deletePresenting(other.refreshToken);
+
+      await expectErased(res);
+      expect(
+        reads.filter((read) => read.model === 'RefreshToken' && read.op === 'findOne'),
+      ).toEqual([
+        { model: 'RefreshToken', op: 'findOne', fields: '_id', readPreference: 'primary' },
+      ]);
+    });
+
+    it('a wrong password erases nothing and touches no cookie', async () => {
+      const res = await deletePresenting(user.refreshToken, 'wrong-password');
+
+      expect(res.status).toBe(401);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await User.findById(user.id)).not.toBeNull();
+      expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(1);
+    });
+
+    it('when the owner of the cookie cannot be read, nothing is marked or erased', async () => {
+      const failing = vi.spyOn(RefreshToken, 'exists').mockImplementation(() => {
+        throw new Error('no primary');
+      });
+
+      const res = await deletePresenting(user.refreshToken);
+
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(res.status).toBe(500);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      const kept = await User.findById(user.id).lean();
+      expect(kept).not.toBeNull();
+      expect(kept?.deletionPending).not.toBe(true);
     });
   });
 

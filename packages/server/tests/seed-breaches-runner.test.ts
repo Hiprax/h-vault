@@ -456,6 +456,7 @@ describe('the entry point', () => {
     }
   });
 });
+
 describe('signals', () => {
   const CASES = [
     ['SIGINT', 130],

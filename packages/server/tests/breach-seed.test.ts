@@ -216,14 +216,15 @@ describe('seedBreachCorpus', () => {
   it('is complete, not aborted, when the abort arrives after the last prefix was taken', async () => {
     const signal = { aborted: false };
     const last = heldRange('LAST:1');
-    vi.spyOn(axios, 'get').mockImplementation((url: string) =>
-      url.endsWith('00001') ? last.response : Promise.resolve({ data: 'S:1' }),
-    );
+    const lastTaken = defer<undefined>();
+    vi.spyOn(axios, 'get').mockImplementation((url: string) => {
+      if (!url.endsWith('00001')) return Promise.resolve({ data: 'S:1' });
+      lastTaken.resolve(undefined);
+      return last.response;
+    });
 
     const run = seedBreachCorpus({ fromPrefix: 0, toPrefix: 1, concurrency: 2, signal });
-    await vi.waitFor(() => {
-      expect(axios.get).toHaveBeenCalledTimes(2);
-    });
+    await lastTaken.promise;
     signal.aborted = true;
     last.release();
 
@@ -237,11 +238,14 @@ describe('seedBreachCorpus', () => {
     const held = heldRange('LATE:1');
     const urls: string[] = [];
     const onProgress = vi.fn();
+    const abortedMidRun = defer<undefined>();
     vi.spyOn(axios, 'get').mockImplementation((url: string) => {
       urls.push(url.slice(-5));
       // Two ranges are answered at once; the third is still in flight at the abort.
-      if (url.endsWith('00002')) signal.aborted = true;
-      return url.endsWith('00002') ? held.response : Promise.resolve({ data: 'EARLY:1' });
+      if (!url.endsWith('00002')) return Promise.resolve({ data: 'EARLY:1' });
+      signal.aborted = true;
+      abortedMidRun.resolve(undefined);
+      return held.response;
     });
 
     const run = seedBreachCorpus({
@@ -251,9 +255,7 @@ describe('seedBreachCorpus', () => {
       signal,
       onProgress,
     });
-    await vi.waitFor(() => {
-      expect(urls).toHaveLength(3);
-    });
+    await abortedMidRun.promise;
     held.release();
 
     await expect(run).resolves.toEqual({ fetched: 3, skipped: 0, failed: [], aborted: true });
@@ -353,11 +355,13 @@ describe('seedBreachCorpus', () => {
   describe('a fatal error stops every worker before the run rejects', () => {
     const unhandled = vi.fn();
     let urls: string[];
+    let asked: Map<string, Deferred<undefined>>;
 
     beforeEach(() => {
       unhandled.mockClear();
       process.on('unhandledRejection', unhandled);
       urls = [];
+      asked = new Map();
     });
     afterEach(async () => {
       process.off('unhandledRejection', unhandled);
@@ -373,13 +377,44 @@ describe('seedBreachCorpus', () => {
       });
     }
 
+    /** Settles when the seeder asks for `prefix`, before or after this is called. */
+    function askedFor(prefix: string): Deferred<undefined> {
+      const known = asked.get(prefix) ?? defer<undefined>();
+      asked.set(prefix, known);
+      return known;
+    }
+
     /** Answers from `held` when the prefix is there, at once otherwise. */
     function answerRanges(held: Record<string, Promise<{ data: string }>>): void {
       vi.spyOn(axios, 'get').mockImplementation((url: string) => {
         const prefix = url.slice(-5);
         urls.push(prefix);
+        askedFor(prefix).resolve(undefined);
         return held[prefix] ?? Promise.resolve({ data: 'S:1' });
       });
+    }
+
+    /**
+     * The REAL write behind a spy that says when the first one started and when it
+     * settled, whichever way it went. `mayStart` holds every write until the test
+     * lets it go.
+     */
+    function watchWrites(mayStart: Promise<unknown> = Promise.resolve()) {
+      const realBulkWrite = PwnedRangeCache.bulkWrite.bind(PwnedRangeCache);
+      const started = defer<undefined>();
+      const settled = defer<undefined>();
+      const bulk = vi.spyOn(PwnedRangeCache, 'bulkWrite').mockImplementation((async (
+        ...args: Parameters<typeof realBulkWrite>
+      ) => {
+        started.resolve(undefined);
+        try {
+          await mayStart;
+          return await realBulkWrite(...args);
+        } finally {
+          settled.resolve(undefined);
+        }
+      }) as typeof PwnedRangeCache.bulkWrite);
+      return { bulk, started: started.promise, settled: settled.promise };
     }
 
     /** Runs the seeder and records how it ends, without ever leaving it unhandled. */
@@ -402,13 +437,12 @@ describe('seedBreachCorpus', () => {
       await refuseWritesOf('00000');
       const held = heldRange('LATE:1');
       answerRanges({ '00001': held.response });
-      const bulk = vi.spyOn(PwnedRangeCache, 'bulkWrite');
+      const { bulk, settled } = watchWrites();
 
       const { outcome, done } = observe({ concurrency: 2, batchSize: 1 });
-      await vi.waitFor(() => {
-        expect(bulk.mock.settledResults[0]?.type).toBe('rejected');
-      });
+      await settled;
       await settleDueWork();
+      expect(bulk.mock.settledResults[0]?.type).toBe('rejected');
 
       // The other worker is still fetching: its caller must keep holding the lock.
       expect(outcome.settled).toBe(false);
@@ -434,30 +468,21 @@ describe('seedBreachCorpus', () => {
         '00003': held.response,
         '00004': held.response,
       });
-      const realBulkWrite = PwnedRangeCache.bulkWrite.bind(PwnedRangeCache);
       const writeMayStart = defer<undefined>();
-      const bulk = vi.spyOn(PwnedRangeCache, 'bulkWrite').mockImplementation((async (
-        ...args: Parameters<typeof realBulkWrite>
-      ) => {
-        await writeMayStart.promise;
-        return realBulkWrite(...args);
-      }) as typeof PwnedRangeCache.bulkWrite);
+      const { bulk, started, settled } = watchWrites(writeMayStart.promise);
       const onProgress = vi.fn();
 
       // Two ranges fill a batch whose write is held; a third is fetched meanwhile
       // and waits for the next batch when the write is refused.
       const { outcome, done } = observe({ concurrency: 3, batchSize: 2, onProgress });
-      await vi.waitFor(() => {
-        expect(bulk).toHaveBeenCalledTimes(1);
-      });
+      await started;
       third.release();
-      await vi.waitFor(() => {
-        expect(urls).toContain('00004');
-      });
+      await askedFor('00004').promise;
       writeMayStart.resolve(undefined);
-      await vi.waitFor(() => {
-        expect(bulk.mock.settledResults[0]?.type).toBe('rejected');
-      });
+      await settled;
+      // The refusal has to reach the run before the last answers do.
+      await settleDueWork();
+      expect(bulk.mock.settledResults[0]?.type).toBe('rejected');
       held.release();
       await done;
 
@@ -473,20 +498,20 @@ describe('seedBreachCorpus', () => {
     it('a second failure during the drain does not replace the first', async () => {
       const first = new Error('first write failed');
       const second = defer<undefined>();
+      const secondStarted = defer<undefined>();
       answerRanges({});
       const bulk = vi
         .spyOn(PwnedRangeCache, 'bulkWrite')
         .mockImplementationOnce(() => Promise.reject(first))
-        .mockImplementationOnce(() =>
-          second.promise.then(() => {
+        .mockImplementationOnce(() => {
+          secondStarted.resolve(undefined);
+          return second.promise.then(() => {
             throw new Error('second write failed');
-          }),
-        );
+          });
+        });
 
       const { outcome, done } = observe({ concurrency: 2, batchSize: 1 });
-      await vi.waitFor(() => {
-        expect(bulk).toHaveBeenCalledTimes(2);
-      });
+      await secondStarted.promise;
       await settleDueWork();
       expect(outcome.settled).toBe(false);
       second.resolve(undefined);
@@ -494,13 +519,18 @@ describe('seedBreachCorpus', () => {
       await settleDueWork();
 
       expect(outcome.error).toBe(first);
+      expect(bulk).toHaveBeenCalledTimes(2);
       expect(urls).toEqual(['00000', '00001']);
       expect(unhandled).not.toHaveBeenCalled();
     });
 
     it('a fetch that fails after the run has failed is not retried', async () => {
       const failed = new Error('write failed');
-      vi.spyOn(PwnedRangeCache, 'bulkWrite').mockRejectedValue(failed);
+      const refused = defer<undefined>();
+      const bulk = vi.spyOn(PwnedRangeCache, 'bulkWrite').mockImplementation(() => {
+        refused.resolve(undefined);
+        return Promise.reject(failed);
+      });
       const upstream = defer<undefined>();
       answerRanges({
         '00001': upstream.promise.then(() => {
@@ -514,15 +544,14 @@ describe('seedBreachCorpus', () => {
         retries: 5,
         retryDelayMs: 1,
       });
-      await vi.waitFor(() => {
-        expect(PwnedRangeCache.bulkWrite).toHaveBeenCalledTimes(1);
-      });
+      await refused.promise;
       await settleDueWork();
       expect(outcome.settled).toBe(false);
       upstream.resolve(undefined);
       await done;
 
       expect(outcome.error).toBe(failed);
+      expect(bulk).toHaveBeenCalledTimes(1);
       expect(urls).toEqual(['00000', '00001']);
     });
 
@@ -537,13 +566,15 @@ describe('seedBreachCorpus', () => {
       );
       const failed = new Error('write failed');
       const ownWrite = defer<undefined>();
+      const ownWriteStarted = defer<undefined>();
       answerRanges({});
       const bulk = vi
         .spyOn(PwnedRangeCache, 'bulkWrite')
         .mockImplementationOnce(() => Promise.reject(failed))
-        .mockImplementationOnce(
-          (() => ownWrite.promise) as unknown as typeof PwnedRangeCache.bulkWrite,
-        );
+        .mockImplementationOnce((() => {
+          ownWriteStarted.resolve(undefined);
+          return ownWrite.promise;
+        }) as unknown as typeof PwnedRangeCache.bulkWrite);
       const onProgress = vi.fn();
 
       const { outcome, done } = observe({
@@ -552,14 +583,13 @@ describe('seedBreachCorpus', () => {
         batchSize: 1,
         onProgress,
       });
-      await vi.waitFor(() => {
-        expect(bulk).toHaveBeenCalledTimes(2);
-      });
+      await ownWriteStarted.promise;
       await settleDueWork();
       ownWrite.resolve(undefined);
       await done;
 
       expect(outcome.error).toBe(failed);
+      expect(bulk).toHaveBeenCalledTimes(2);
       // It would have reported "1000 of 1102" for a run that had already failed.
       expect(onProgress).not.toHaveBeenCalled();
     });
@@ -570,7 +600,9 @@ describe('seedBreachCorpus', () => {
       // The callback fires once 1000 prefixes are taken: the 1000th is still in flight.
       answerRanges({ '003E7': held.response });
       const bulk = vi.spyOn(PwnedRangeCache, 'bulkWrite');
+      const reported = defer<undefined>();
       const onProgress = vi.fn(() => {
+        reported.resolve(undefined);
         throw failure;
       });
 
@@ -580,9 +612,7 @@ describe('seedBreachCorpus', () => {
         batchSize: 5000,
         onProgress,
       });
-      await vi.waitFor(() => {
-        expect(onProgress).toHaveBeenCalledTimes(1);
-      });
+      await reported.promise;
       await settleDueWork();
       expect(outcome.settled).toBe(false);
       const taken = urls.length;

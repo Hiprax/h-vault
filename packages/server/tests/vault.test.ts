@@ -1491,6 +1491,46 @@ describe('Vault API', () => {
       expect(res.body.data.nameIv).toBe('new-name-iv');
       expect(res.body.data.nameTag).toBe('new-name-tag');
     });
+
+    // The client tells a row read before its own change from one read after it by this
+    // date, so an update that left it alone would let the older row be taken for newer.
+    it.each([
+      {
+        what: 'contents',
+        change: { encryptedData: 'later-data', dataIv: 'later-iv', dataTag: 'later-tag' },
+      },
+      {
+        what: 'a name',
+        change: { encryptedName: 'later-name', nameIv: 'later-iv', nameTag: 'later-tag' },
+      },
+      { what: 'a favourite', change: { favorite: true } },
+      { what: 'tags', change: { tags: ['later'] } },
+      { what: 'the folder', change: { folderId: null } },
+    ])(
+      'moves updatedAt when $what changes, and answers with the stored date',
+      async ({ change }) => {
+        const { id } = await createItemViaApi(user.accessToken);
+        const other = await createItemViaApi(user.accessToken);
+        const created = new Date('2026-01-01T00:00:00.000Z');
+        await VaultItem.collection.updateMany({}, { $set: { updatedAt: created } });
+
+        const agent = request.agent(app);
+        const { csrfToken, csrfCookie } = await getCsrf(agent);
+        const res = await agent
+          .put(`/api/v1/vault/items/${id}`)
+          .set('Authorization', authHeader(user.accessToken))
+          .set('Cookie', csrfCookie)
+          .set('x-csrf-token', csrfToken)
+          .send(change)
+          .expect(200);
+
+        const after = await VaultItem.findById(id).lean();
+        expect(after!.updatedAt.getTime()).toBeGreaterThan(created.getTime());
+        expect(res.body.data.updatedAt).toBe(after!.updatedAt.toISOString());
+        const otherAfter = await VaultItem.findById(other.id).lean();
+        expect(otherAfter!.updatedAt).toEqual(created);
+      },
+    );
   });
 
   // ========================================================================

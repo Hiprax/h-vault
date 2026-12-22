@@ -4,7 +4,7 @@ import { config } from '../config/index.js';
 import { PwnedRangeCache } from '../models/PwnedRangeCache.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { trackJob } from '../utils/jobTracker.js';
-import { seedBreachCorpus } from '../utils/breachSeed.js';
+import { seedBreachCorpus, type SeedSignal } from '../utils/breachSeed.js';
 
 const logger = createModuleLogger('jobs/breach-seed');
 
@@ -24,10 +24,14 @@ export const BREACH_SEED_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
  *     The scheduled job fetches missing/stale ranges only when `BREACH_SEED_AUTO`
  *     is true — otherwise it logs that auto-seed is disabled and does nothing.
  *
- * Returns the scheduled task (for graceful-shutdown registration) or null.
+ * Returns the job's `stop` (for graceful-shutdown registration) or null. Stopping
+ * also aborts a refresh that is running: a pass takes hours and the shutdown waits
+ * seconds, so without it the process exits under the refresh and its lock refuses
+ * every other seed until it expires. Best effort: a range answered later than the
+ * shutdown waits still leaves the lock behind.
  * Intended to run on the primary worker only.
  */
-export async function initBreachRangeCache(): Promise<ScheduledTask | null> {
+export async function initBreachRangeCache(): Promise<Pick<ScheduledTask, 'stop'> | null> {
   try {
     const count = await PwnedRangeCache.estimatedDocumentCount();
     if (count === 0) {
@@ -55,6 +59,7 @@ export async function initBreachRangeCache(): Promise<ScheduledTask | null> {
     return null;
   }
 
+  const signal: SeedSignal = { aborted: false };
   const task = cron.schedule(
     cronExpr,
     () => {
@@ -73,14 +78,18 @@ export async function initBreachRangeCache(): Promise<ScheduledTask | null> {
           logger.info('Breach seed refresh started (fetching missing/stale ranges)');
           const res = await seedBreachCorpus({
             staleAfterDays: config.BREACH_CACHE_TTL_DAYS,
+            signal,
             onProgress: (done, total, failed) => {
               logger.info(
                 `Breach seed refresh progress: ${String(done)}/${String(total)} (failed ${String(failed)})`,
               );
             },
           });
+          const counts = `fetched ${String(res.fetched)}, skipped ${String(res.skipped)}, failed ${String(res.failed.length)}`;
           logger.info(
-            `Breach seed refresh complete: fetched ${String(res.fetched)}, skipped ${String(res.skipped)}, failed ${String(res.failed.length)}`,
+            res.aborted
+              ? `Breach seed refresh interrupted: ${counts}; the next refresh carries on`
+              : `Breach seed refresh complete: ${counts}`,
           );
         } catch (error: unknown) {
           const message = error instanceof Error ? error.message : 'Unknown error';
@@ -105,5 +114,10 @@ export async function initBreachRangeCache(): Promise<ScheduledTask | null> {
   logger.info(
     `Breach seed refresh scheduled (${cronExpr} UTC, auto=${String(config.BREACH_SEED_AUTO)})`,
   );
-  return task;
+  return {
+    stop: () => {
+      signal.aborted = true;
+      return task.stop();
+    },
+  };
 }

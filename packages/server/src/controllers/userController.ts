@@ -39,6 +39,7 @@ import { canInvite } from '../utils/invitations.js';
 import { vaultQuotaBytes } from '../utils/vaultQuota.js';
 import { readStringCookie } from '../utils/cookies.js';
 import { liveSessionFilter } from '../utils/liveRefreshSessions.js';
+import { clearSessionCookies, isAnothersSession } from '../utils/sessionCookies.js';
 import { lockoutClearUpdate } from '../utils/lockout.js';
 import {
   verifySecondFactor,
@@ -46,7 +47,7 @@ import {
   type SecondFactorVerdict,
 } from '../utils/secondFactor.js';
 import { cryptoManager } from '../utils/cryptoManager.js';
-import { config, isProduction, twoFactorEncryptionKey } from '../config/index.js';
+import { config, twoFactorEncryptionKey } from '../config/index.js';
 import { REFRESH_COOKIE_NAME } from '../constants/index.js';
 import {
   APP_NAME,
@@ -1563,6 +1564,13 @@ export const deleteAccount = catchAsync(async (req: Request, res: Response): Pro
     verdict = checked;
   }
 
+  // Whose session the browser's cookie is: another tab may have signed in to a second
+  // account since. Asked before anything is marked, so that a read that fails refuses
+  // the deletion instead of reporting a finished one as an error.
+  const refreshToken = readStringCookie(req, REFRESH_COOKIE_NAME);
+  const cookieIsAnothers =
+    refreshToken !== undefined && (await isAnothersSession(hashToken(refreshToken), userId));
+
   // Phase 1: Mark user as pending deletion. If any subsequent step fails,
   // a background cleanup job can detect and complete the deletion. When a code
   // was verified, the mark is conditional on its step being unspent, so the same
@@ -1613,13 +1621,7 @@ export const deleteAccount = catchAsync(async (req: Request, res: Response): Pro
     );
   }
 
-  // Clear the refresh token cookie
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'strict' : 'lax',
-    path: '/api/v1',
-  });
+  if (!cookieIsAnothers) clearSessionCookies(res);
 
   logger.info('Account deleted', { userId });
 

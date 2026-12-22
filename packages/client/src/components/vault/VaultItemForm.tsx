@@ -1991,6 +1991,14 @@ interface VaultItemFormProps {
    * own. Defaults to the documented default.
    */
   customFieldsLimit?: number;
+  /**
+   * Set where the form stays open while the vault list is read again, which leaves the
+   * edited item out of the list for a moment. Saving then waits until it is back:
+   * `updateItem` takes the replaced password for the history from that row, so a save
+   * in between would succeed and lose the old password. A row that comes back with
+   * other contents is not overwritten: the form still holds the ones it opened with.
+   */
+  waitForListedItem?: boolean;
 }
 
 /**
@@ -2013,6 +2021,7 @@ export function VaultItemForm({
   onCancel,
   titleLevel: Title = 'h2',
   customFieldsLimit = DEFAULT_CUSTOM_FIELDS_LIMIT,
+  waitForListedItem = false,
 }: VaultItemFormProps) {
   const { toast } = useToast();
   const createItem = useVaultStore((s) => s.createItem);
@@ -2571,9 +2580,31 @@ export function VaultItemForm({
     [isEditing, reset],
   );
 
+  // The version every field was filled from, whatever the list has brought since;
+  // undefined when nothing is waited for.
+  const [openedOn] = useState(waitForListedItem ? item : undefined);
+  const awaitingItem = openedOn !== undefined && !items.some((row) => row.id === openedOn.id);
+
   // Submit handler
   const onSubmit: SubmitHandler<Record<string, unknown>> = useCallback(
     async (values) => {
+      // Asked of the store, not of the last render: the list can empty while the
+      // fields are being checked. The button says what is being waited for.
+      if (openedOn !== undefined) {
+        const row = useVaultStore.getState().items.find((listed) => listed.id === openedOn.id);
+        if (row === undefined) return;
+        // Every write of a name or of contents seals them under a new IV. A favourite,
+        // folder or tag change does not, and is no reason to refuse a whole draft.
+        if (row._raw.nameIv !== openedOn._raw.nameIv || row._raw.dataIv !== openedOn._raw.dataIv) {
+          toast({
+            title: 'This item has changed since you opened it',
+            description:
+              'Nothing was saved. Copy what you need from here, then choose Cancel and edit the item again.',
+            type: 'error',
+          });
+          return;
+        }
+      }
       // A tag typed but never added is saved with the item rather than silently
       // dropped; at the limit nothing is saved and the tag field says why.
       const tags = tagField.commitPending();
@@ -2622,6 +2653,7 @@ export function VaultItemForm({
       itemType,
       isEditing,
       item,
+      openedOn,
       folderId,
       tagField,
       favorite,
@@ -3492,10 +3524,10 @@ export function VaultItemForm({
         </button>
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || awaitingItem}
           className="rounded-md bg-[hsl(var(--primary))] px-4 py-2 text-sm font-medium text-[hsl(var(--primary-foreground))] hover:opacity-90 transition-opacity disabled:opacity-50"
         >
-          {saving ? 'Saving...' : isEditing ? 'Update' : 'Create'}
+          {saving ? 'Saving...' : awaitingItem ? 'Syncing...' : isEditing ? 'Update' : 'Create'}
         </button>
       </div>
     </form>

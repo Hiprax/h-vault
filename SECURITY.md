@@ -298,6 +298,8 @@ security posture, not a disclaimer.
   account is still told about the sign-out and then signs itself out. The first account's own
   session then stays valid on the server until it expires, although the browser no longer holds
   its cookie. To end it sooner, sign in to that account again and revoke it on the Sessions page.
+  Deleting an account follows the same rule for the cookies: it ends every session of the deleted
+  account and leaves another account's cookies in place.
 - **The audit log's size.** A rate bounds how fast the log grows, not how large it gets, so the
   log is also bounded by size, and its entries come in two classes. **Activity** entries (what an
   account did to its own items, folders, documents and backups, and each vault lock and unlock) are capped at **100,000 per

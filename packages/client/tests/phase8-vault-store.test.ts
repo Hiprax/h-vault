@@ -1873,7 +1873,7 @@ describe('a vault-list walk ends where the vault does, and a failed refresh keep
   });
 });
 
-describe('a refresh that fails part-way loses no change made while it ran', () => {
+describe('a refresh loses no change made while it ran, whether it completes or fails part-way', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetVault();
@@ -1889,6 +1889,7 @@ describe('a refresh that fails part-way loses no change made while it ran', () =
 
   const ID = (n: number) => `0000000000000000000000${String(n).padStart(2, '0')}`;
   const FOLDER = 'f00000000000000000000001';
+  const OTHER_FOLDER = 'f00000000000000000000002';
 
   const refused = () =>
     Object.assign(new Error('Request failed with status code 429'), {
@@ -2069,6 +2070,160 @@ describe('a refresh that fails part-way loses no change made while it ran', () =
     expect(row?.tags).toEqual(['first']);
     expect(row?.favorite).toBe(true);
     expect(row?.updatedAt).toBe('2025-04-02T00:00:00Z');
+  });
+
+  it('a row moved out of a folder that is then deleted stays, in the folder it was moved to', async () => {
+    await loadPreviousList();
+    const walk = refreshFailingOnPage2();
+    await vi.waitFor(() => {
+      expect(walk.pageTwoAsked()).toBe(true);
+    });
+    await moveOutThenDeleteFolder();
+
+    walk.fail();
+    await expect(walk.run).rejects.toThrow(/429/);
+
+    const kept = useVaultStore.getState().items.find((item) => item.id === ID(4));
+    expect(kept?.folderId).toBe(OTHER_FOLDER);
+  });
+
+  /** A refresh whose only page was read before whatever happens until `answer()`. */
+  function refreshReadEarly(rows: Record<string, unknown>[]) {
+    let answer!: () => void;
+    vi.mocked(listItemsApi).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = () => {
+            resolve({
+              data: {
+                success: true,
+                data: rows.map((row) => makeRawItemResponse(row)),
+                pagination: { page: 1, limit: 200, total: rows.length, totalPages: 1 },
+              },
+            } as unknown as Awaited<ReturnType<typeof listItemsApi>>);
+          };
+        }),
+    );
+    const run = useVaultStore.getState().fetchItems();
+    return async () => {
+      answer();
+      await run;
+      return useVaultStore.getState().items;
+    };
+  }
+
+  const changed = (updatedAt: string, row: Record<string, unknown> = {}) => {
+    vi.mocked(updateItemApi).mockResolvedValueOnce({
+      data: { success: true, data: { ...row, updatedAt } },
+    } as never);
+  };
+
+  async function moveOutThenDeleteFolder(): Promise<void> {
+    changed('2025-05-01T00:00:00Z');
+    await useVaultStore.getState().updateItemMeta(ID(4), { folderId: OTHER_FOLDER });
+    vi.mocked(deleteFolderApi).mockResolvedValueOnce({ data: { success: true } } as never);
+    await useVaultStore.getState().deleteFolder(FOLDER, 'delete');
+  }
+
+  it('a page read before an edit, a rename or a favourite does not bring the old row back', async () => {
+    const finish = refreshReadEarly([
+      { _id: ID(1) },
+      { _id: ID(2) },
+      { _id: ID(3) },
+      { _id: ID(4) },
+    ]);
+    vi.mocked(cryptoService.encryptDataWithAad).mockResolvedValue({
+      encrypted: 'sealed',
+      iv: 'sealed-iv',
+      tag: 'sealed-tag',
+    });
+    vi.mocked(getItemApi).mockResolvedValueOnce({
+      data: { success: true, data: makeRawItemResponse({ _id: ID(1) }) },
+    } as never);
+    changed('2025-02-02T00:00:00Z', makeRawItemResponse({ _id: ID(1), dataIv: 'edited-iv' }));
+    await useVaultStore.getState().updateItem(ID(1), 'login', 'name', { username: 'u' });
+    changed('2025-02-03T00:00:00Z');
+    await useVaultStore.getState().renameItem(ID(2), 'Renamed');
+    changed('2025-02-04T00:00:00Z');
+    await useVaultStore.getState().updateItemMeta(ID(3), { favorite: true, tags: ['mine'] });
+
+    const items = await finish();
+
+    expect(items.map((item) => item.id)).toEqual([ID(1), ID(2), ID(3), ID(4)]);
+    // The next edit of the first row starts from what was stored, history included.
+    expect(items[0]?._raw.dataIv).toBe('edited-iv');
+    expect(items[1]?.name).toBe('Renamed');
+    expect(items[2]).toMatchObject({ favorite: true, tags: ['mine'] });
+    // Negative: a row nobody touched is exactly the one that was read.
+    expect(items[3]).toMatchObject({ name: 'name', favorite: false, tags: [] });
+    expect(items[3]?.updatedAt).toBe('2024-01-01T00:00:00Z');
+  });
+
+  it('a page read before a folder was deleted follows what happened to its members', async () => {
+    const trashed = refreshReadEarly([{ _id: ID(1) }, { _id: ID(4), folderId: FOLDER }]);
+    vi.mocked(deleteFolderApi).mockResolvedValue({ data: { success: true } } as never);
+    await useVaultStore.getState().deleteFolder(FOLDER, 'delete');
+    expect((await trashed()).map((item) => item.id)).toEqual([ID(1)]);
+
+    const moved = refreshReadEarly([{ _id: ID(1) }, { _id: ID(4), folderId: FOLDER }]);
+    await useVaultStore.getState().deleteFolder(FOLDER, 'move');
+    const items = await moved();
+    expect(items.map((item) => item.id)).toEqual([ID(1), ID(4)]);
+    expect(items[1]?.folderId).toBeUndefined();
+
+    const leftFirst = refreshReadEarly([{ _id: ID(4), folderId: FOLDER }]);
+    await moveOutThenDeleteFolder();
+    expect((await leftFirst())[0]?.folderId).toBe(OTHER_FOLDER);
+  });
+
+  it.each([
+    { when: 'changed again elsewhere since', updatedAt: '2025-06-02T00:00:00Z' },
+    // The answer to the change says nothing about a third party's change just before it.
+    { when: 'which already includes it', updatedAt: '2025-06-01T00:00:00Z' },
+  ])('a row read after the change, $when, is shown as it was read', async ({ updatedAt }) => {
+    const finish = refreshReadEarly([
+      { _id: ID(1), favorite: false, tags: ['elsewhere'], updatedAt },
+    ]);
+    changed('2025-06-01T00:00:00Z');
+    await useVaultStore.getState().updateItemMeta(ID(1), { favorite: true });
+
+    expect((await finish())[0]).toMatchObject({ favorite: false, tags: ['elsewhere'], updatedAt });
+  });
+
+  it('a refresh that ends on the offline copy keeps the changes made while it ran', async () => {
+    let drop!: () => void;
+    vi.mocked(listItemsApi).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          drop = () => {
+            reject(new Error('Network Error'));
+          };
+        }),
+    );
+    vi.mocked(offlineCache.getCachedItems).mockResolvedValueOnce([
+      makeRawItemResponse({ _id: ID(1) }),
+      makeRawItemResponse({ _id: ID(2) }),
+      makeRawItemResponse({ _id: ID(3) }),
+    ]);
+    const run = useVaultStore.getState().fetchItems();
+    changed('2025-07-01T00:00:00Z');
+    await useVaultStore.getState().updateItemMeta(ID(1), { favorite: true });
+    vi.mocked(deleteItemApi).mockResolvedValueOnce({ data: { success: true } } as never);
+    await useVaultStore.getState().deleteItem(ID(2));
+
+    const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      drop();
+      await run;
+    } finally {
+      onLine.mockRestore();
+    }
+
+    const { items, itemsTotal } = useVaultStore.getState();
+    expect(items.map((item) => item.id)).toEqual([ID(1), ID(3)]);
+    expect(items[0]?.favorite).toBe(true);
+    expect(items[1]?.favorite).toBe(false);
+    expect(itemsTotal).toBe(2);
   });
 
   it('a lock during a failing refresh leaves the list empty: nothing is restored into a cleared store', async () => {

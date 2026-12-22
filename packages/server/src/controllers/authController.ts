@@ -79,6 +79,11 @@ import {
 } from '../utils/invitations.js';
 import { clearCsrfCookie } from '../middleware/csrf.js';
 import {
+  clearRefreshCookie,
+  clearSessionCookies,
+  isAnothersSession,
+} from '../utils/sessionCookies.js';
+import {
   APP_VERSION,
   ERROR_CODES,
   MAX_SESSIONS,
@@ -286,15 +291,6 @@ export function resolveRefreshLifetime(opts: {
     expiresAt: new Date(now + standardMs),
     maxAgeMs: standardMs,
   };
-}
-
-function clearRefreshCookie(res: Response): void {
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'strict' : 'lax',
-    path: '/api/v1',
-  });
 }
 
 /**
@@ -1735,15 +1731,10 @@ export const logout = catchAsync(async (req: Request, res: Response): Promise<vo
   if (token) {
     const tokenHash = hashToken(token);
     const own = await RefreshToken.deleteOne({ tokenHash, userId });
-    cookieIsAnothers =
-      own.deletedCount === 0 &&
-      (await RefreshToken.exists({ tokenHash, userId: { $ne: userId } }).read('primary')) !== null;
+    cookieIsAnothers = own.deletedCount === 0 && (await isAnothersSession(tokenHash, userId));
   }
 
-  if (!cookieIsAnothers) {
-    clearRefreshCookie(res);
-    clearCsrfCookie(res);
-  }
+  if (!cookieIsAnothers) clearSessionCookies(res);
 
   const logoutCtx = getRequestContext(req);
   await createAuditLog(userId, 'logout', undefined, logoutCtx.ip, logoutCtx.userAgent);
