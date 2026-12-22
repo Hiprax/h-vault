@@ -64,6 +64,9 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 import { UnlockScreen } from '../src/components/auth/UnlockScreen';
 import { useAuthStore } from '../src/stores/authStore';
 import { api, clearCsrfToken } from '../src/services/api/client';
+import { accessTokenFor } from './support/accessTokens';
+
+const USER = { userId: 'user-1', email: 'vault@example.com' };
 
 let refreshCount = 0;
 let verifyUnlockCount = 0;
@@ -102,7 +105,9 @@ const mockAdapter: AxiosAdapter = (config) => {
   }
   if (url === '/auth/refresh') {
     refreshCount++;
-    return Promise.resolve(ok({ data: { accessToken: `tok-${String(refreshCount)}` } }, config));
+    return Promise.resolve(
+      ok({ data: { accessToken: accessTokenFor(USER.userId, refreshCount) } }, config),
+    );
   }
   if (url.includes('verify-unlock')) {
     verifyUnlockCount++;
@@ -147,7 +152,7 @@ beforeEach(() => {
   axios.defaults.adapter = mockAdapter;
   useAuthStore.setState({
     accessToken: null,
-    user: { userId: 'user-1', email: 'vault@example.com' },
+    user: USER,
     isAuthenticated: true,
     isLocked: true,
     encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },

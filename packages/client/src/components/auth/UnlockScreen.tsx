@@ -16,6 +16,8 @@ import {
 } from '../../services/auth/unlockFailures';
 import { isAccessTokenUsable } from '../../lib/accessToken';
 import { getApiErrorMessage } from '../../lib/utils';
+import { sessionEpoch } from '../../lib/sessionEpoch';
+import { SessionOwnershipError, isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { logger } from '../../lib/logger';
 import { cryptoService } from '../../services/crypto/cryptoService';
 import { Button } from '../ui/Button';
@@ -270,8 +272,13 @@ export function UnlockScreen() {
    * would consume two server-side unlock slots per visible attempt and churn the
    * refresh token.
    */
-  const verifyUnlock = (authHash: string) =>
-    api.post('/auth/verify-unlock', { authHash }, { _skipAuthRefresh: true });
+  const verifyUnlock = (authHash: string, epoch: number) =>
+    api.post(
+      '/auth/verify-unlock',
+      { authHash },
+      // Bound to the session the password was typed in: see `handleUnlock`.
+      { _skipAuthRefresh: true, _hvEpoch: epoch },
+    );
 
   /**
    * Refresh, mapping every failure onto the right outcome: a genuine 401/403 ends
@@ -281,6 +288,8 @@ export function UnlockScreen() {
     try {
       await performTokenRefresh();
     } catch (err) {
+      // The session is over already, and `handleUnlock` says nothing about it.
+      if (isSessionOwnershipError(err)) throw err;
       // ONLY a 401/403 means the session is genuinely gone. Every other failure —
       // a 429, a 5xx, offline — leaves a valid session we simply could not reach,
       // and `logout()` here is not a local teardown: it calls POST /auth/logout
@@ -303,6 +312,15 @@ export function UnlockScreen() {
     setApiError(null);
 
     let masterEncryptionKey: CryptoKey | null = null;
+
+    // A sign-out here or in another tab can land during any of the waits below, and the
+    // store still looks locked and signed in while its request is out. An unlock that
+    // carried on would open the vault of a session that is ending, or blame the password
+    // for it.
+    const epoch = sessionEpoch();
+    const assertSameSession = (): void => {
+      if (sessionEpoch() !== epoch) throw new SessionOwnershipError('stale');
+    };
 
     try {
       const userEmail = user?.email;
@@ -335,6 +353,7 @@ export function UnlockScreen() {
       masterEncryptionKey = derived.masterEncryptionKey;
       const authHash = cryptoService.getAuthHash(derived.authKey);
       cryptoService.clearKey(derived.authKey);
+      assertSameSession();
 
       // Step 3: Verify the auth hash server-side BEFORE doing any local crypto
       // with the master password, so every wrong-password attempt is counted by
@@ -343,8 +362,9 @@ export function UnlockScreen() {
       // account's current wrapped vault key (see `liveVaultKeyIn`).
       let verifiedBody: unknown;
       try {
-        verifiedBody = (await verifyUnlock(authHash)).data;
+        verifiedBody = (await verifyUnlock(authHash, epoch)).data;
       } catch (err) {
+        assertSameSession();
         // A 429 from `unlockLimiter` is the server saying "too many tries, wait".
         // It is not a verdict on this password and must not count as a failed
         // attempt — that would stack the local backoff on top of the server's and
@@ -377,8 +397,9 @@ export function UnlockScreen() {
 
         await refreshOrUnwind();
         try {
-          verifiedBody = (await verifyUnlock(authHash)).data;
+          verifiedBody = (await verifyUnlock(authHash, epoch)).data;
         } catch (retryErr) {
+          assertSameSession();
           const retryTransient = describeTransientFailure(retryErr);
           if (retryTransient !== null) throw handled(retryTransient);
           throw retryErr;
@@ -390,7 +411,9 @@ export function UnlockScreen() {
       // made in another session re-wraps a new key under the same master key, so
       // the cached copy would open the superseded one and no row with it. `unlock`
       // takes ownership of the key on success, so it must not be zeroed after.
+      assertSameSession();
       const liveVaultKey = liveVaultKeyIn(verifiedBody) ?? (await liveVaultKeyFromProfile());
+      assertSameSession();
       try {
         await unlock(values.masterPassword, masterEncryptionKey, liveVaultKey);
       } catch (unlockErr) {
@@ -424,7 +447,7 @@ export function UnlockScreen() {
 
       // Already reported (transient, or the session was torn down): say no more,
       // and above all do not charge the user a failed attempt for it.
-      if (err instanceof HandledUnlockFailure) return;
+      if (err instanceof HandledUnlockFailure || isSessionOwnershipError(err)) return;
 
       const newAttempts = failedAttempts + 1;
       setFailedAttempts(newAttempts);

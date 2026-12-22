@@ -5,7 +5,7 @@
  * Design notes:
  * - A DEDICATED IndexedDB database (`hvault-health-<userHash>`), separate from
  *   `offlineCache`, so it is NOT wiped by `offlineCache.clear()` on lock/login.
- *   It is cleared only on explicit logout (see `authStore.logout`). Encrypted at
+ *   It is cleared only when a session ends (see `authStore`). Encrypted at
  *   rest under the vault key, so surviving a lock is exactly as safe as the
  *   already-persisted MEK-wrapped vault key.
  * - STATELESS w.r.t. user scope: every call takes `userId` explicitly and derives

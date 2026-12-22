@@ -20,9 +20,9 @@
  * because rejecting with `null` is wrong on its own terms; the branch stays
  * uncovered because nothing can assert it.
  *
- * The sharpest of these is `clearHealthResults`. `authStore.logout` AWAITS it
- * and three teardown steps run after that await, so a clear
- * that rejected — or hung — would leave the session half torn down. "A failed
+ * The sharpest of these is `clearHealthResults`. It is the last step of a
+ * sign-out and `authStore.logout` AWAITS it, so a clear that rejected — or hung —
+ * would leave whoever waits for the sign-out without an answer. "A failed
  * clear never blocks logout" is the property, and it is asserted from both ends:
  * here, that the clear resolves rather than rejecting; and in
  * `authStore-functional.test.ts`, that logout's remaining teardown still runs

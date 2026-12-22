@@ -116,7 +116,12 @@ import {
   type RotationLeg,
 } from '../services/vault/vaultRows';
 import { proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
-import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
+import {
+  SESSION_ENDED_MESSAGE,
+  SessionOwnershipError,
+  isSessionOwnershipError,
+} from '../lib/sessionOwnership';
+import { sessionEpoch } from '../lib/sessionEpoch';
 import { documentsMutationGeneration, useDocumentsStore } from '../stores/documentsStore';
 import { clearSettingsCache } from '../hooks/useUserSettings';
 import { copySecretToClipboard } from '../services/clipboard/clipboardService';
@@ -642,9 +647,11 @@ const strengthColors: Record<number, string> = {
  * limit, a lost connection or an unavailable server says so (with the wait the
  * server named), because blaming the password made a person who typed it right
  * try again and spend more of the very budget they were waiting on. Anything
- * else keeps the form's own wording.
+ * else keeps the form's own wording, except a session that ended meanwhile, which
+ * says nothing about the password either.
  */
 function reauthFailureTitle(error: unknown, otherwise: string): string {
+  if (isSessionOwnershipError(error)) return SESSION_ENDED_MESSAGE;
   return describeTransientFailure(error) ?? otherwise;
 }
 
@@ -969,6 +976,8 @@ export default function SettingsPage() {
       toast({ title: 'Passwords do not match', type: 'error' });
       return;
     }
+    const epoch = sessionEpoch();
+    const { user: startedBy } = useAuthStore.getState();
     const zxcvbnLoaded = await getZxcvbn();
     const strengthResult = zxcvbnLoaded(newPassword);
     if (strengthResult.score < 3) {
@@ -985,6 +994,11 @@ export default function SettingsPage() {
     setChangingPassword(true);
     let newMek: CryptoKey | undefined;
     let recoveredVaultKey: CryptoKey | undefined;
+    // Asked before every request, and before the store is read again after one: whoever
+    // is signed in by then has a vault key of their own there.
+    const assertSameSession = (): void => {
+      if (sessionEpoch() !== epoch) throw new SessionOwnershipError('stale');
+    };
     try {
       // Derive old keys
       const { authKey: currentAuthKey } = await cryptoService.deriveKeys(
@@ -1003,6 +1017,7 @@ export default function SettingsPage() {
       const newAuthHash = cryptoService.getAuthHash(newAuthKey);
       cryptoService.clearKey(newAuthKey);
 
+      assertSameSession();
       // Key, generation and MEK from ONE read. The generation names the key the
       // wrapper below is built from, and a pair taken from two snapshots could
       // name a combination that never existed at the same instant — which on THIS
@@ -1024,6 +1039,7 @@ export default function SettingsPage() {
       // The OTHER key a password change can destroy. See `rewrapPendingVaultKey`.
       const rewrappedPending = await rewrapPendingVaultKey(profile, currentMek, newMek);
 
+      assertSameSession();
       try {
         await changePasswordApi({
           currentAuthHash,
@@ -1050,6 +1066,7 @@ export default function SettingsPage() {
         // one retry on a request that cannot yet succeed.
         const refusedVersion = staleVaultKeyVersion(err);
         if (refusedVersion === null) throw err;
+        assertSameSession();
 
         // The live wrapper, from the server rather than from this session's own
         // record: `encryptedVaultKeyData` in the store moves WITH the key this
@@ -1058,6 +1075,7 @@ export default function SettingsPage() {
         const profileRes = await getProfileApi();
         const profile = profileRes.data;
         if (!profile.success) throw err;
+        assertSameSession();
 
         // The SAME MEK opens it: a rotation re-wraps the new vault key under the
         // account's existing MEK, and the master password has not changed (this
@@ -1087,6 +1105,7 @@ export default function SettingsPage() {
         // page's own copy wrong in the one direction that costs entries.
         const retryPending = await rewrapPendingVaultKey(profile.data, mek, newMek);
 
+        assertSameSession();
         await changePasswordApi({
           currentAuthHash,
           newAuthHash,
@@ -1111,10 +1130,18 @@ export default function SettingsPage() {
       // and if the user locks then unlocks, the old MEK can't decrypt the new
       // encrypted vault key. The toast persists across the route change because
       // the toast provider lives above the router.
+      //
+      // Unless this session ended while the request was out: then there is nothing left
+      // to sign out, and a sign-in begun here since, or still at its second step, is not
+      // this one's to end. It is still said, unless someone else is signed in.
+      const ended = sessionEpoch() !== epoch;
+      const { user: holder, isAuthenticated } = useAuthStore.getState();
+      if (ended && isAuthenticated && holder !== startedBy) return;
       toast({
         title: 'Password changed. Please log in again with your new password.',
         type: 'success',
       });
+      if (ended) return;
       await logout();
       void navigate('/login', { replace: true });
     } catch (err) {
@@ -1135,7 +1162,7 @@ export default function SettingsPage() {
       noteStaleVaultKey(err);
       const status = isAxiosError(err) ? err.response?.status : undefined;
       const title =
-        status !== undefined && status >= 400 && status < 500
+        isSessionOwnershipError(err) || (status !== undefined && status >= 400 && status < 500)
           ? getApiErrorMessage(err, 'Failed to change password')
           : 'Failed to change password';
       toast({ title, type: 'error' });
@@ -1210,8 +1237,11 @@ export default function SettingsPage() {
       const res = await getProfileApi();
       const verifyProfileResult = res.data;
       if (verifyProfileResult.success) setProfile(verifyProfileResult.data);
-    } catch {
-      toast({ title: 'Invalid code', type: 'error' });
+    } catch (err) {
+      toast({
+        title: isSessionOwnershipError(err) ? SESSION_ENDED_MESSAGE : 'Invalid code',
+        type: 'error',
+      });
     } finally {
       setVerifying2fa(false);
     }

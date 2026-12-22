@@ -294,10 +294,15 @@ security posture, not a disclaimer.
 - **Signing out beside a second account.** All tabs of a browser profile share one refresh cookie,
   so after a second account signs in from another tab the cookie is that account's session. A
   sign-out deletes a session only when it belongs to the account signing out; when the cookie is
-  another account's, that session and both cookies are left as they are. An open tab of the other
-  account is still told about the sign-out and then signs itself out. The first account's own
-  session then stays valid on the server until it expires, although the browser no longer holds
-  its cookie. To end it sooner, sign in to that account again and revoke it on the Sessions page.
+  another account's, that session and both cookies are left as they are. The other tabs are told
+  which account signed out by a hash of its id, and only that account's tabs sign out. The first
+  account's own session then stays valid on the server until it expires, although the browser no
+  longer holds its cookie. To end it sooner, sign in to that account again and revoke it on the
+  Sessions page. A tab still open for the first account learns of the switch the next time it
+  renews its access token (they last `JWT_ACCESS_EXPIRY`, five minutes by default): the new token
+  names the other account, so the tab drops it, signs out locally and says why. Until then it
+  works with the token it already has, which is its own. The accounts share one browser profile
+  and its storage, so the other account's tab can still be sent to the sign-in page by a reload.
   Deleting an account follows the same rule for the cookies: it ends every session of the deleted
   account and leaves another account's cookies in place.
 - **The audit log's size.** A rate bounds how fast the log grows, not how large it gets, so the

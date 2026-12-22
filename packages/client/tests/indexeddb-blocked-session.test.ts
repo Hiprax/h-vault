@@ -4,14 +4,14 @@
  * Four session transitions AWAIT an IndexedDB operation and carry on afterwards:
  * `login` and `verify2fa` scope and clear the offline cache before the session
  * state is written, `lock` clears it, and `logout` clears it and then the
- * encrypted health snapshot, with five teardown steps after those awaits. Every
+ * encrypted health snapshot, and is not over until both have answered. Every
  * one of them opens its database with `indexedDB.open(name, version)`, and an
  * open that asks for a higher version than another tab's live connection holds
  * is `blocked`: the engine fires that event and then WAITS, with no timeout, for
  * the other connection to close. A tab still running an older bundle never
  * closes it on request, so a handler that listens only for `success` and `error`
  * leaves the open pending for ever, and the transition with it: a sign-in that
- * never completes, a logout that never tears the session down.
+ * never completes, a logout that never finishes.
  *
  * Nothing here substitutes the unit under test or either storage module. The
  * stores, `offlineCache` and `healthResultsStore` are real and run on the real
@@ -36,6 +36,7 @@ import {
   watchBlockedOpens,
   withIndexedDB,
 } from './indexeddbFailures.js';
+import { accessTokenFor } from './support/accessTokens.js';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
   encryptedStorage: {
@@ -167,11 +168,6 @@ async function holdAsOlderTab(
   const db = await openRawDatabase(name, 1, stores);
   held.push(db);
   return db;
-}
-
-/** An access token whose `sub` is `userId`, the only claim the store reads. */
-function accessTokenFor(userId: string): string {
-  return `${btoa(JSON.stringify({ alg: 'HS256' }))}.${btoa(JSON.stringify({ sub: userId }))}.sig`;
 }
 
 function loginResponseFor(userId: string) {

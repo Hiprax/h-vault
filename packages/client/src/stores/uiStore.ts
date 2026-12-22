@@ -16,6 +16,13 @@ import { staleVaultKeyVersion } from '../services/api/staleVaultKey';
 // Types
 // ---------------------------------------------------------------------------
 
+/**
+ * Why this tab signed itself out, when it was neither the user here nor an expired
+ * session: `account-switched` when the browser's shared sign-in now belongs to another
+ * account, `signed-out-elsewhere` when another tab of this account ended the session.
+ */
+export type SignedOutReason = 'account-switched' | 'signed-out-elsewhere';
+
 type ThemeValue = 'light' | 'dark' | 'system';
 
 interface UIState {
@@ -85,6 +92,11 @@ interface UIState {
    * Not persisted: it describes what is on screen now.
    */
   onboardingActive: boolean;
+  /**
+   * Set as this tab signs itself out, and taken by the sign-in page, which says it once
+   * and clears it. Not persisted: it explains the page the person is looking at.
+   */
+  signedOutReason: SignedOutReason | null;
 
   setTheme: (theme: ThemeValue) => void;
   toggleSidebar: () => void;
@@ -95,6 +107,7 @@ interface UIState {
   setInterruptedRotationNotice: (shown: boolean) => void;
   setUnreadableEntriesNotice: (shown: boolean) => void;
   setOnboardingActive: (active: boolean) => void;
+  setSignedOutReason: (reason: SignedOutReason | null) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +169,7 @@ export const useUIStore = create<UIState>()(
       interruptedRotationNotice: false,
       unreadableEntriesNotice: false,
       onboardingActive: false,
+      signedOutReason: null,
 
       setTheme: (theme: ThemeValue): void => {
         applyThemeToDocument(theme);
@@ -191,6 +205,10 @@ export const useUIStore = create<UIState>()(
 
       setOnboardingActive: (active: boolean): void => {
         set({ onboardingActive: active });
+      },
+
+      setSignedOutReason: (reason: SignedOutReason | null): void => {
+        set({ signedOutReason: reason });
       },
     }),
     {

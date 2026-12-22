@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { ACCOUNT_LOCKED_MESSAGE } from '../src/services/auth/sessionFailure';
 import { AxiosError, AxiosHeaders } from 'axios';
 import { UnlockScreen } from '../src/components/auth/UnlockScreen';
+import { sessionEpoch } from '../src/lib/sessionEpoch';
 import { useAuthStore } from '../src/stores/authStore';
 import { api, performTokenRefresh } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
@@ -293,7 +294,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
         { authHash: 'mock-auth-hash' },
-        { _skipAuthRefresh: true },
+        { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
 
@@ -331,7 +332,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
         { authHash: 'mock-auth-hash' },
-        { _skipAuthRefresh: true },
+        { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
 

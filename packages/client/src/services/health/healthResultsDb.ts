@@ -3,12 +3,12 @@
  * change to it goes through, and how a sign-out clears it.
  *
  * Kept apart from `healthResultsStore`, which reads, seals and merges the snapshot,
- * because of what each costs to load. `authStore.logout` needs the clear, so this
+ * because of what each costs to load. `authStore` needs the clear to end a session, so this
  * module is in the initial payload; everything else is needed by the Vault Health page
  * alone and is loaded with it.
  *
- * `authStore.logout` AWAITS {@link clearHealthResults} and runs three teardown steps
- * after that await, so the clear never rejects and always settles:
+ * Every sign-out AWAITS {@link clearHealthResults} as its last step, so the clear never
+ * rejects and always settles:
  *
  * - its transaction listens for `abort` as well as `complete` and `error`, because one
  *   can end with neither of the latter two (a commit-time failure, or an abort raised
@@ -65,7 +65,7 @@ export async function openDb(userId: string): Promise<IDBDatabase> {
 }
 
 /**
- * Delete this user's health snapshot (called on explicit logout). Queued behind
+ * Delete this user's health snapshot (called when the session ends, never on a lock). Queued behind
  * any in-flight save so a persist cannot land after the clear and resurrect a
  * cleared snapshot.
  */

@@ -7,6 +7,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { accessTokenFor } from './support/accessTokens.js';
+
+/** What a refresh answers with: a token shaped like the server's, as the client checks. */
+const NEW_ACCESS_TOKEN = accessTokenFor('user-1');
 
 // ===========================================================================
 // A - offlineCache
@@ -1075,7 +1079,7 @@ describe('API Client', () => {
           config,
         });
         if (url.includes('csrf-token')) return ok({ data: { csrfToken: 'test-csrf' } });
-        if (url.includes('/auth/refresh')) return ok({ data: { accessToken: 'new-access-token' } });
+        if (url.includes('/auth/refresh')) return ok({ data: { accessToken: NEW_ACCESS_TOKEN } });
         // The retried original request fails. A custom function adapter does
         // NOT apply validateStatus, so we must reject with an AxiosError-shaped
         // error (carrying `.response.status`) exactly as the real xhr/http
@@ -1147,7 +1151,7 @@ describe('API Client', () => {
       await expect(responseInterceptor(mockError)).rejects.toMatchObject({
         response: { status: 409 },
       });
-      expect(mockSetAccessToken).toHaveBeenCalledWith('new-access-token');
+      expect(mockSetAccessToken).toHaveBeenCalledWith(NEW_ACCESS_TOKEN);
       expect(mockLogout).not.toHaveBeenCalled();
     });
 

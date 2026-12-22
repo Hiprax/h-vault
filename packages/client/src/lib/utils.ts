@@ -2,6 +2,7 @@ import { type ClassValue, clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { isAxiosError } from 'axios';
 import { ACCOUNT_LOCKED_MESSAGE, isAccountLocked } from '../services/auth/sessionFailure';
+import { SESSION_ENDED_MESSAGE, isSessionOwnershipError } from './sessionOwnership';
 
 /**
  * Merges class names using clsx and tailwind-merge.
@@ -119,12 +120,16 @@ export const MAX_ERROR_MESSAGE_LENGTH = 200;
  * `ACCOUNT_LOCKED` in a toast. The other codes are left alone deliberately — they
  * accompany a refusal the caller already handles, and translating them all would
  * be a rewrite of every error surface rather than a fix for this one.
+ *
+ * Work cancelled because its session ended gets one neutral sentence too: neither its
+ * internal message nor the caller's fallback, which may blame a password that was right.
  */
 export function getApiErrorMessage(
   error: unknown,
   fallback = 'Something went wrong. Please try again.',
 ): string {
   if (isAccountLocked(error)) return ACCOUNT_LOCKED_MESSAGE;
+  if (isSessionOwnershipError(error)) return SESSION_ENDED_MESSAGE;
 
   let message = fallback;
 

@@ -664,7 +664,7 @@ describe('API client: skip 401 refresh when logged out', () => {
     // inside a catch, which would let a spurious resolve pass with zero checks).
     await expect(responseInterceptor(mockError)).rejects.toBeDefined();
     // The refresh was actually attempted against the refresh endpoint.
-    expect(postSpy).toHaveBeenCalledWith('/auth/refresh');
+    expect(postSpy).toHaveBeenCalledWith('/auth/refresh', undefined, { _hvEpoch: 0 });
     // The server authoritatively rejected the refresh token → exactly one logout.
     expect(mockLogoutFn).toHaveBeenCalledTimes(1);
 
@@ -718,7 +718,7 @@ describe('API client: skip 401 refresh when logged out', () => {
       }),
     ).rejects.toBeDefined();
 
-    expect(postSpy).toHaveBeenCalledWith('/auth/refresh');
+    expect(postSpy).toHaveBeenCalledWith('/auth/refresh', undefined, { _hvEpoch: 0 });
     // The session survives: no /auth/logout, no destroyed refresh-token row.
     expect(mockLogoutFn).not.toHaveBeenCalled();
 

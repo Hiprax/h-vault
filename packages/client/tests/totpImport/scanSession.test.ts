@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { MAX_LOGIN_TOTP_LENGTH } from '@hvault/shared';
+import { endScanSession } from '../../src/services/totpImport/heldSecrets';
 import {
-  endScanSession,
   heldSecretCount,
   holdEntries,
   otpauthUriFor,

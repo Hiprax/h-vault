@@ -150,11 +150,8 @@ vi.mock('@hvault/shared', async () => {
 // Imports (after mocks)
 // ---------------------------------------------------------------------------
 
-import {
-  endScanSession,
-  heldSecretCount,
-  holdEntries,
-} from '../src/services/totpImport/scanSession';
+import { endScanSession } from '../src/services/totpImport/heldSecrets';
+import { heldSecretCount, holdEntries } from '../src/services/totpImport/scanSession';
 import { ERROR_CODES } from '@hvault/shared';
 import { useAuthStore } from '../src/stores/authStore.js';
 import {
@@ -222,7 +219,9 @@ beforeEach(() => {
   teardownSnapshot = null;
   mockDocumentsClearStore.mockImplementation(() => {
     const { vaultKey, mek, isLocked, accessToken } = useAuthStore.getState();
-    teardownSnapshot = { vaultKey, mek, isLocked, accessToken };
+    // The FIRST teardown of a transition: a sign-out makes a second one once the
+    // server has answered, which says nothing about what the first one found.
+    teardownSnapshot ??= { vaultKey, mek, isLocked, accessToken };
   });
 
   // Default mock implementations
@@ -1853,11 +1852,10 @@ describe('logout clears the encrypted Vault Health snapshot (lock does not)', ()
       'Failed to clear health results during logout',
       expect.any(Error),
     );
-    // The whole point of the try/catch: logout AWAITS the clear, and three
-    // teardown steps run after that await. Asserting only that logout returned
-    // would pass even if all three were skipped, leaving the next session with a
-    // stale settings cache, a CSRF token bound to a dead session, and other tabs
-    // never told to wipe their state.
+    // A sign-out AWAITS the clear, and the rest of it must not depend on how that
+    // ends. Asserting only that logout returned would pass even if these were
+    // skipped, leaving the next session with a stale settings cache, a CSRF token
+    // bound to a dead session, and other tabs never told to wipe their state.
     expect(clearSettingsCache).toHaveBeenCalled();
     expect(clearCsrfToken).toHaveBeenCalled();
     expect(localStorage.getItem('__hv_logout_event')).not.toBeNull();
@@ -2209,7 +2207,9 @@ describe('document session teardown on lock and logout', () => {
 
     releaseLogoutApi();
     await logoutPromise;
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    // And once more with the rest of the teardown: the app stays usable while the
+    // request is out, and an upload begun then must not outlive the session either.
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
   });
 
   it('logout() tears it down while the access token can still be attached', async () => {
@@ -2242,7 +2242,8 @@ describe('document session teardown on lock and logout', () => {
 
     await useAuthStore.getState().logout();
 
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    // Before the request and again after it failed; see the case above.
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
   });
 
@@ -2253,7 +2254,7 @@ describe('document session teardown on lock and logout', () => {
 
     // The server call is skipped entirely on this path; the local teardown is not.
     expect(logoutApi).not.toHaveBeenCalled();
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
   });
 });
 

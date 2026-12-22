@@ -21,6 +21,8 @@ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { MemoryRouter } from 'react-router';
 import { AxiosError, AxiosHeaders } from 'axios';
 import { ACCOUNT_LOCKED_MESSAGE } from '../src/services/auth/sessionFailure';
+import { advanceSessionEpoch } from '../src/lib/sessionEpoch';
+import { SESSION_ENDED_MESSAGE, SessionOwnershipError } from '../src/lib/sessionOwnership';
 import React from 'react';
 // Imported rather than written out as a decimal literal. The framing sizes have
 // ONE definition, and `packages/shared/tests/constants.test.ts` scans this whole
@@ -875,6 +877,88 @@ describe('SettingsPage — error paths and branches', () => {
     expect(cs.encryptVaultKey).toHaveBeenCalledWith(OLD_VAULT_KEY, { mek: 'NewMasterPassword1!' });
   });
 
+  const PASSWORD_CHANGED = 'Password changed. Please log in again with your new password.';
+
+  it('signs out once the password has changed', async () => {
+    mockChangePasswordApi.mockResolvedValue({ data: { success: true } });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(false));
+    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED }));
+  });
+
+  it('leaves alone the account that signed in while the change was on its way', async () => {
+    const theirs = { userId: 'someone-else', email: 'else@example.com' };
+    mockChangePasswordApi.mockImplementation(() => {
+      // Another tab signed this one out, and someone signed in here since.
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: true });
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(cs.clearCryptoKey).toHaveBeenCalledWith({ mek: 'NewMasterPassword1!' }),
+    );
+    expect(useAuthStore.getState()).toMatchObject({ user: theirs, isAuthenticated: true });
+    expect(mockToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: PASSWORD_CHANGED }),
+    );
+  });
+
+  it('says so to someone who asked to sign out while the change was on its way', async () => {
+    // Their sign-out is waiting for the server, so they still look signed in.
+    mockChangePasswordApi.mockImplementation(() => {
+      advanceSessionEpoch();
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+  });
+
+  it('does not break off a sign-in that has reached its two-factor step', async () => {
+    const theirs = { userId: '', email: 'else@example.com' };
+    mockChangePasswordApi.mockImplementation(() => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: false });
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+    expect(useAuthStore.getState().user).toEqual(theirs);
+  });
+
+  it('still says the password changed when another tab signed this one out meanwhile', async () => {
+    // Whoever signs in next here has to know which password to type.
+    mockChangePasswordApi.mockImplementation(async () => {
+      await useAuthStore.getState().endLocalSession('signed-out-elsewhere');
+      localStorage.removeItem('__hv_logout_event');
+      return { data: { success: true } };
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+    expect(localStorage.getItem('__hv_logout_event')).toBeNull();
+  });
+
   it('re-reads the profile after a failed rotation, so the offer catches up', async () => {
     // A rotation that got far enough to raise the fence has already committed the
     // key it was moving to. The server then refuses every rotation to a DIFFERENT
@@ -1106,6 +1190,74 @@ describe('SettingsPage — error paths and branches', () => {
     await waitFor(() => {
       expect(useAuthStore.getState().isAuthenticated).toBe(false);
     });
+  });
+
+  // The next account can have unlocked here by then: its vault key would be wrapped under
+  // the first account's new password, and its re-authentication budget charged for it.
+  it.each([
+    ['before the change is sent', 0, 0, 0],
+    ['with the refusal', 1, 0, 0],
+    ['while the live key is read', 1, 1, 0],
+    ['while the live key is wrapped', 1, 1, 1],
+  ])('sends nothing more once the session ended %s', async (when, sent, reads, opened) => {
+    const theirs = { userId: 'someone-else', email: 'else@example.com' };
+    const switchAccount = (): void => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: true });
+    };
+    await renderSettings();
+    const wrapped = {
+      encrypted: 'vk-wrapped-with:NewMasterPassword1!',
+      iv: 'vkIv',
+      tag: 'vkTag',
+    };
+    const wraps = when === 'before the change is sent' ? 1 : 2;
+    cs.encryptVaultKey.mockImplementation(() => {
+      if (when.includes('wrapped') || wraps === 1) {
+        if (cs.encryptVaultKey.mock.calls.length === wraps) switchAccount();
+      }
+      return Promise.resolve(wrapped);
+    });
+    mockChangePasswordApi.mockImplementation(() => {
+      if (when === 'with the refusal') switchAccount();
+      return Promise.reject(staleGenerationRefusal(5));
+    });
+    const profileReads = mockGetProfileApi.mock.calls.length;
+    mockGetProfileApi.mockImplementation(() => {
+      if (when.endsWith('read')) switchAccount();
+      return Promise.resolve({
+        data: { success: true, data: { ...defaultProfile, ...LIVE_PROFILE_WRAPPER } },
+      });
+    });
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({ title: SESSION_ENDED_MESSAGE, type: 'error' }),
+    );
+    expect(mockChangePasswordApi).toHaveBeenCalledTimes(sent);
+    expect(mockGetProfileApi.mock.calls.length - profileReads).toBe(reads);
+    expect(cs.decryptVaultKey).toHaveBeenCalledTimes(opened);
+    expect(useAuthStore.getState()).toMatchObject({ user: theirs, isAuthenticated: true });
+    // The key derived from the new password never outlives the attempt.
+    expect(cs.clearCryptoKey).toHaveBeenCalledWith({ mek: 'NewMasterPassword1!' });
+  });
+
+  it('says the session ended, not that the vault is locked, when it ended before the key was read', async () => {
+    await renderSettings();
+    cs.getAuthHash.mockImplementationOnce(() => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ vaultKey: null, mek: null });
+      return 'hash';
+    });
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({ title: SESSION_ENDED_MESSAGE, type: 'error' }),
+    );
+    expect(cs.encryptVaultKey).not.toHaveBeenCalled();
+    expect(mockChangePasswordApi).not.toHaveBeenCalled();
   });
 
   it('stops after the one retry, surfacing the server sentence and logging nobody out', async () => {
@@ -1442,8 +1594,15 @@ describe('SettingsPage — error paths and branches', () => {
     });
   });
 
-  it('keeps the setup form open and reports "Invalid code" when 2FA verification is rejected', async () => {
-    mockVerify2faApi.mockRejectedValue(new Error('bad code'));
+  it.each([
+    ['"Invalid code" when 2FA verification is rejected', new Error('bad code'), 'Invalid code'],
+    [
+      'the end of the session, not the code, when that is why it failed',
+      new SessionOwnershipError('stale'),
+      SESSION_ENDED_MESSAGE,
+    ],
+  ])('keeps the setup form open and reports %s', async (_label, failure, title) => {
+    mockVerify2faApi.mockRejectedValue(failure);
     await renderSettings();
     await startSetup2fa();
     await act(async () => {
@@ -1457,9 +1616,7 @@ describe('SettingsPage — error paths and branches', () => {
     });
 
     await waitFor(() => {
-      expect(mockToast).toHaveBeenCalledWith(
-        expect.objectContaining({ title: 'Invalid code', type: 'error' }),
-      );
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title, type: 'error' }));
     });
     // No backup codes are revealed and the user can retry.
     expect(screen.queryByText('Save Your Backup Codes')).not.toBeInTheDocument();
@@ -1706,7 +1863,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     ];
 
-    const outcomes: { label: string; error: () => AxiosError; title: (site: Site) => string }[] = [
+    const outcomes: { label: string; error: () => Error; title: (site: Site) => string }[] = [
       {
         label: 'a 429 names the wait from Retry-After',
         error: () => refusal(429, { 'retry-after': '600' }),
@@ -1722,6 +1879,11 @@ describe('SettingsPage — error paths and branches', () => {
         label: 'a wrong password keeps the form wording',
         error: () => refusal(401),
         title: (site) => site.fallback,
+      },
+      {
+        label: 'a session that ended meanwhile blames nothing the person typed',
+        error: () => new SessionOwnershipError('replaced'),
+        title: () => SESSION_ENDED_MESSAGE,
       },
     ];
 

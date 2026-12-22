@@ -23,8 +23,8 @@ import {
   isComplete,
   type BatchState,
 } from '../../services/totpImport/batch';
+import { endScanSession } from '../../services/totpImport/heldSecrets';
 import {
-  endScanSession,
   holdEntries,
   otpauthUriFor,
   type ScannedEntry,

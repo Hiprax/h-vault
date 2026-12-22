@@ -125,6 +125,7 @@ import type { TransferContext } from '../services/documents/uploadRecovery.js';
 import { getSha256Factory } from '../lib/lazySha256.js';
 import { loadUploadRecovery } from '../lib/lazyUploadRecovery.js';
 import { logger } from '../lib/logger.js';
+import { sessionEpoch } from '../lib/sessionEpoch.js';
 import { SessionOwnershipError } from '../lib/sessionOwnership.js';
 import { useAuthStore } from './authStore.js';
 import { DECRYPTION_CONCURRENCY, mapWithConcurrency } from './vaultStore.js';
@@ -1013,6 +1014,8 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     // recovery engine is being fetched, or while the transfer is being opened,
     // moves this, and both windows are checked against the same capture.
     const myGeneration = mutationGeneration;
+    const epoch = sessionEpoch();
+    const { user } = useAuthStore.getState();
     // The engine is the FIRST await, so a chunk that cannot be fetched fails the
     // start before a key exists or a staging row is opened, and leaves nothing to
     // clean up.
@@ -1082,6 +1085,8 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
       // the DEK's lifetime equal to the transfer's, with no window in which a
       // refused init leaves one resident.
       zeroDek(dek);
+      // Whatever it failed with, the session it was for is over: cancelled, not failed.
+      if (myGeneration !== mutationGeneration) throw new UploadCancelledError();
       throw error;
     }
 
@@ -1093,10 +1098,13 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     // A lock, a logout or a teardown landed while this transfer was being opened.
     // Registering it now would put a live key and a progress row into a store that
     // has just been emptied, and `clearStore()` has already been past this map — so
-    // the session is ended before it exists rather than after.
+    // the session is ended before it exists rather than after. The server hears of it
+    // only while the sign-in is still the one that opened it: a lock keeps it, and so does
+    // a sign-out until the server has answered.
     if (myGeneration !== mutationGeneration) {
       zeroDek(dek);
-      fireAbort(uploadId);
+      const signedIn = useAuthStore.getState().user === user;
+      fireAbort(uploadId, true, signedIn ? sessionEpoch() : epoch);
       throw new UploadCancelledError();
     }
 
@@ -1617,16 +1625,17 @@ type SetState = (
  * ONCE more, on the next `online` event while this tab is open: otherwise the
  * dead staging row would hold one of the account's three concurrent-upload slots
  * and its reserved bytes until it expired a day later. A second failure is left
- * to that expiry; this is a courtesy, never a loop.
+ * to that expiry; this is a courtesy, never a loop. Nor is it made for an account that
+ * has signed out since: the retry stays bound to the session this was first sent in.
  */
-function fireAbort(uploadId: string, retryWhenOnline = true): void {
-  void abortDocumentUploadApi(uploadId, ABORT_TIMEOUT_MS).catch((err: unknown) => {
+function fireAbort(uploadId: string, retryWhenOnline = true, epoch = sessionEpoch()): void {
+  void abortDocumentUploadApi(uploadId, ABORT_TIMEOUT_MS, epoch).catch((err: unknown) => {
     logger.warn('Failed to cancel an upload server-side', err);
     if (retryWhenOnline && isAxiosError(err) && err.response === undefined) {
       window.addEventListener(
         'online',
         () => {
-          fireAbort(uploadId, false);
+          fireAbort(uploadId, false, epoch);
         },
         { once: true },
       );

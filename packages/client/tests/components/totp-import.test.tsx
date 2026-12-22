@@ -87,8 +87,8 @@ vi.mock('../../src/services/totpImport/qrSandbox', () => ({
 }));
 
 const { TotpImportFlow } = await import('../../src/components/tools/TotpImportFlow');
-const { endScanSession, heldSecretCount } =
-  await import('../../src/services/totpImport/scanSession');
+const { endScanSession } = await import('../../src/services/totpImport/heldSecrets');
+const { heldSecretCount } = await import('../../src/services/totpImport/scanSession');
 
 /**
  * A two-account export, produced by the independent encoder rather than by the

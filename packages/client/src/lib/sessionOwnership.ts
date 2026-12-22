@@ -14,11 +14,18 @@
 
 /**
  * - `'stale'`: the session, or the vault key, this work was prepared under is no longer
- *   the one held. Callers show no error for it: there is nobody to tell, or nothing
- *   went wrong.
+ *   the one held. A caller that recognises it shows no error: there is nobody to tell,
+ *   or nothing went wrong. One that reports every failure says
+ *   {@link SESSION_ENDED_MESSAGE}.
  * - `'replaced'`: the browser's shared sign-in now belongs to another account.
  */
 export type SessionOwnershipKind = 'stale' | 'replaced';
+
+/**
+ * What a caller that shows every failure says for this one. It names no cause, because
+ * the caller's own fallback would: "check your password" is false here.
+ */
+export const SESSION_ENDED_MESSAGE = 'Your session ended before this finished.';
 
 export class SessionOwnershipError extends Error {
   constructor(readonly kind: SessionOwnershipKind) {

@@ -48,6 +48,7 @@ import {
 import type { DocumentMeta, DocumentResponse } from '@hvault/shared';
 import { createHash } from 'node:crypto';
 import { installTestClock } from './clock.js';
+import { accessTokenFor } from './support/accessTokens.js';
 import { MAX_WAIT_MS, realTurn, settleWithBackoff } from './support/realTurns.js';
 
 // ---------------------------------------------------------------------------
@@ -91,6 +92,7 @@ import {
 } from '../src/services/crypto/documentCryptoService.js';
 import { api, clearCsrfToken } from '../src/services/api/client.js';
 import { useAuthStore } from '../src/stores/authStore.js';
+import { advanceSessionEpoch } from '../src/lib/sessionEpoch.js';
 import {
   DOCUMENT_TYPE_LOCKED_MESSAGE,
   DocumentDetailsRefusedError,
@@ -250,6 +252,9 @@ function offline(config: AxiosResponse['config']): Promise<never> {
   );
 }
 
+/** What a refresh answers with, for the account signed in here. */
+const FRESH_TOKEN = accessTokenFor('user-1', 2);
+
 const adapter: AxiosAdapter = (config) => {
   const url = config.url ?? '';
   const method = (config.method ?? 'get').toUpperCase();
@@ -265,7 +270,7 @@ const adapter: AxiosAdapter = (config) => {
   }
   if (url === '/auth/refresh') {
     refreshCount += 1;
-    return Promise.resolve(ok({ success: true, data: { accessToken: 'fresh-token' } }, config));
+    return Promise.resolve(ok({ success: true, data: { accessToken: FRESH_TOKEN } }, config));
   }
   if (url === '/user/profile') {
     if (profileFailsOnce) {
@@ -1237,7 +1242,7 @@ describe('documentsStore — uploading', () => {
     expect(partRequests()).toHaveLength(2);
     expect(partRequests()[0]?.url).toBe(partRequests()[1]?.url);
     // And the replay carried the new token, which is what made it succeed.
-    expect(partRequests()[1]?.headers.Authorization).toBe('Bearer fresh-token');
+    expect(partRequests()[1]?.headers.Authorization).toBe(`Bearer ${FRESH_TOKEN}`);
   });
 
   it('retries a 5xx part with the 1s/2s/4s backoff and succeeds', async () => {
@@ -1904,6 +1909,76 @@ describe('documentsStore — uploading', () => {
     // No byte was ever sealed, and the server was told to release the transfer.
     expect(partRequests()).toHaveLength(0);
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+  });
+
+  it.each([
+    // Whoever is signed in now has no such transfer to release; the server drops it.
+    ['sends nothing under the next session about one opened for the last', true, 0],
+    // The sign-out is still waiting for the server, and the account still signed in here:
+    // left alone, the transfer would take up one of its few upload slots for a day.
+    ['releases one that was still being opened when its owner asked to sign out', false, 1],
+  ])('%s', async (_name, someoneElse, releases) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let initRequested = false;
+    api.defaults.adapter = async (config) => {
+      if (config.url === '/documents/uploads' && config.method?.toUpperCase() === 'POST') {
+        initRequested = true;
+        await gate;
+      }
+      return adapter(config);
+    };
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(() => initRequested, 'the init request');
+
+    useDocumentsStore.getState().clearStore();
+    advanceSessionEpoch();
+    if (someoneElse) {
+      useAuthStore.setState({ user: { userId: 'someone-else', email: 'else@example.com' } });
+    }
+    release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+    await realTurn();
+
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(releases);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('is cancelled, not failed, when its opening is refused after the session ended', async () => {
+    // The refusal belongs to a session that is over, so nobody is shown a failure for it.
+    const before = captured32.length;
+    let releaseInit: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    let initRequested = false;
+    api.defaults.adapter = async (config) => {
+      if (config.url === '/documents/uploads' && config.method?.toUpperCase() === 'POST') {
+        initRequested = true;
+        await gate;
+        return offline(config);
+      }
+      return adapter(config);
+    };
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(() => initRequested, 'the init request');
+
+    useDocumentsStore.getState().clearStore();
+    releaseInit();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
   });
 
   it('opens no upload when a lock lands while its first key is being wrapped', async () => {
@@ -3601,6 +3676,36 @@ describe('documentsStore — a transfer that loses its connection', () => {
     setOnline(true);
     for (let turn = 0; turn < 10; turn += 1) await realTurn();
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(2);
+  });
+
+  it('does not repeat an unanswered abort once another session has begun', async () => {
+    // The retry waits for the network, which can be longer than the session lasts, and a
+    // request carries whatever token the store holds when it leaves.
+    installTestClock({ timers: 'timeouts' });
+    await primeCommittedRow();
+    partOutcomes = [-1];
+    abortFails = 'offline';
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    const guarded = pending.catch(() => undefined);
+    await untilWaiting(ID_A);
+    useDocumentsStore.getState().cancelUpload(ID_A);
+    await guarded;
+    await until(
+      () => requestsFor('DELETE', `/documents/uploads/${ID_A}`).length === 1,
+      'the abort',
+    );
+    for (let turn = 0; turn < 10; turn += 1) await realTurn();
+
+    advanceSessionEpoch();
+    abortFails = false;
+    setOnline(true);
+    for (let turn = 0; turn < 10; turn += 1) await realTurn();
+
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
   });
 });
 

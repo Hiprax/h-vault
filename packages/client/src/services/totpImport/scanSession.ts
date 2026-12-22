@@ -1,5 +1,6 @@
 import { MAX_LOGIN_TOTP_LENGTH } from '@hvault/shared';
 import { buildOtpauthUri, encodeBase32, TOTP_DEFAULTS, type TotpAlgorithm } from '../../lib/totp';
+import { heldSecrets } from './heldSecrets';
 import type { MigrationEntry } from './migrationReader';
 
 /**
@@ -18,8 +19,9 @@ import type { MigrationEntry } from './migrationReader';
  * code rather than a promise each new component has to keep. A secret cannot
  * leak into React DevTools through a prop that does not exist.
  *
- * {@link endScanSession} is the one teardown, and it is wired into the page's
- * unmount, `pagehide`, `authStore.lock()` and `authStore.logout()`.
+ * `heldSecrets.ts` owns that map and `endScanSession`, the one teardown, which is
+ * wired into the page's unmount, `pagehide`, `authStore.lock()` and every way
+ * `authStore` ends a session.
  *
  * ---------------------------------------------------------------------------
  * WHAT THIS CAN AND CANNOT PROMISE, PRECISELY
@@ -74,13 +76,6 @@ export interface ScannedEntry {
   readonly labelTruncated: boolean;
 }
 
-interface HeldSecret {
-  readonly bytes: Uint8Array;
-}
-
-/** The authority on what this session is holding. {@link endScanSession} clears it. */
-const held = new Map<string, HeldSecret>();
-
 let nextId = 0;
 
 function isGeneratable(algorithm: string): algorithm is TotpAlgorithm {
@@ -107,7 +102,7 @@ export function holdEntries(entries: readonly MigrationEntry[]): ScannedEntry[] 
       labelTruncated = built.truncated;
     }
 
-    held.set(id, { bytes: entry.secret });
+    heldSecrets.set(id, entry.secret);
     out.push({
       id,
       type: entry.type,
@@ -146,8 +141,8 @@ function buildStorableUri(
 
 /** The base32 key for one entry, built on demand. `null` once torn down. */
 export function secretFor(id: string): string | null {
-  const entry = held.get(id);
-  return entry ? encodeBase32(entry.bytes) : null;
+  const bytes = heldSecrets.get(id);
+  return bytes ? encodeBase32(bytes) : null;
 }
 
 /**
@@ -158,12 +153,12 @@ export function secretFor(id: string): string | null {
  * same thing, and the component already has them.
  */
 export function otpauthUriFor(entry: ScannedEntry): string | null {
-  const secret = held.get(entry.id);
+  const secret = heldSecrets.get(entry.id);
   if (!secret || !isGeneratable(entry.algorithm)) return null;
   const built = buildOtpauthUri(
     {
       type: entry.type,
-      secret: encodeBase32(secret.bytes),
+      secret: encodeBase32(secret),
       issuer: entry.issuer,
       account: entry.account,
       algorithm: entry.algorithm,
@@ -178,11 +173,5 @@ export function otpauthUriFor(entry: ScannedEntry): string | null {
 
 /** How many keys are held. For the teardown tests, and for nothing else. */
 export function heldSecretCount(): number {
-  return held.size;
-}
-
-/** Zero every key and forget them all. Idempotent. */
-export function endScanSession(): void {
-  for (const secret of held.values()) secret.bytes.fill(0);
-  held.clear();
+  return heldSecrets.size;
 }
