@@ -33,11 +33,11 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { BLOCKED_OPEN_GRACE_MS, deriveUserHash } from '../src/services/offlineCache';
+import { clearHealthResults, enqueueWrite } from '../src/services/health/healthResultsDb';
 import {
   loadHealthResults,
   saveBreachResults,
   saveStrengthScores,
-  clearHealthResults,
 } from '../src/services/health/healthResultsStore';
 import {
   createDoomedRequestFactory,
@@ -266,6 +266,26 @@ describe('healthResultsStore — a write transaction that fails', () => {
       strength: 2,
       breach: 1,
     });
+  });
+});
+
+describe('healthResultsDb — the write queue itself', () => {
+  it('hands a failed write to its caller only, and runs the next one', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const failure = new Error('disk full');
+      await expect(enqueueWrite(() => Promise.reject(failure))).rejects.toBe(failure);
+      // The queue holds its own copy of that outcome, with nobody waiting on it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).not.toHaveBeenCalled();
+
+      const next = vi.fn().mockResolvedValue(undefined);
+      await enqueueWrite(next);
+      expect(next).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   });
 });
 

@@ -214,6 +214,7 @@ import { useToast } from '../src/components/ui/Toast';
 // ---------------------------------------------------------------------------
 
 import { FolderRail } from '../src/components/folders/FolderRail';
+import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { useVaultFolderScope } from '../src/hooks/useVaultFolderScope';
 import {
   AppLayout,
@@ -784,6 +785,25 @@ describe('FolderRail - create folder dialog', () => {
     fireEvent.keyDown(screen.getByPlaceholderText('Folder name'), { key: 'Escape' });
 
     expect(screen.queryByPlaceholderText('Folder name')).not.toBeInTheDocument();
+  });
+
+  it('says nothing, and claims nothing, when the folder was dropped because its session ended', async () => {
+    const createFolder = vi.fn().mockRejectedValue(new SessionOwnershipError('stale'));
+    const mockToast = vi.fn();
+    vi.mocked(useToast).mockReturnValue({ toast: mockToast, dismiss: vi.fn(), update: vi.fn() });
+    useVaultStore.setState({ createFolder });
+
+    renderWithRouter(<VaultRail />);
+
+    fireEvent.click(screen.getByLabelText('Create folder'));
+    fireEvent.change(screen.getByPlaceholderText('Folder name'), { target: { value: 'Unsent' } });
+    fireEvent.click(screen.getByText('Create'));
+
+    await waitFor(() => expect(createFolder).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByText('Create')).not.toBeDisabled());
+    expect(mockToast).not.toHaveBeenCalled();
+    // Not created, so the dialog is not closed as if it had been.
+    expect(screen.getByPlaceholderText('Folder name')).toHaveValue('Unsent');
   });
 
   it('shows error toast when createFolder throws', async () => {

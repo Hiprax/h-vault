@@ -17,6 +17,7 @@ import {
 import { offlineCache, offlineCacheErrorType } from '../services/offlineCache.js';
 import { clearScoreCache } from '../services/health/strengthCache.js';
 import { logger } from '../lib/logger.js';
+import { SessionOwnershipError } from '../lib/sessionOwnership.js';
 import { isRateLimited, retryAfterSeconds } from '../services/auth/sessionFailure.js';
 import { useAuthStore } from './authStore.js';
 import { noteStaleVaultKey, useUIStore } from './uiStore.js';
@@ -753,6 +754,19 @@ function vaultKeyGeneration(): number {
 }
 
 /**
+ * Refuses to go on with a row sealed under `vaultKey` once the vault was locked or
+ * signed out of, or that key was replaced. Called after the last `await` before a
+ * create is sent, with nothing awaited in between: the request carries whatever
+ * session the store holds when it leaves, and the server derives the row's id from
+ * it, so a row sealed for one account and stored under another opens for nobody.
+ */
+function assertStillOwned(generation: number, vaultKey: CryptoKey): void {
+  if (generation !== mutationGeneration || useAuthStore.getState().vaultKey !== vaultKey) {
+    throw new SessionOwnershipError('stale');
+  }
+}
+
+/**
  * Runs a write that seals ciphertext under the vault key, recording the
  * superseded-key refusal for the application chrome before re-throwing.
  *
@@ -1410,6 +1424,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
       { role: 'item.data', rowId: row.rowId, itemType },
       vaultKey,
     );
+    assertStillOwned(myGeneration, vaultKey);
     // Pre-flight size check: the server enforces these via Mongoose validators,
     // so bail out early with a user-friendly error instead of round-tripping
     // to receive a cryptic 400.
@@ -1822,6 +1837,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
       { role: 'folder.name', rowId: row.rowId },
       vaultKey,
     );
+    assertStillOwned(myGeneration, vaultKey);
 
     // Assign a sortOrder higher than any existing folder so new folders appear at the end
     const existingFolders = get().folders;

@@ -45,7 +45,7 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
   },
 }));
 
-vi.mock('../src/services/health/healthResultsStore', () => ({
+vi.mock('../src/services/health/healthResultsDb', () => ({
   clearHealthResults: vi.fn().mockResolvedValue(undefined),
 }));
 

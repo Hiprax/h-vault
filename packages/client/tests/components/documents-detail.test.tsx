@@ -102,6 +102,7 @@ import {
   type DecryptedDocument,
 } from '../../src/stores/documentsStore';
 import { useVaultStore } from '../../src/stores/vaultStore';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
 import { DocumentDetail } from '../../src/components/documents/DocumentDetail';
 import DocumentPage from '../../src/pages/DocumentPage';
 import type { DocumentsConfig } from '../../src/services/api/configApi';
@@ -757,6 +758,24 @@ describe('DocumentDetail — editing name, tags and note', () => {
     );
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
+
+  it('claims neither a save nor a refusal when the vault closed before the details were sent', async () => {
+    const updateDocumentMeta = vi.fn().mockRejectedValue(new SessionOwnershipError('stale'));
+    useDocumentsStore.setState({ updateDocumentMeta });
+    renderDetail(makeDocument());
+
+    openEditor();
+    const save = screen.getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(updateDocumentMeta).toHaveBeenCalledTimes(1);
+    expect(save).toBeDisabled();
+    await waitFor(() => expect(save).toBeEnabled());
+
+    expect(harness.toast).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('document-edit-refusal')).not.toBeInTheDocument();
+    // Nothing was saved, so what was typed is still there.
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
 });
 
 /* ========================================================================== */
@@ -1109,8 +1128,10 @@ describe('DocumentPage — the feature flag decides before anything is fetched',
     renderPage();
     expect(fetchFolders).not.toHaveBeenCalled();
 
-    answer.resolve(ENABLED_CONFIG);
-    expect(await screen.findByRole('heading', { level: 1 })).toBeInTheDocument();
+    // Inside `act`, so the page's effects have run by the time it returns: the heading is
+    // on screen before the effect that reads the folders.
+    await act(async () => answer.resolve(ENABLED_CONFIG));
+    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
     expect(fetchFolders).toHaveBeenCalledTimes(1);
   });
 });

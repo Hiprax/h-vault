@@ -95,7 +95,7 @@ export function offlineCacheErrorType(error: unknown): OfflineCacheErrorType {
 
 /**
  * The error behind a failed IndexedDB transaction, read off the event that
- * reported it. Shared with `healthResultsStore`, the other IndexedDB-backed
+ * reported it. Shared with `healthResultsDb`, the other IndexedDB-backed
  * service, so the two cannot drift.
  *
  * `IDBTransaction.error` is still `null` while the failing request's `error`
@@ -300,7 +300,7 @@ function noAnswer(): OfflineCacheError {
 /**
  * Open (creating or upgrading as needed) one of this app's IndexedDB databases.
  * The ONE place either IndexedDB-backed service opens a connection, shared with
- * `healthResultsStore`, so both get the same guarantees:
+ * `healthResultsDb`, so both get the same guarantees:
  *
  * - **It always settles.** An upgrade another connection is holding up rejects
  *   with a `version_conflict` once {@link BLOCKED_OPEN_GRACE_MS} has passed,

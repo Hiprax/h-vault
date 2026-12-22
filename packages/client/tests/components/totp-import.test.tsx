@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { AxiosError } from 'axios';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
 
 /**
  * The import flow, driven through the PASTE path.
@@ -584,6 +585,23 @@ describe('when a write fails', () => {
       );
     });
     expect(screen.queryByText('Added to Acme')).not.toBeInTheDocument();
+  });
+
+  it('says nothing, and marks nothing as added, when a new login was dropped because its session ended', async () => {
+    mockCreateItem.mockRejectedValueOnce(new SessionOwnershipError('stale'));
+    await renderFlow();
+    await readExport();
+    await screen.findByText('Acme');
+
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: /new login/i })[0]!);
+    });
+
+    expect(mockCreateItem).toHaveBeenCalledTimes(1);
+    expect(mockToast).not.toHaveBeenCalled();
+    expect(screen.queryByText('Added to Acme')).not.toBeInTheDocument();
+    // The code is still there to be added again.
+    expect(screen.getAllByRole('button', { name: /new login/i })).toHaveLength(2);
   });
 
   it('reports a failed document save', async () => {

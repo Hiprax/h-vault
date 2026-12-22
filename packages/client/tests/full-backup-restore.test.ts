@@ -1737,6 +1737,31 @@ describe('the rest of the paths', () => {
     expect(report.stopped).toEqual(stopped);
   });
 
+  it('sends no details when the vault closes while they are being sealed, and reports the lock', async () => {
+    await holdHere(ID_A, { name: 'renamed.pdf', metaOverrides: { ext: 'pdf' } });
+    const backup = await backupOf([backupA]);
+    const subtle = globalThis.crypto.subtle;
+    const realEncrypt = subtle.encrypt.bind(subtle) as typeof subtle.encrypt;
+    let closed = false;
+    const encryptSpy = vi.spyOn(subtle, 'encrypt').mockImplementation((algorithm, key, data) => {
+      // The first seal an overwrite makes is the one of the new details.
+      if (!closed) {
+        closed = true;
+        useDocumentsStore.getState().clearStore();
+      }
+      return realEncrypt(algorithm, key, data);
+    });
+    try {
+      const { report } = await restore({ backup, conflictStrategy: 'overwrite' });
+      expect(closed).toBe(true);
+      expect(report.stopped?.stop).toBe('vault-locked');
+      expect(report.updated).toBe(0);
+    } finally {
+      encryptSpy.mockRestore();
+    }
+    expect(requests.filter((r) => r.method === 'PUT')).toEqual([]);
+  });
+
   it('stops when a details write keeps failing with a server fault', async () => {
     await holdHere(ID_A, { name: 'renamed.pdf', metaOverrides: { ext: 'pdf' } });
     for (let i = 0; i < 4; i += 1) refusals.put.push({ status: 500, message: 'Boom' });

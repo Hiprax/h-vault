@@ -228,6 +228,8 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
     getCachedItems: vi.fn().mockResolvedValue([]),
     getCachedFolders: vi.fn().mockResolvedValue([]),
     clear: vi.fn().mockResolvedValue(undefined),
+    // A real sign-out resets the cache's scope.
+    setUser: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -249,8 +251,13 @@ vi.mock('../src/lib/lazyZxcvbn', () => ({
   getZxcvbn: vi.fn().mockResolvedValue(() => ({ score: 4, feedback: {} })),
 }));
 
+import { AxiosError, AxiosHeaders } from 'axios';
+import { logoutApi } from '../src/services/api/authApi';
 import { useAuthStore } from '../src/stores/authStore';
+import { useDocumentsStore } from '../src/stores/documentsStore';
+import { useUIStore } from '../src/stores/uiStore';
 import { useVaultStore } from '../src/stores/vaultStore';
+import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
 import { settleImportFlow } from './support/settleImport';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 
@@ -1856,5 +1863,436 @@ describe('SettingsPage import flow', () => {
         name: 'Custom fields this import will move or leave out',
       }),
     ).toHaveTextContent('moved to its notes: Two');
+  });
+});
+
+/**
+ * An import is sent only by the session that prepared it.
+ *
+ * Sealing a large file takes a while and is sent in several requests, and each carries
+ * whatever session the store holds when it leaves. So who the import belongs to is
+ * checked before every one of them. The crypto and the requests are stood in for; the
+ * auth, vault and documents stores, the sign-out among them, are the real ones.
+ */
+describe('an import whose session changes while it runs', () => {
+  const CANCELLED = { title: 'Import cancelled. Nothing was changed.', type: 'info' };
+  /** What a session that is over is told about the rows it did add. */
+  const endedReport = (inserted: number) => ({
+    title: `Your session ended during the import. It added ${String(inserted)} and updated 0 items.`,
+    type: 'info',
+    duration: 15_000,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockReadCustomFieldsLimitFresh.mockResolvedValue(30);
+    mockLoadCustomFieldsLimit.mockImplementation(
+      () => import('../src/services/import/customFieldsLimit'),
+    );
+    mockGetProfileApi.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          email: 'test@example.com',
+          emailVerified: true,
+          twoFactorEnabled: false,
+          settings: {
+            autoLockTimeout: 15,
+            clipboardClearTimeout: 30,
+            theme: 'system',
+            backup: { enabled: false, scheduleHour: 3, backupEmails: [], isConfigured: false },
+          },
+        },
+      },
+    });
+    mockListItemsApi.mockResolvedValue(itemsPage([]));
+    vi.mocked(logoutApi).mockResolvedValue({ data: { success: true } } as never);
+    useUIStore.getState().setStaleVaultKeyVersion(null);
+    useAuthStore.setState({
+      accessToken: 'token',
+      user: { userId: USER_ID, email: 'test@example.com' },
+      isAuthenticated: true,
+      isLocked: false,
+      vaultKey: { name: 'vault-key' } as unknown as CryptoKey,
+      vaultKeyVersion: 0,
+      mek: null,
+      encryptedVaultKeyData: null,
+    } as never);
+    useVaultStore.setState({ items: [] });
+  });
+
+  afterEach(settleImportFlow);
+
+  /**
+   * Native rows of about 100 KB each: twelve of them exceed one request's byte budget
+   * and travel in two, and one travels alone. All are new, so nothing asks to confirm.
+   */
+  async function startNativeImport(rows: number, strategy = 'skip'): Promise<void> {
+    const items = Array.from({ length: rows }, (_, i) => ({
+      itemType: 'login',
+      encryptedData: seal(`${'ABCDEF'.repeat(12_500)}${String(i)}`),
+      dataIv: 'iv',
+      dataTag: 'tag',
+      encryptedName: seal(`Item ${String(i)}`),
+      nameIv: 'iv',
+      nameTag: 'tag',
+    }));
+    await renderSettings();
+    fireEvent.click(screen.getByText('Import Vault'));
+    fireEvent.change(screen.getByDisplayValue('Skip duplicates'), { target: { value: strategy } });
+    fireEvent.change(screen.getByPlaceholderText('Paste exported data here...'), {
+      target: { value: JSON.stringify({ items }) },
+    });
+    mockToast.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    });
+  }
+
+  /** Hold the first field the import seals; the list has been read once by then. */
+  function holdSealing(): { reached: () => Promise<void>; release: () => Promise<void> } {
+    const reached: Held<void> = held();
+    const gate: Held<void> = held();
+    vi.mocked(cryptoService.encryptDataWithAad).mockImplementationOnce(async (plain, _key, aad) => {
+      reached.resolve();
+      await gate.promise;
+      return { ...sealBound(plain, new TextDecoder().decode(aad)), iv: 'iv' };
+    });
+    return {
+      reached: () => act(() => reached.promise),
+      release: () => act(async () => gate.resolve()),
+    };
+  }
+
+  /** Answer every request with what it asked for, holding request `nth` until released. */
+  function holdAnswer(nth: number): { reached: () => Promise<void>; release: () => Promise<void> } {
+    const reached: Held<void> = held();
+    const gate: Held<void> = held();
+    let requests = 0;
+    mockImportVaultApi.mockImplementation(async (body: ReturnType<typeof lastImportBody>) => {
+      requests += 1;
+      if (requests === nth) {
+        reached.resolve();
+        await gate.promise;
+      }
+      const { inserts } = body.operations;
+      return acceptImport({ insertedCount: inserts.length, updatedCount: 0 })(body);
+    });
+    return {
+      reached: () => act(() => reached.promise),
+      release: () => act(async () => gate.resolve()),
+    };
+  }
+
+  const sentInserts = (request: number): number =>
+    (mockImportVaultApi.mock.calls[request]?.[0] as ReturnType<typeof lastImportBody>).operations
+      .inserts.length;
+
+  /** Let everything the released import still had to do run to its end. */
+  const settled = () =>
+    act(async () => {
+      for (let turn = 0; turn < 20; turn++) await new Promise((r) => setTimeout(r, 0));
+    });
+
+  const lock = () =>
+    act(async () => {
+      await useAuthStore.getState().lock();
+    });
+  const replaceKey = () => act(async () => useAuthStore.setState({ vaultKey: OTHER_VAULT_KEY }));
+  const leaveSettings = async () => cleanup();
+
+  it.each([
+    ['another account signed in', switchAccount],
+    ['the vault locked', lock],
+    [
+      'only the documents store has been cleared, as while a sign-out waits for its answer',
+      () => act(async () => useDocumentsStore.getState().clearStore()),
+    ],
+    [
+      'only the user is a different one',
+      () =>
+        act(async () =>
+          useAuthStore.setState({ user: { userId: 'u2', email: 'other@example.com' } }),
+        ),
+    ],
+  ])('sends nothing and says nothing when %s while it was being sealed', async (_what, change) => {
+    holdAnswer(0);
+    const sealing = holdSealing();
+    await startNativeImport(1);
+    await sealing.reached();
+    const listReads = mockListItemsApi.mock.calls.length;
+
+    await change();
+    await sealing.release();
+    await settled();
+
+    expect(mockImportVaultApi).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
+    // The session on screen now is left alone: nothing read for it, nothing put in it.
+    expect(mockListItemsApi).toHaveBeenCalledTimes(listReads);
+    expect(useVaultStore.getState().items).toEqual([]);
+  });
+
+  it('sends nothing while a sign-out is still waiting for the server', async () => {
+    holdAnswer(0);
+    const signOut: Held<unknown> = held();
+    vi.mocked(logoutApi).mockReturnValueOnce(signOut.promise as never);
+    const sealing = holdSealing();
+    await startNativeImport(1);
+    await sealing.reached();
+
+    const loggedOut = useAuthStore.getState().logout();
+    try {
+      // The key and the user are still here; only the documents store says it is ending.
+      expect(useAuthStore.getState().vaultKey).not.toBeNull();
+      await sealing.release();
+      await settled();
+      expect(mockImportVaultApi).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => {
+        signOut.resolve({ data: { success: true } });
+        await loggedOut;
+      });
+    }
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['this tab replaced the vault key', replaceKey],
+    ['Settings was left', leaveSettings],
+  ])(
+    'sends nothing and says it was cancelled when %s while it was being sealed',
+    async (_w, go) => {
+      holdAnswer(0);
+      const sealing = holdSealing();
+      await startNativeImport(1);
+      await sealing.reached();
+
+      await go();
+      await sealing.release();
+      await settled();
+
+      expect(mockImportVaultApi).not.toHaveBeenCalled();
+      expect(mockToast.mock.calls).toEqual([[CANCELLED]]);
+    },
+  );
+
+  it('says nothing when sealing fails after the session ended', async () => {
+    holdAnswer(0);
+    const gate: Held<void> = held();
+    mockListItemsApi.mockResolvedValue(itemsPage([existingGithubItem()]));
+    await renderSettings();
+    startFirefoxImport();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Import' })));
+    await waitFor(() => screen.getByText('Confirm import changes'));
+    // An overwrite seals the previous password outside the per-row failure count.
+    const reached: Held<void> = held();
+    vi.mocked(cryptoService.encryptDataWithAad).mockImplementation(async () => {
+      reached.resolve();
+      await gate.promise;
+      throw new Error('the key is gone');
+    });
+    try {
+      mockToast.mockClear();
+      await act(async () => fireEvent.click(screen.getByText('Apply Changes')));
+      await act(() => reached.promise);
+      await lock();
+      await act(async () => gate.resolve());
+      await settled();
+    } finally {
+      vi.mocked(cryptoService.encryptDataWithAad).mockImplementation((plain, _key, aad) =>
+        Promise.resolve({ ...sealBound(plain, new TextDecoder().decode(aad)), iv: 'iv' }),
+      );
+    }
+    expect(mockImportVaultApi).not.toHaveBeenCalled();
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['skip', 'It did not finish. Import the same file again to finish it.'],
+    [
+      'keep_both',
+      'It did not finish. Importing the same file again with "keep both" would add those items a second time; use "skip" to add only what is left.',
+    ],
+  ])(
+    'sends no second request after a lock, and reports only what was added (%s)',
+    async (strategy, description) => {
+      const answer = holdAnswer(1);
+      await startNativeImport(12, strategy);
+      await answer.reached();
+      const listReads = mockListItemsApi.mock.calls.length;
+
+      await lock();
+      await answer.release();
+      await settled();
+
+      expect(mockImportVaultApi).toHaveBeenCalledTimes(1);
+      const added = sentInserts(0);
+      expect(added).toBeGreaterThan(0);
+      expect(added).toBeLessThan(12);
+      expect(mockToast.mock.calls).toEqual([[{ ...endedReport(added), description }]]);
+      expect(mockListItemsApi).toHaveBeenCalledTimes(listReads);
+    },
+  );
+
+  it('tells the person who signed out what was added, on the signed-out page', async () => {
+    const answer = holdAnswer(1);
+    await startNativeImport(12);
+    await answer.reached();
+
+    await act(async () => useAuthStore.getState().logout());
+    expect(useAuthStore.getState().user).toBeNull();
+    await answer.release();
+    await settled();
+
+    expect(mockImportVaultApi).toHaveBeenCalledTimes(1);
+    expect(mockToast.mock.calls).toEqual([[expect.objectContaining(endedReport(sentInserts(0)))]]);
+  });
+
+  it.each([
+    ['another one signed in', switchAccount],
+    [
+      'another one is at its second-factor step, where the user has no id yet',
+      async () => {
+        await switchAccount();
+        await act(async () =>
+          useAuthStore.setState({ user: { userId: '', email: 'other@example.com' } }),
+        );
+      },
+    ],
+  ])('sends no second request, and tells the next account nothing, once %s', async (_w, next) => {
+    const answer = holdAnswer(1);
+    await startNativeImport(12);
+    await answer.reached();
+    const listReads = mockListItemsApi.mock.calls.length;
+
+    await next();
+    await answer.release();
+    await settled();
+
+    expect(mockImportVaultApi).toHaveBeenCalledTimes(1);
+    expect(mockToast).not.toHaveBeenCalled();
+    expect(mockListItemsApi).toHaveBeenCalledTimes(listReads);
+    expect(useVaultStore.getState().items).toEqual([]);
+  });
+
+  it('does not call an import unfinished when the lock came before its last answer', async () => {
+    const answer = holdAnswer(1);
+    await startNativeImport(1);
+    await answer.reached();
+    const listReads = mockListItemsApi.mock.calls.length;
+
+    await lock();
+    await answer.release();
+    await settled();
+
+    // Counts only: no success claim for a session that is over, and no advice to rerun.
+    expect(mockToast.mock.calls).toEqual([[endedReport(1)]]);
+    expect(mockListItemsApi).toHaveBeenCalledTimes(listReads);
+  });
+
+  it('raises neither an error nor the replaced-key banner for a refusal that arrives after the session ended', async () => {
+    const reached: Held<void> = held();
+    const answer: Held<unknown> = held();
+    mockImportVaultApi.mockImplementation(() => {
+      reached.resolve();
+      return answer.promise;
+    });
+    await startNativeImport(1);
+    await act(() => reached.promise);
+
+    await switchAccount();
+    await act(async () =>
+      answer.reject(
+        new AxiosError('stale key', 'ERR_BAD_REQUEST', undefined, undefined, {
+          status: 409,
+          statusText: 'Conflict',
+          headers: {},
+          config: { headers: new AxiosHeaders() },
+          data: { success: false, message: 'stale key', data: { vaultKeyVersion: 7 } },
+        }),
+      ),
+    );
+    await settled();
+
+    expect(mockToast).not.toHaveBeenCalled();
+    expect(useUIStore.getState().staleVaultKeyVersion).toBeNull();
+  });
+
+  it.each([
+    ['You left Settings.', leaveSettings],
+    ['Your vault key was replaced.', replaceKey],
+  ])(
+    'stops between requests in the same session, says why, and lists what was added: %s',
+    async (reason, go) => {
+      const answer = holdAnswer(1);
+      await startNativeImport(12);
+      await answer.reached();
+      const listReads = mockListItemsApi.mock.calls.length;
+
+      await go();
+      await answer.release();
+      await settled();
+
+      expect(mockImportVaultApi).toHaveBeenCalledTimes(1);
+      expect(mockToast.mock.calls).toEqual([
+        [
+          {
+            title: `Imported ${String(sentInserts(0))} and updated 0 items, then stopped: ${reason}`,
+            description: 'Nothing else was changed. Running the import again is safe.',
+            type: 'warning',
+          },
+        ],
+      ]);
+      // The added rows are read back into the list of the session that is still open.
+      expect(mockListItemsApi.mock.calls.length).toBeGreaterThan(listReads);
+    },
+  );
+
+  it('reports a finished import as finished when Settings was left before its last answer', async () => {
+    const answer = holdAnswer(1);
+    await startNativeImport(1);
+    await answer.reached();
+    const listReads = mockListItemsApi.mock.calls.length;
+
+    await leaveSettings();
+    await answer.release();
+    await settled();
+
+    expect(mockToast.mock.calls).toEqual([[{ title: 'Imported 1 items', type: 'success' }]]);
+    expect(mockListItemsApi.mock.calls.length).toBeGreaterThan(listReads);
+  });
+
+  it('sends every request as always when only the access token was refreshed meanwhile', async () => {
+    const answer = holdAnswer(1);
+    await startNativeImport(12);
+    await answer.reached();
+
+    await act(async () => useAuthStore.getState().setAccessToken('refreshed-token'));
+    await answer.release();
+    await settled();
+
+    expect(mockImportVaultApi).toHaveBeenCalledTimes(2);
+    expect(sentInserts(0) + sentInserts(1)).toBe(12);
+    expect(mockToast.mock.calls).toEqual([[{ title: 'Imported 12 items', type: 'success' }]]);
+  });
+
+  it('still refuses a batch the server stored under other ids than it was sealed to', async () => {
+    mockImportVaultApi.mockResolvedValue({
+      data: {
+        success: true,
+        data: { insertedCount: 1, updatedCount: 0, insertedIds: [EXISTING_ID] },
+      },
+    });
+    await startNativeImport(1);
+    await settled();
+
+    expect(mockToast).toHaveBeenCalledTimes(1);
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: expect.stringContaining('under unexpected ids') as string,
+        type: 'error',
+      }),
+    );
   });
 });

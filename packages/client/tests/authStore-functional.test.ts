@@ -118,7 +118,7 @@ vi.mock('../src/stores/documentsStore', () => ({
 }));
 
 const mockClearHealthResults = vi.fn().mockResolvedValue(undefined);
-vi.mock('../src/services/health/healthResultsStore', () => ({
+vi.mock('../src/services/health/healthResultsDb', () => ({
   clearHealthResults: (...args: unknown[]) => mockClearHealthResults(...args),
 }));
 

@@ -116,7 +116,8 @@ import {
   type RotationLeg,
 } from '../services/vault/vaultRows';
 import { proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
-import { useDocumentsStore } from '../stores/documentsStore';
+import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
+import { documentsMutationGeneration, useDocumentsStore } from '../stores/documentsStore';
 import { clearSettingsCache } from '../hooks/useUserSettings';
 import { copySecretToClipboard } from '../services/clipboard/clipboardService';
 import { InviteCard } from '../components/settings/InviteCard';
@@ -455,8 +456,8 @@ interface ImportConfirmSummary {
 const LIMIT_SUMMARY_MAX_ENTRIES = 20;
 const LIMIT_SUMMARY_MAX_NAMES = 10;
 
-/** How long the result toast stays when the limit cut something (the report stays). */
-const LIMIT_CUT_TOAST_MS = 15_000;
+/** How long an import's result stays when there is more in it than a count to read. */
+const LONG_IMPORT_TOAST_MS = 15_000;
 
 /** What an export says when the code that builds its file did not load. */
 const EXPORT_BUILDER_UNAVAILABLE_MESSAGE =
@@ -1424,6 +1425,22 @@ export default function SettingsPage() {
       return;
     }
 
+    // Who this import belongs to. The documents generation is the FIRST thing a
+    // sign-out moves, before the request it waits for; the key and the user go only
+    // after it. A key this tab replaced itself does not end the session.
+    const documentsGeneration = documentsMutationGeneration();
+    const sessionEnded = () =>
+      documentsMutationGeneration() !== documentsGeneration ||
+      useAuthStore.getState().user?.userId !== importUserId;
+    // Asked with nothing awaited between the answer and the send. A request carries
+    // whatever session the store holds when it leaves, so rows sealed for one account
+    // would otherwise be stored in another, where they open for nobody.
+    const assertOwned = () => {
+      if (sessionEnded() || useAuthStore.getState().vaultKey !== vaultKey || !mountedRef.current) {
+        throw new SessionOwnershipError('stale');
+      }
+    };
+
     // Generic CSV needs at least one identifying column mapped; name is derived
     // from URL/username when unmapped, so any of the three suffices.
     if (
@@ -1667,8 +1684,26 @@ export default function SettingsPage() {
       let updated = 0;
       let sentBatches = 0;
 
+      // What a session that is over is told: the counts and nothing from the file, and
+      // only on the signed-out page or to the same account, never to another one.
+      const reportEndedImport = () => {
+        const viewer = useAuthStore.getState().user;
+        if (sentBatches === 0 || (viewer !== null && viewer.userId !== importUserId)) return;
+        const rerunAdvice =
+          conflictStrategy === 'keep_both'
+            ? 'It did not finish. Importing the same file again with "keep both" would add those items a second time; use "skip" to add only what is left.'
+            : 'It did not finish. Import the same file again to finish it.';
+        toast({
+          title: `Your session ended during the import. It added ${String(inserted)} and updated ${String(updated)} items.`,
+          ...(sentBatches < batches.length ? { description: rerunAdvice } : {}),
+          type: 'info',
+          duration: LONG_IMPORT_TOAST_MS,
+        });
+      };
+
       try {
         for (const [index, batch] of batches.entries()) {
+          assertOwned();
           setImportProgress({ current: index + 1, total: batches.length });
           const res = await importVaultApi({
             format: importFormat,
@@ -1690,6 +1725,19 @@ export default function SettingsPage() {
           sentBatches++;
         }
       } catch (batchErr) {
+        // Whatever failed, it failed for a session that is over: the one on screen now
+        // gets no error, no replaced-key notice and no re-read on its account.
+        if (sessionEnded()) {
+          reportEndedImport();
+          return;
+        }
+        // Still this session, so this import stopped ITSELF: the page was left, or this
+        // tab replaced the key its rows are sealed under.
+        const stopped = isSessionOwnershipError(batchErr);
+        if (stopped && sentBatches === 0) {
+          toast({ title: 'Import cancelled. Nothing was changed.', type: 'info' });
+          return;
+        }
         // A vault-key rotation committed elsewhere mid-import. Raise the app-wide
         // notice, then fall through to the ordinary partial-result reporting
         // below: the batches that landed DID land, and saying so is what lets the
@@ -1705,7 +1753,12 @@ export default function SettingsPage() {
         // `keep_both` it is NOT — that strategy never matches anything (see
         // `services/import/resolve.ts`), so a re-run would insert the committed
         // rows a second time. Say so rather than advising a duplicate.
-        const msg = getApiErrorMessage(batchErr, 'Failed to import some items');
+        const stopReason = mountedRef.current
+          ? 'Your vault key was replaced.'
+          : 'You left Settings.';
+        const msg = stopped
+          ? stopReason
+          : getApiErrorMessage(batchErr, 'Failed to import some items');
         const retryAdvice =
           conflictStrategy === 'keep_both'
             ? 'Nothing else was changed. Re-running with "keep both" would add the rows that already landed a second time — re-run with "skip" to import only what is left.'
@@ -1716,9 +1769,16 @@ export default function SettingsPage() {
               ? `Imported ${String(inserted)} and updated ${String(updated)} items, then stopped: ${msg}`
               : msg,
           ...(sentBatches > 0 ? { description: retryAdvice } : {}),
-          type: 'error',
+          type: stopped ? 'warning' : 'error',
         });
         if (inserted > 0 || updated > 0) refreshInBackground(useVaultStore.getState().fetchItems());
+        return;
+      }
+
+      // Every batch landed, but the session it was for ended before the last answer. A
+      // page merely left is NOT that: its import finished, and is reported as finished.
+      if (sessionEnded()) {
+        reportEndedImport();
         return;
       }
 
@@ -1753,7 +1813,7 @@ export default function SettingsPage() {
         // Name the entries that were dropped and why, rather than only counting them.
         ...(description !== '' ? { description } : {}),
         type: skippedInvalid > 0 || limitCuts !== null ? 'warning' : 'success',
-        ...(limitCuts !== null ? { duration: LIMIT_CUT_TOAST_MS } : {}),
+        ...(limitCuts !== null ? { duration: LONG_IMPORT_TOAST_MS } : {}),
       });
       if (inserted > 0 || updated > 0) refreshInBackground(useVaultStore.getState().fetchItems());
       // In the same batch as closing the panel, and only when something was cut.
@@ -1765,6 +1825,8 @@ export default function SettingsPage() {
       // Importing label is the import's last one, whatever the format.
       clearCsvParse();
     } catch (err) {
+      // Nothing was sent from here, and the session it would be reported to is over.
+      if (sessionEnded()) return;
       const msg =
         err instanceof ImportParseError
           ? err.message

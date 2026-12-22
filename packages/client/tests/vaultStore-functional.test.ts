@@ -1659,20 +1659,15 @@ describe('vaultStore – CRUD actions', () => {
       return { promise, resolve };
     }
 
-    it('createItem: does not write the item back after clearStore() mid-flight', async () => {
-      setupUnlockedVault();
-
+    /** Seal one login, answering its create under the id its nonce derives. */
+    function mockOneCreate(answer: Promise<undefined>): void {
       vi.mocked(cryptoService.encryptDataWithAad).mockResolvedValue({
         encrypted: 'enc',
         iv: 'iv',
         tag: 'tag',
       });
-
-      // The response is held until the test releases it, and then names the id
-      // the request's nonce derives, as the server would.
-      const api = deferred<undefined>();
       vi.mocked(createItemApi).mockImplementation((async (body: { idNonce?: string }) => {
-        await api.promise;
+        await answer;
         return {
           data: {
             success: true,
@@ -1680,7 +1675,32 @@ describe('vaultStore – CRUD actions', () => {
           },
         };
       }) as never);
+    }
 
+    it('createItem: sends nothing when clearStore() lands before the request', async () => {
+      setupUnlockedVault();
+      mockOneCreate(Promise.resolve(undefined));
+
+      const promise = useVaultStore
+        .getState()
+        .createItem('login', 'My Login', { username: 'user1' });
+
+      // Lock/logout while the item is still being sealed.
+      useVaultStore.getState().clearStore();
+
+      await expect(promise).rejects.toMatchObject({
+        name: 'SessionOwnershipError',
+        kind: 'stale',
+      });
+      expect(createItemApi).not.toHaveBeenCalled();
+      expect(useVaultStore.getState().items).toHaveLength(0);
+    });
+
+    it('createItem: does not write the item back after clearStore() mid-flight', async () => {
+      setupUnlockedVault();
+      // The response is held until the test releases it.
+      const api = deferred<undefined>();
+      mockOneCreate(api.promise);
       vi.mocked(cryptoService.decryptData)
         .mockResolvedValueOnce('My Login')
         .mockResolvedValueOnce(JSON.stringify({ username: 'user1' }));
@@ -1688,8 +1708,9 @@ describe('vaultStore – CRUD actions', () => {
       const promise = useVaultStore
         .getState()
         .createItem('login', 'My Login', { username: 'user1' });
+      await vi.waitFor(() => expect(createItemApi).toHaveBeenCalledTimes(1));
 
-      // Simulate lock/logout mid-flight: empties the store and bumps the
+      // Lock/logout with the request on the wire: empties the store and bumps the
       // mutation generation captured before the await.
       useVaultStore.getState().clearStore();
 
@@ -1747,6 +1768,8 @@ describe('vaultStore – CRUD actions', () => {
       vi.mocked(cryptoService.decryptData).mockResolvedValueOnce('My Folder');
 
       const promise = useVaultStore.getState().createFolder('My Folder');
+      // Cleared before the request, it would never be sent at all.
+      await vi.waitFor(() => expect(createFolderApi).toHaveBeenCalledTimes(1));
 
       useVaultStore.getState().clearStore();
 

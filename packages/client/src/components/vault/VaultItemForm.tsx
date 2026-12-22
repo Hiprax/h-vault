@@ -26,6 +26,7 @@ import {
   TriangleExclamationPoint,
 } from 'lucide-react';
 import { cn, getApiErrorMessage } from '../../lib/utils';
+import { isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { hasAnyValue, isUndecodableData } from '../../lib/vaultData';
 import { identityPhoneRows, writeIdentityPhones, type PhoneRow } from '../../lib/identityPhones';
 import {
@@ -2633,10 +2634,13 @@ export function VaultItemForm({
         }
         onSaved();
       } catch (err) {
+        // The vault closed, or its key was replaced, before the item was sent. Nothing
+        // was refused, so nothing is said; the editor, if it is still here, keeps it.
+        if (isSessionOwnershipError(err)) return;
         // A store-side schema rejection is put on the offending CONTROL when the
         // form has one, which is where a "this value is too long" message belongs.
         // Everything else — an oversize ciphertext, a network failure, or an issue
-        // path with no matching control — still gets the toast, so no failure is
+        // path with no matching control — still gets the toast, so no refusal is
         // ever silent.
         if (!applyStoreValidationErrors(err, itemType, setError)) {
           toast({

@@ -649,6 +649,34 @@ function partRequests(): RecordedRequest[] {
   return requests.filter((r) => r.method === 'PUT' && r.url.includes('/parts/'));
 }
 
+/** A key wrap: the only 32 bytes these tests ever seal. */
+const isKeyWrap = (plaintext: BufferSource): boolean => plaintext.byteLength === 32;
+
+/**
+ * Hold the `nth` seal that `matches`, with the real Web Crypto still doing it: what a
+ * lock or a Stop meets when it lands between a request being prepared and being sent.
+ */
+function holdSeal(
+  matches: (plaintext: BufferSource) => boolean,
+  nth = 1,
+): { reached: () => boolean; release: () => void } {
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let seen = 0;
+  const subtle = globalThis.crypto.subtle;
+  const realEncrypt = subtle.encrypt.bind(subtle) as typeof subtle.encrypt;
+  vi.spyOn(subtle, 'encrypt').mockImplementation(async (algorithm, key, data) => {
+    if (matches(data as BufferSource)) {
+      seen += 1;
+      if (seen === nth) await gate;
+    }
+    return realEncrypt(algorithm, key, data);
+  });
+  return { reached: () => seen >= nth, release };
+}
+
 beforeEach(async () => {
   mockCheckHeldVaultKey.mockClear();
   requests = [];
@@ -1876,6 +1904,57 @@ describe('documentsStore — uploading', () => {
     // No byte was ever sealed, and the server was told to release the transfer.
     expect(partRequests()).toHaveLength(0);
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+  });
+
+  it('opens no upload when a lock lands while its first key is being wrapped', async () => {
+    await primeCommittedRow();
+    const before = captured32.length;
+    const wrap = holdSeal(isKeyWrap);
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(wrap.reached, 'the first key wrap');
+
+    // Sent now, the request would leave under whatever session comes next, and would
+    // open a transfer there that nobody asked for.
+    useDocumentsStore.getState().clearStore();
+    wrap.release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(requestsFor('POST', '/documents/uploads')).toHaveLength(0);
+    // Nothing was opened on the server, so there is nothing to tell it to release.
+    expect(requestsFor('DELETE', '/documents/uploads')).toHaveLength(0);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
+  });
+
+  it.each([
+    ['the upload is stopped', () => useDocumentsStore.getState().cancelUpload(ID_A)],
+    ['the vault locks', () => useDocumentsStore.getState().clearStore()],
+  ])('commits nothing when %s while the final key is being wrapped', async (_what, end) => {
+    await primeCommittedRow();
+    const before = captured32.length;
+    // The first wrap opens the upload; the second is the one the completion carries.
+    const wrap = holdSeal(isKeyWrap, 2);
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(wrap.reached, 'the completion key wrap');
+    expect(partRequests()).toHaveLength(1);
+
+    end();
+    wrap.release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(completeBodies).toHaveLength(0);
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+    expect(useDocumentsStore.getState().documents).toEqual([]);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
   });
 
   it('starts nothing when a lock lands while the recovery engine is being loaded', async () => {
@@ -4086,6 +4165,41 @@ describe('documentsStore — writes on a committed document', () => {
     // No request, no throw: cancelling twice, or cancelling after a lock already
     // ended the session, has to be a no-op rather than an error the UI must catch.
     expect(requestsFor('DELETE', `/documents/uploads/${ID_B}`)).toHaveLength(0);
+  });
+
+  it('sends no edited details when a lock lands while they are being sealed', async () => {
+    committedRow = useDocumentsStore.getState().documents[0]?._raw as DocumentResponse;
+    const seal = holdSeal(() => true);
+    const pending = useDocumentsStore.getState().updateDocumentMeta(ID_A, { name: 'new.txt' });
+    await until(seal.reached, 'the metadata seal');
+
+    useDocumentsStore.getState().clearStore();
+    seal.release();
+
+    await expect(pending).rejects.toMatchObject({ name: 'SessionOwnershipError', kind: 'stale' });
+    expect(requestsFor('PUT', `/documents/${ID_A}`)).toHaveLength(0);
+    expect(useDocumentsStore.getState().documents).toEqual([]);
+  });
+
+  it('still sends edited details when this tab replaces the vault key while they are sealed', async () => {
+    // The details are sealed under the document's own key, which a rotation only
+    // re-wraps, so they stay readable and dropping them would lose the edit.
+    committedRow = {
+      ...(useDocumentsStore.getState().documents[0]?._raw as DocumentResponse),
+      updatedAt: '2026-02-02T00:00:00.000Z',
+    };
+    const seal = holdSeal(() => true);
+    const pending = useDocumentsStore.getState().updateDocumentMeta(ID_A, { name: 'new.txt' });
+    await until(seal.reached, 'the metadata seal');
+
+    useAuthStore.setState({
+      vaultKey: await cryptoService.importVaultKey(cryptoService.generateVaultKey()),
+    });
+    seal.release();
+    await pending;
+
+    expect(requestsFor('PUT', `/documents/${ID_A}`)).toHaveLength(1);
+    expect(useDocumentsStore.getState().documents[0]?.updatedAt).toBe('2026-02-02T00:00:00.000Z');
   });
 
   it('does not repopulate the store with a write that resolves after a teardown', async () => {

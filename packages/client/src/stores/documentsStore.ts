@@ -125,6 +125,7 @@ import type { TransferContext } from '../services/documents/uploadRecovery.js';
 import { getSha256Factory } from '../lib/lazySha256.js';
 import { loadUploadRecovery } from '../lib/lazyUploadRecovery.js';
 import { logger } from '../lib/logger.js';
+import { SessionOwnershipError } from '../lib/sessionOwnership.js';
 import { useAuthStore } from './authStore.js';
 import { DECRYPTION_CONCURRENCY, mapWithConcurrency } from './vaultStore.js';
 
@@ -1060,6 +1061,10 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
       // So it is a genuine wrap under a discarded id: indistinguishable from the
       // real thing on the wire, openable by no one, and revealing nothing.
       const provisional = await wrapDek(dek, await deriveWrapKey(vaultKey, randomDocumentId()));
+      // Nothing is awaited from here to the send. A request carries whatever session
+      // the auth store holds when it leaves, so one prepared before a lock would open
+      // a transfer in the NEXT session. Nothing exists to abort yet.
+      if (myGeneration !== mutationGeneration) throw new UploadCancelledError();
       init = payloadOf(
         await initDocumentUploadApi({
           ...provisional,
@@ -1317,6 +1322,10 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
       if (dek) zeroDek(dek);
     }
 
+    // Nothing is awaited from here to the send. The generation alone is asked, not the
+    // vault key: the blob is sealed under the document's own key, which a rotation in
+    // this session only re-wraps, so an edit it overtook is still good.
+    if (myGeneration !== mutationGeneration) throw new SessionOwnershipError('stale');
     const row = payloadOf(await updateDocumentApi(id, sealed), 'update the document');
     const opened = await openDocumentRow(row, vaultKey);
     // The id check is `patchDocument`'s, for the same reason and with a second one

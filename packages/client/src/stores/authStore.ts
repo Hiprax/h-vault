@@ -14,7 +14,7 @@ import { cryptoService } from '../services/crypto/cryptoService.js';
 import { registerApi, loginApi, login2faApi, logoutApi, lockApi } from '../services/api/authApi.js';
 import { clearCsrfToken } from '../services/api/client.js';
 import { offlineCache } from '../services/offlineCache.js';
-import { clearHealthResults } from '../services/health/healthResultsStore.js';
+import { clearHealthResults } from '../services/health/healthResultsDb.js';
 import { clearSettingsCache } from '../hooks/useUserSettings.js';
 import { eraseCopiedSecretNow } from '../services/clipboard/clipboardService.js';
 import { endScanSession } from '../services/totpImport/scanSession.js';

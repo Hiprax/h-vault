@@ -63,6 +63,7 @@ import {
   documentMetaRefusal,
   nameFromStem,
 } from '../../lib/documentDetails';
+import { isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { useTagField } from '../../hooks/useTagField';
 import { DocumentDetailsFields, type DocumentDetailsValues } from './DocumentDetailsFields';
 
@@ -687,6 +688,8 @@ export function DocumentDetail({ document: doc, isTrashed, isShowing }: Document
         setShowEdit(false);
       })
       .catch((error: unknown) => {
+        // The vault closed before the details were sent: nothing was refused.
+        if (isSessionOwnershipError(error)) return;
         setEditRefusal(getApiErrorMessage(error, 'The details could not be saved.'));
       })
       .finally(() => {
