@@ -46,6 +46,7 @@ import {
   vaultKeyVersionOf,
 } from '../utils/controllerHelpers.js';
 import { readStringCookie } from '../utils/cookies.js';
+import { liveAt, liveSessionFilter } from '../utils/liveRefreshSessions.js';
 import { evaluateAccountStatus } from '../utils/accountStatus.js';
 import {
   LOCKOUT_FACTORS,
@@ -333,9 +334,14 @@ function clearTrustedDeviceCookie(res: Response): void {
  * Enforces `MAX_SESSIONS` as a real per-user cap over LIVE refresh rows only,
  * evicting the oldest unused ones so a new login never exceeds the limit.
  *
- * **Only `usedAt: null` rows are counted or deleted.** A `RefreshToken` row is
- * not a session (§1.4): once rotated, the old row is left in place with `usedAt`
- * set as a reuse-detection tombstone, and reuse detection depends on finding it.
+ * **Only live rows are counted or deleted** (`utils/liveRefreshSessions.ts`). An
+ * unspent row whose token has expired stays until the cleanup job reaches it, up to
+ * six hours later; counted, it evicted a session its owner could still use to make
+ * room for one nobody could. It is ignored here, not reaped.
+ *
+ * A spent row is not a session either (§1.4): once rotated, the old row is left in
+ * place with `usedAt` set as a reuse-detection tombstone, and reuse detection
+ * depends on finding it.
  * With `JWT_ACCESS_EXPIRY = '5m'` an active session mints ~288 rows/day, so a
  * user crosses 50 rows in hours — counting all rows would delete tombstones
  * (silently downgrading a future stolen-cookie replay from `TOKEN_REUSE_DETECTED`
@@ -346,19 +352,20 @@ function clearTrustedDeviceCookie(res: Response): void {
  * minted session is the newest by `createdAt` and can never be the one evicted;
  * the oldest `excess` live rows are removed instead. Not called from `refresh`:
  * rotation replaces a row rather than adding a session, so the live count there
- * is unchanged. The `usedAt: null` re-filter on the delete also skips any row a
- * concurrent rotation consumed between the read and the delete.
+ * is unchanged. Rows created in the same millisecond are ordered by `_id`, so which
+ * one goes never depends on the order the database happens to return them in.
  */
 async function enforceSessionCap(userId: mongoose.Types.ObjectId): Promise<void> {
-  const liveCount = await RefreshToken.countDocuments({ userId, usedAt: null });
+  const live = liveSessionFilter(userId, new Date());
+  const liveCount = await RefreshToken.countDocuments(live);
   if (liveCount <= MAX_SESSIONS) return;
 
   const excess = liveCount - MAX_SESSIONS;
   // `excess >= 1` and there are `liveCount` matching rows, so `find` returns
   // exactly `excess` ids — the oldest live sessions. The `usedAt: null` re-filter
   // on the delete also skips any row a concurrent rotation consumed in between.
-  const oldest = await RefreshToken.find({ userId, usedAt: null })
-    .sort({ createdAt: 1 })
+  const oldest = await RefreshToken.find(live)
+    .sort({ createdAt: 1, _id: 1 })
     .limit(excess)
     .select('_id')
     .lean();
@@ -1439,6 +1446,14 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
   const newRefreshTokenRaw = generateRefreshToken();
   const newRefreshTokenHash = hashToken(newRefreshTokenRaw);
 
+  // The ONE instant this request judges the presented token at. The claim and the
+  // expiry check below it are exact complements there, so an unspent token is
+  // either claimable or expired. A token presented at exactly its expiry used to be
+  // neither, and fell into the reuse branch: the family and the trusted devices
+  // revoked, and the owner told of a copied session.
+  const now = new Date();
+  const claimFilter = { tokenHash, ...liveAt(now) };
+
   // Holds the matched token's metadata after successful atomic claim.
   interface ClaimedTokenMeta {
     userId: mongoose.Types.ObjectId;
@@ -1470,7 +1485,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
         claimed = null;
 
         const storedToken = await RefreshToken.findOneAndUpdate(
-          { tokenHash, usedAt: null, expiresAt: { $gt: new Date() } },
+          claimFilter,
           { $set: { usedAt: new Date() } },
           { returnDocument: 'before', session },
         );
@@ -1535,20 +1550,14 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
     // that is already spent or expired must fall straight through to the reuse and
     // expiry branches below, or a refused account would be the one state in which a
     // replayed cookie escaped family revocation.
-    const claimable = await RefreshToken.findOne({
-      tokenHash,
-      usedAt: null,
-      expiresAt: { $gt: new Date() },
-    })
-      .select('userId')
-      .lean();
+    const claimable = await RefreshToken.findOne(claimFilter).select('userId').lean();
     if (claimable) {
       const refusal = await accountRefreshRefusal(claimable.userId);
       if (refusal) throwRefreshRefusal(res);
     }
 
     const storedToken = await RefreshToken.findOneAndUpdate(
-      { tokenHash, usedAt: null, expiresAt: { $gt: new Date() } },
+      claimFilter,
       { $set: { usedAt: new Date() } },
       { returnDocument: 'before' },
     );
@@ -1590,22 +1599,24 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
   if (!claimed) {
     // The atomic claim did not match a row. Either the token doesn't exist,
     // it was already used (reuse attack), or it expired. Look it up to
-    // differentiate between these cases.
-    const existingToken = await RefreshToken.findOne({ tokenHash });
-    if (existingToken) {
-      // Token exists — check if it's expired (unused) vs reused
-      if (!existingToken.usedAt && existingToken.expiresAt < new Date()) {
-        await RefreshToken.deleteOne({ _id: existingToken._id });
-        clearRefreshCookie(res);
-        throw httpErrors.unauthorized(ERROR_CODES.TOKEN_EXPIRED);
-      }
+    // differentiate between these cases, on the primary: a lagging secondary
+    // could still show a spent row as unspent, and a replay would go undetected.
+    const existingToken = await RefreshToken.findOne({ tokenHash }).read('primary');
+    // Unspent, and expired at the instant the claim was refused.
+    if (existingToken && !existingToken.usedAt && existingToken.expiresAt <= now) {
+      await RefreshToken.deleteOne({ _id: existingToken._id });
+      clearRefreshCookie(res);
+      throw httpErrors.unauthorized(ERROR_CODES.TOKEN_EXPIRED);
+    }
+    // Only a row that says it was spent is evidence of a copied token.
+    if (existingToken?.usedAt) {
       // usedAt is set → token reuse (potential stolen token attack). Revoke
       // the entire family so no descendant tokens can be used either.
       logger.warn('Refresh token reuse detected — revoking entire token family', {
         userId: existingToken.userId.toString(),
         familyId: existingToken.familyId,
       });
-      // The family's live sessions first (counted for the record), then the
+      // The family's unspent rows first (counted for the record), then the
       // devices, and only then the replayed row itself, on its own: that one-row
       // delete is the claim, and exactly one request removes a given row, so two
       // replays of ONE value record one detection. The family's OTHER spent rows
@@ -1618,7 +1629,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       // or another request ends every session of the account at that moment. And a failure before the claim leaves the
       // replayed row, and the rest of the family, where the next replay finds them
       // and runs all of this again.
-      const liveSessions = await RefreshToken.deleteMany({
+      const unspentRows = await RefreshToken.deleteMany({
         userId: existingToken.userId,
         familyId: existingToken.familyId,
         usedAt: null,
@@ -1647,7 +1658,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
           'token_reuse_detected',
           {
             familyIdHash: hashToken(existingToken.familyId).slice(0, FAMILY_ID_HASH_LENGTH),
-            sessionsRevoked: liveSessions.deletedCount,
+            sessionsRevoked: unspentRows.deletedCount,
             trustedDevicesRevoked,
             revokedDeviceInfo: {
               userAgent: existingToken.deviceInfo.userAgent,
@@ -1663,7 +1674,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       }
       // The rest of the family, in EVERY replay, claimed or not: its other spent
       // rows, and any successor a rotation running concurrently committed after
-      // the live-session delete above. After this replay's own claim, so the first
+      // the unspent-row delete above. After this replay's own claim, so the first
       // spent row to disappear among racing replays is always taken by a claim, and
       // a claim that lands records: a replay whose row another replay's sweep took
       // first records nothing, and the other one already did.
@@ -1702,17 +1713,37 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
 
 // ─── Logout ──────────────────────────────────────────────────────────────────
 
+/**
+ * POST /auth/logout
+ *
+ * Ends the CALLER's session: the row the refresh cookie names goes only when it is
+ * the caller's own. The bearer belongs to one tab and the cookie to the whole
+ * browser, so after another tab signed in to a second account the cookie is that
+ * account's session, and deleting its row, or clearing the cookies, would sign the
+ * other tab out. Both are then left alone, whatever state that row is in: a spent
+ * one means the other tab has just rotated, and its new cookie may already be the
+ * one a `Set-Cookie` sent from here would wipe.
+ *
+ * Always 200 and always audited: the caller did sign out, and its own keys and
+ * access token are gone from the tab either way.
+ */
 export const logout = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = (req as AuthenticatedRequest).user._id;
   const token = readStringCookie(req, REFRESH_COOKIE_NAME);
 
+  let cookieIsAnothers = false;
   if (token) {
     const tokenHash = hashToken(token);
-    await RefreshToken.deleteOne({ tokenHash });
+    const own = await RefreshToken.deleteOne({ tokenHash, userId });
+    cookieIsAnothers =
+      own.deletedCount === 0 &&
+      (await RefreshToken.exists({ tokenHash, userId: { $ne: userId } }).read('primary')) !== null;
   }
 
-  clearRefreshCookie(res);
-  clearCsrfCookie(res);
+  if (!cookieIsAnothers) {
+    clearRefreshCookie(res);
+    clearCsrfCookie(res);
+  }
 
   const logoutCtx = getRequestContext(req);
   await createAuditLog(userId, 'logout', undefined, logoutCtx.ip, logoutCtx.userAgent);

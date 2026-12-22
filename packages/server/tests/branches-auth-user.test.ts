@@ -92,6 +92,8 @@ import {
   signTwoFactorChallenge,
 } from './helpers.js';
 import { useReplicaSetConnection } from './mongoHarness.js';
+import { withTestClock } from './clock.js';
+import { recordReads } from './support/primaryReads.js';
 
 const API = '/api/v1';
 const BCRYPT_ROUNDS = 4;
@@ -1025,6 +1027,67 @@ describe('transactional (replica-set) auth branches', () => {
     expect(Math.abs(fresh!.expiresAt.getTime() - absolute.getTime())).toBeLessThan(1000);
     // Not extended: a slide would have pushed expiresAt to ~7 days.
     expect(fresh!.expiresAt.getTime()).toBeLessThan(before + 6 * DAY_MS);
+  });
+
+  it('judges a replayed token by a read of the PRIMARY, so a lagging secondary cannot hide a reuse', async () => {
+    // With `readPreference=secondaryPreferred` in the URI, a secondary that has not
+    // seen the rotation yet shows the spent row as unspent, and the replay would be
+    // turned away as merely invalid, with the family left alive.
+    const user = await createTestUser({ emailVerified: true });
+    const cookies = `refreshToken=${user.refreshToken}`;
+    const agent = request(app);
+    const present = async (): Promise<request.Response> => {
+      const csrf = await getCsrf(agent, cookies);
+      return agent
+        .post(`${API}/auth/refresh`)
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', `${csrf.cookie}; ${cookies}`);
+    };
+    expect((await present()).status).toBe(200);
+
+    const reads = recordReads();
+    const replay = await present();
+    const verdictReads = reads.filter(
+      (read) => read.model === 'RefreshToken' && read.op === 'findOne',
+    );
+
+    expect(replay.status).toBe(401);
+    expect(replay.body.message).toBe('TOKEN_REUSE_DETECTED');
+    expect(verdictReads).toEqual([
+      { model: 'RefreshToken', op: 'findOne', fields: '', readPreference: 'primary' },
+    ]);
+    expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(0);
+  });
+
+  it('transactional path answers expired, not reused, at the exact expiry, and leaves the family alone', async () => {
+    const user = await createTestUser({ emailVerified: true });
+    const presented = await RefreshToken.findOne({ tokenHash: hashToken(user.refreshToken) });
+    const sibling = hashToken(await seedSession(user.id));
+    await RefreshToken.updateOne(
+      { tokenHash: sibling },
+      { $set: { familyId: presented!.familyId } },
+    );
+
+    const res = await withTestClock({}, async () => {
+      await RefreshToken.updateOne(
+        { _id: presented!._id },
+        { $set: { expiresAt: new Date(Date.now()) } },
+      );
+      const agent = request(app);
+      const csrf = await getCsrf(agent, `refreshToken=${user.refreshToken}`);
+      return agent
+        .post(`${API}/auth/refresh`)
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', `${csrf.cookie}; refreshToken=${user.refreshToken}`);
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.body.message).toBe('TOKEN_EXPIRED');
+    const rows = await RefreshToken.find({ userId: user.id }).lean();
+    expect(rows.map((row) => row.tokenHash)).toEqual([sibling]);
+    expect(await AuditLog.countDocuments({ userId: user.id, action: 'token_reuse_detected' })).toBe(
+      0,
+    );
   });
 
   it('transactional path rejects a remembered family past its absolute deadline', async () => {

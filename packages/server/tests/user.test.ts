@@ -5,12 +5,18 @@ import request from 'supertest';
 import { TOTP, Secret } from 'otpauth';
 import { CryptoManager } from '@hiprax/crypto';
 import app from '../src/app.js';
+import { AuditLog } from '../src/models/AuditLog.js';
 import { RefreshToken } from '../src/models/RefreshToken.js';
 import { TrustedDevice } from '../src/models/TrustedDevice.js';
 import { User } from '../src/models/User.js';
 import { hashToken } from '../src/utils/token.js';
 import { MAX_SESSIONS, MAX_TRUSTED_DEVICES, maskEmail } from '@hvault/shared';
-import { createTestUser, authHeader, getCsrf as getCsrfBase } from './helpers.js';
+import {
+  createTestUser,
+  authHeader,
+  getCsrf as getCsrfBase,
+  signTwoFactorChallenge,
+} from './helpers.js';
 import type { TestUser } from './helpers.js';
 import { advanceClockBy, withTestClock } from './clock.js';
 
@@ -637,20 +643,70 @@ describe('User routes', () => {
         .set('Cookie', `${csrf.cookie}; refreshToken=${rawToken}`);
     }
 
-    /** Seeds `count` LIVE refresh rows with strictly increasing createdAt. */
-    async function seedLive(count: number, prefix: string): Promise<string[]> {
-      const base = Date.now() - 60 * 60 * 1000;
+    /**
+     * Completes a sign-in for the current `user` the way `kind` names: with the
+     * password alone, or with the code that answers a second-factor challenge.
+     * Both end by enforcing the session cap.
+     */
+    async function completeSignIn(kind: 'password' | '2fa'): Promise<request.Response> {
+      if (kind === 'password') return loginOnce();
+      const secret = await enable2faDirect(user.id);
+      const tempToken = await signTwoFactorChallenge({ userId: user.id, purpose: '2fa_temp' });
+      const a = request(app);
+      const { token, cookie } = await getCsrfBase(a);
+      return a
+        .post('/api/v1/auth/login/2fa')
+        .set('x-csrf-token', token)
+        .set('Cookie', cookie)
+        .send({ tempToken, code: totpCode(secret) });
+    }
+
+    /**
+     * Seeds `count` UNSPENT refresh rows with strictly increasing createdAt, live
+     * for a week unless `expiresAt` says otherwise. The first is created `ageMs`
+     * ago (an hour by default) and each later one a second after the one before.
+     */
+    async function seedLive(
+      count: number,
+      prefix: string,
+      {
+        expiresAt = new Date(Date.now() + 7 * DAY),
+        ageMs = 60 * 60 * 1000,
+      }: { expiresAt?: Date; ageMs?: number } = {},
+    ): Promise<string[]> {
+      const base = Date.now() - ageMs;
       const docs = Array.from({ length: count }, (_, i) => ({
         userId: user.id,
         tokenHash: crypto.createHash('sha256').update(`${prefix}-${i}`).digest('hex'),
         familyId: `${prefix}-fam-${i}`,
         deviceInfo: { userAgent: `agent-${i}`, ip: '127.0.0.1', fingerprint: `fp-${i}` },
-        expiresAt: new Date(Date.now() + 7 * DAY),
+        expiresAt,
         // Explicit createdAt makes "oldest" unambiguous; timestamps:false keeps it.
         createdAt: new Date(base + i * 1000),
       }));
       await RefreshToken.insertMany(docs, { timestamps: false });
       return docs.map((d) => d.tokenHash);
+    }
+
+    /** Seeds one such row and returns its token hash. */
+    async function seedOne(
+      prefix: string,
+      options: { expiresAt?: Date; ageMs?: number } = {},
+    ): Promise<string> {
+      return (await seedLive(1, prefix, options))[0]!;
+    }
+
+    /** The token hashes of every row the current `user` still has, sorted. */
+    async function storedHashes(): Promise<string[]> {
+      const rows = await RefreshToken.find({ userId: user.id }).lean();
+      return rows.map((row) => row.tokenHash).sort();
+    }
+
+    /** The hash of the session a completed sign-in just issued. */
+    function issuedHash(res: request.Response): string {
+      const raw = extractRefresh(res.headers['set-cookie']);
+      expect(raw).not.toBeNull();
+      return hashToken(raw!);
     }
 
     it('evicts exactly the oldest LIVE session when a login exceeds the cap', async () => {
@@ -769,6 +825,138 @@ describe('User routes', () => {
       expect(await RefreshToken.countDocuments({ userId: user.id, familyId })).toBe(0);
     });
 
+    it.each(['password', '2fa'] as const)(
+      'a %s sign-in never evicts a usable session to make room for expired ones (constructed minimal case)',
+      async (kind) => {
+        // Constructed, not observed: the smallest state in which an expired row
+        // that cleanup has not reached yet costs somebody a session. One
+        // remembered session is the oldest row; 49 newer standard ones expired.
+        await RefreshToken.deleteMany({ userId: user.id });
+        const remembered = await seedOne('remembered', { ageMs: 10 * DAY });
+        const deadline = new Date(Date.now() + 20 * DAY);
+        await RefreshToken.updateOne(
+          { tokenHash: remembered },
+          { $set: { expiresAt: deadline, absoluteExpiresAt: deadline } },
+        );
+        const expired = await seedLive(MAX_SESSIONS - 1, 'expired', {
+          ageMs: 8 * DAY,
+          expiresAt: new Date(Date.now() - 60_000),
+        });
+
+        const res = await completeSignIn(kind);
+
+        expect(res.status).toBe(200);
+        // Both usable sessions survive, and the expired rows are left for the
+        // cleanup job: the cap ignores them, it does not reap them.
+        expect(await storedHashes()).toEqual([remembered, ...expired, issuedHash(res)].sort());
+      },
+    );
+
+    it.each([
+      { offset: -1, evicted: false, state: 'expired a millisecond ago' },
+      { offset: 0, evicted: false, state: 'expires at this very instant' },
+      { offset: 1, evicted: true, state: 'still has a millisecond to live' },
+    ])(
+      'the oldest row counts toward the cap only while it is live: $state',
+      async ({ offset, evicted }) => {
+        await RefreshToken.deleteMany({ userId: user.id });
+
+        await withTestClock({}, async () => {
+          const boundary = await seedOne('boundary', {
+            ageMs: 2 * DAY,
+            expiresAt: new Date(Date.now() + offset),
+          });
+          const others = await seedLive(MAX_SESSIONS - 1, 'solid');
+
+          const res = await loginOnce();
+
+          expect(res.status).toBe(200);
+          const survivors = [...others, issuedHash(res)];
+          if (!evicted) survivors.push(boundary);
+          expect(await storedHashes()).toEqual(survivors.sort());
+        });
+      },
+    );
+
+    it.each([
+      { before: MAX_SESSIONS - 2, evicts: 0, outcome: 'evicts nothing' },
+      { before: MAX_SESSIONS - 1, evicts: 0, outcome: 'evicts nothing' },
+      { before: MAX_SESSIONS, evicts: 1, outcome: 'evicts the oldest live one' },
+      { before: MAX_SESSIONS + 1, evicts: 2, outcome: 'evicts the two oldest live ones' },
+    ])(
+      'with $before live sessions a sign-in $outcome, and no expired or spent row',
+      async ({ before, evicts }) => {
+        await RefreshToken.deleteMany({ userId: user.id });
+        // Older than every live row, so anything that counted or sorted them in
+        // would pick them first.
+        const expired = await seedLive(5, 'old-expired', {
+          ageMs: 9 * DAY,
+          expiresAt: new Date(Date.now() - 1000),
+        });
+        const spentLive = await seedLive(5, 'old-spent', { ageMs: 6 * DAY });
+        const spentExpired = await seedLive(5, 'old-spent-expired', {
+          ageMs: 9 * DAY,
+          expiresAt: new Date(Date.now() - 1000),
+        });
+        await RefreshToken.updateMany(
+          { tokenHash: { $in: [...spentLive, ...spentExpired] } },
+          { $set: { usedAt: new Date(Date.now() - 1000) } },
+        );
+        const live = await seedLive(before, 'counted');
+
+        const res = await loginOnce();
+
+        expect(res.status).toBe(200);
+        expect(await storedHashes()).toEqual(
+          [
+            ...expired,
+            ...spentLive,
+            ...spentExpired,
+            ...live.slice(evicts),
+            issuedHash(res),
+          ].sort(),
+        );
+      },
+    );
+
+    it('sessions created at the same instant are ordered by _id, in the eviction and in the list', async () => {
+      await RefreshToken.deleteMany({ userId: user.id });
+      const createdAt = new Date(Date.now() - 60 * 60 * 1000);
+      const ids = Array.from({ length: MAX_SESSIONS }, () => new mongoose.Types.ObjectId()).sort(
+        (a, b) => a.toString().localeCompare(b.toString()),
+      );
+      // Stored (and given families) in DESCENDING _id order, so neither the order
+      // of insertion nor the {userId, familyId} index hands back the right row.
+      await RefreshToken.insertMany(
+        [...ids].reverse().map((_id, i) => ({
+          _id,
+          userId: user.id,
+          tokenHash: hashToken(`tie-${_id.toString()}`),
+          familyId: `tie-fam-${String(i).padStart(3, '0')}`,
+          deviceInfo: { userAgent: 'tied', ip: '127.0.0.1', fingerprint: 'tied' },
+          expiresAt: new Date(Date.now() + 7 * DAY),
+          createdAt,
+        })),
+        { timestamps: false },
+      );
+      const list = async (): Promise<string[]> => {
+        const res = await agent
+          .get('/api/v1/user/sessions')
+          .set('Authorization', authHeader(user.accessToken));
+        expect(res.status).toBe(200);
+        return (res.body.data as { _id: string }[]).map((session) => session._id);
+      };
+
+      expect(await list()).toEqual(ids.map(String).reverse());
+
+      const res = await loginOnce();
+
+      expect(res.status).toBe(200);
+      const [issued, ...tied] = await list();
+      expect(tied).toEqual(ids.slice(1).map(String).reverse());
+      expect((await RefreshToken.findById(issued).lean())?.tokenHash).toBe(issuedHash(res));
+    });
+
     it('listSessions counts only live rows so its count agrees with the cap', async () => {
       await RefreshToken.deleteMany({ userId: user.id });
 
@@ -791,6 +979,151 @@ describe('User routes', () => {
       expect(res.status).toBe(200);
       // Only the two live sessions are listed; tombstones are excluded.
       expect(res.body.data.length).toBe(2);
+    });
+
+    it('lists exactly the live sessions of the caller, flags the current one, and changes no row', async () => {
+      const stranger = await createTestUser();
+      await RefreshToken.deleteMany({ userId: user.id });
+
+      await withTestClock({}, async () => {
+        const now = Date.now();
+        // Newest first is the order the list promises, so each group is older
+        // than the one before it.
+        const endsNextMs = await seedOne('list-plus-1', {
+          ageMs: 1000,
+          expiresAt: new Date(now + 1),
+        });
+        await seedOne('list-at-now', { ageMs: 2000, expiresAt: new Date(now) });
+        await seedOne('list-minus-1', { ageMs: 3000, expiresAt: new Date(now - 1) });
+        const current = await seedOne('list-current', { ageMs: 4000 });
+        const spent = await seedOne('list-spent', { ageMs: 5000 });
+        await RefreshToken.updateOne({ tokenHash: spent }, { $set: { usedAt: new Date(now) } });
+        const before = await RefreshToken.find({}).sort({ _id: 1 }).lean();
+        expect(before.some((row) => String(row.userId) === stranger.id)).toBe(true);
+
+        const shown = async (cookie?: string): Promise<{ hash: string; current: boolean }[]> => {
+          const req = request(app)
+            .get('/api/v1/user/sessions')
+            .set('Authorization', authHeader(user.accessToken));
+          const res = await (cookie === undefined ? req : req.set('Cookie', cookie));
+          expect(res.status).toBe(200);
+          expect(res.text).not.toContain('tokenHash');
+          for (const row of before) expect(res.text).not.toContain(row.tokenHash);
+          const hashById = new Map(before.map((row) => [String(row._id), row.tokenHash]));
+          return (res.body.data as { _id: string; current: boolean }[]).map((session) => ({
+            hash: hashById.get(session._id) ?? 'not a stored row',
+            current: session.current,
+          }));
+        };
+
+        // `seedLive` hashes `<prefix>-<index>`: that is the raw token of a row.
+        expect(await shown('refreshToken=list-current-0')).toEqual([
+          { hash: endsNextMs, current: false },
+          { hash: current, current: true },
+        ]);
+        // No cookie, somebody else's cookie, one the cookie parser turns into an
+        // object, and one that names an expired session: same list, none current.
+        for (const cookie of [
+          undefined,
+          `refreshToken=${stranger.refreshToken}`,
+          'refreshToken=j%3A%7B%22a%22%3A1%7D',
+          'refreshToken=list-minus-1-0',
+        ]) {
+          expect(await shown(cookie)).toEqual([
+            { hash: endsNextMs, current: false },
+            { hash: current, current: false },
+          ]);
+        }
+
+        expect(await RefreshToken.find({}).sort({ _id: 1 }).lean()).toEqual(before);
+      });
+    });
+
+    describe('a refresh at the exact expiry', () => {
+      /**
+       * What a reuse verdict leaves behind besides the token rows. The mail it sends
+       * the owner is judged in `security-notifications.test.ts`, which has a relay.
+       */
+      async function reuseTraces(): Promise<{ trustedDevices: number; reuseAudits: number }> {
+        return {
+          trustedDevices: await TrustedDevice.countDocuments({ userId: user.id }),
+          reuseAudits: await AuditLog.countDocuments({
+            userId: user.id,
+            action: 'token_reuse_detected',
+          }),
+        };
+      }
+
+      it.each([
+        { offset: -1, state: 'a millisecond ago' },
+        { offset: 0, state: 'at this very instant' },
+      ])(
+        'an unspent token that expired $state is expired, never reused: its family and the trusted devices stay',
+        async ({ offset }) => {
+          await seedTrustedDevice(user.id);
+          const presented = await RefreshToken.findOne({
+            tokenHash: hashToken(user.refreshToken),
+          }).lean();
+          const sibling = await seedOne('family-sibling');
+          await RefreshToken.updateOne(
+            { tokenHash: sibling },
+            { $set: { familyId: presented!.familyId } },
+          );
+
+          const res = await withTestClock({}, async () => {
+            await RefreshToken.updateOne(
+              { _id: presented!._id },
+              { $set: { expiresAt: new Date(Date.now() + offset) } },
+            );
+            return refreshWith(user.refreshToken);
+          });
+
+          expect(res.status).toBe(401);
+          expect(res.body.message).toBe('TOKEN_EXPIRED');
+          expect(res.body.data).toBeUndefined();
+          expect(res.headers['set-cookie']).toEqual([
+            expect.stringMatching(/^refreshToken=;.*Expires=Thu, 01 Jan 1970/),
+          ]);
+          // Only the expired row went.
+          expect(await storedHashes()).toEqual([sibling]);
+          expect(await reuseTraces()).toEqual({ trustedDevices: 1, reuseAudits: 0 });
+        },
+      );
+
+      it('a token with one millisecond left still rotates', async () => {
+        const res = await withTestClock({}, async () => {
+          await RefreshToken.updateOne(
+            { tokenHash: hashToken(user.refreshToken) },
+            { $set: { expiresAt: new Date(Date.now() + 1) } },
+          );
+          return refreshWith(user.refreshToken);
+        });
+
+        expect(res.status).toBe(200);
+        const spent = await RefreshToken.findOne({
+          tokenHash: hashToken(user.refreshToken),
+        }).lean();
+        expect(spent?.usedAt).toBeInstanceOf(Date);
+        expect(await storedHashes()).toEqual(
+          [hashToken(user.refreshToken), issuedHash(res)].sort(),
+        );
+      });
+
+      it('a SPENT token past its expiry is still a reuse, whatever its expiry says', async () => {
+        await seedTrustedDevice(user.id);
+        expect((await refreshWith(user.refreshToken)).status).toBe(200);
+        await RefreshToken.updateOne(
+          { tokenHash: hashToken(user.refreshToken) },
+          { $set: { expiresAt: new Date(Date.now() - 1000) } },
+        );
+
+        const replay = await refreshWith(user.refreshToken);
+
+        expect(replay.status).toBe(401);
+        expect(replay.body.message).toBe('TOKEN_REUSE_DETECTED');
+        expect(await storedHashes()).toEqual([]);
+        expect(await reuseTraces()).toEqual({ trustedDevices: 0, reuseAudits: 1 });
+      });
     });
   });
 

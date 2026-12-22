@@ -38,6 +38,7 @@ import {
 import { canInvite } from '../utils/invitations.js';
 import { vaultQuotaBytes } from '../utils/vaultQuota.js';
 import { readStringCookie } from '../utils/cookies.js';
+import { liveSessionFilter } from '../utils/liveRefreshSessions.js';
 import { lockoutClearUpdate } from '../utils/lockout.js';
 import {
   verifySecondFactor,
@@ -1319,13 +1320,14 @@ export const regenerateBackupCodes = catchAsync(
 export const listSessions = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
 
-  // Only LIVE sessions (`usedAt: null`) are listed. A rotated row is left in
-  // place with `usedAt` set as a reuse-detection tombstone (§1.4), not a
-  // session — including them would inflate the count far past MAX_SESSIONS
-  // (an active session mints hundreds of rows/day) and disagree with the cap
-  // that `enforceSessionCap` enforces over exactly this same filtered set.
-  const tokens = await RefreshToken.find({ userId, usedAt: null })
-    .sort({ createdAt: -1 })
+  // Only LIVE sessions are listed. A rotated row is left in place with `usedAt`
+  // set as a reuse-detection tombstone (§1.4), not a session — including them
+  // would inflate the count far past MAX_SESSIONS (an active session mints
+  // hundreds of rows/day). An expired row can no longer be used, and stays only
+  // until the cleanup job reaches it. The filter is the one `enforceSessionCap`
+  // counts with, so the list and the cap can never disagree.
+  const tokens = await RefreshToken.find(liveSessionFilter(userId, new Date()))
+    .sort({ createdAt: -1, _id: -1 })
     .limit(MAX_SESSIONS)
     .lean();
 

@@ -291,6 +291,13 @@ security posture, not a disclaimer.
   remembered for 7 days; one presented later is simply refused, with no entry and nothing revoked.
   An access token already issued to the copy is not revoked: it keeps working until it expires
   (`JWT_ACCESS_EXPIRY`, five minutes by default).
+- **Signing out beside a second account.** All tabs of a browser profile share one refresh cookie,
+  so after a second account signs in from another tab the cookie is that account's session. A
+  sign-out deletes a session only when it belongs to the account signing out; when the cookie is
+  another account's, that session and both cookies are left as they are. An open tab of the other
+  account is still told about the sign-out and then signs itself out. The first account's own
+  session then stays valid on the server until it expires, although the browser no longer holds
+  its cookie. To end it sooner, sign in to that account again and revoke it on the Sessions page.
 - **The audit log's size.** A rate bounds how fast the log grows, not how large it gets, so the
   log is also bounded by size, and its entries come in two classes. **Activity** entries (what an
   account did to its own items, folders, documents and backups, and each vault lock and unlock) are capped at **100,000 per

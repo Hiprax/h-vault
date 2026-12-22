@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
@@ -23,6 +23,7 @@ import {
   type CsrfPair,
   signTwoFactorChallenge,
 } from './helpers.js';
+import { recordReads } from './support/primaryReads.js';
 
 const API = '/api/v1';
 
@@ -449,6 +450,151 @@ describe('Auth API', () => {
 
       expect(res.status).toBe(401);
       expect(res.body.success).toBe(false);
+    });
+  });
+
+  // ── Logout: whose session, whose cookies ───────────────────────────────
+  //
+  // The bearer belongs to the tab, the refresh cookie to the whole browser. After
+  // another tab signs in to a second account the two name different accounts, and
+  // the cookie is then the second account's session.
+
+  describe('POST /auth/logout revokes only the session of the account that signs out', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Every refresh row in the database, as stored. */
+    const storedRows = () => RefreshToken.find({}).sort({ _id: 1 }).lean();
+
+    /** Signs out as `accessToken`'s account while presenting `refreshCookie`. */
+    async function logoutPresenting(
+      accessToken: string,
+      refreshCookie: string | undefined,
+    ): Promise<request.Response> {
+      // No cookie jar: the Cookie header is exactly what the case names.
+      const browser = request(app);
+      const cookies = refreshCookie === undefined ? undefined : `refreshToken=${refreshCookie}`;
+      const pair = await getCsrf(browser, cookies);
+      return withCsrf(browser.post(`${API}/auth/logout`), pair, accessToken, cookies);
+    }
+
+    /** One successful sign-out of `userId`, audited once, and of nobody else. */
+    async function expectSignedOut(res: request.Response, userId: string): Promise<void> {
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ success: true, message: 'Logged out successfully' });
+      const audits = await AuditLog.find({ action: 'logout' }).lean();
+      expect(audits.map((row) => String(row.userId))).toEqual([userId]);
+    }
+
+    /** Both session cookies are emptied and expired, and no other cookie is set. */
+    function expectBothCookiesCleared(res: request.Response): void {
+      const cookies = [...((res.headers['set-cookie'] as unknown as string[] | undefined) ?? [])];
+      expect(cookies.sort()).toEqual([
+        expect.stringMatching(/^__csrf=;.*Expires=Thu, 01 Jan 1970 00:00:00 GMT/),
+        expect.stringMatching(/^refreshToken=;.*Expires=Thu, 01 Jan 1970 00:00:00 GMT/),
+      ]);
+    }
+
+    it("another account's cookie is that account's session: it survives, usable, and no cookie is cleared", async () => {
+      const caller = await createTestUser();
+      const other = await createTestUser();
+      const before = await storedRows();
+
+      const res = await logoutPresenting(caller.accessToken, other.refreshToken);
+
+      await expectSignedOut(res, caller.id);
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await storedRows()).toEqual(before);
+
+      // The other tab carries on with the cookie it still holds.
+      const cookies = `refreshToken=${other.refreshToken}`;
+      const browser = request(app);
+      const pair = await getCsrf(browser, cookies);
+      const refreshed = await withCsrf(
+        browser.post(`${API}/auth/refresh`),
+        pair,
+        undefined,
+        cookies,
+      );
+      expect(refreshed.status).toBe(200);
+      expect(jwt.decode(refreshed.body.data.accessToken as string)?.sub).toBe(other.id);
+    });
+
+    it.each([
+      {
+        // The other tab is rotating at this moment: its new cookie may already be
+        // in the browser, and clearing would wipe that one.
+        state: 'spent',
+        change: () => ({ usedAt: new Date() }),
+      },
+      { state: 'expired', change: () => ({ expiresAt: new Date(Date.now() - 1000) }) },
+    ])(
+      "another account's $state row is left as it is, and so are the cookies",
+      async ({ change }) => {
+        const caller = await createTestUser();
+        const other = await createTestUser();
+        await RefreshToken.updateOne({ userId: other.id }, { $set: change() });
+        const before = await storedRows();
+
+        const res = await logoutPresenting(caller.accessToken, other.refreshToken);
+
+        await expectSignedOut(res, caller.id);
+        expect(res.headers['set-cookie']).toBeUndefined();
+        expect(await storedRows()).toEqual(before);
+      },
+    );
+
+    it("asks the PRIMARY whose cookie it is, so a lagging secondary cannot sign the other account's tab out", async () => {
+      const caller = await createTestUser();
+      const other = await createTestUser();
+
+      const reads = recordReads();
+      const res = await logoutPresenting(caller.accessToken, other.refreshToken);
+      const ownerReads = reads.filter(
+        (read) => read.model === 'RefreshToken' && read.op === 'findOne',
+      );
+
+      await expectSignedOut(res, caller.id);
+      expect(ownerReads).toEqual([
+        { model: 'RefreshToken', op: 'findOne', fields: '_id', readPreference: 'primary' },
+      ]);
+    });
+
+    it("the caller's own cookie: exactly that session goes, and both cookies are cleared", async () => {
+      const caller = await createTestUser();
+      await createTestUser();
+      await RefreshToken.create({
+        userId: caller.id,
+        tokenHash: hashToken('the-callers-other-device'),
+        familyId: crypto.randomUUID(),
+        deviceInfo: { userAgent: 'other-device', ip: '10.0.0.1', fingerprint: 'other' },
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+      const presented = hashToken(caller.refreshToken);
+      const others = (await storedRows()).filter((row) => row.tokenHash !== presented);
+      expect(others).toHaveLength(2);
+
+      const res = await logoutPresenting(caller.accessToken, caller.refreshToken);
+
+      await expectSignedOut(res, caller.id);
+      expectBothCookiesCleared(res);
+      expect(await storedRows()).toEqual(others);
+    });
+
+    it.each([
+      { cookie: 'a value no row stores', value: 'never-issued-refresh-token' },
+      { cookie: 'no cookie', value: undefined },
+      { cookie: 'a value the cookie parser turns into an object', value: 'j%3A%7B%22a%22%3A1%7D' },
+    ])('with $cookie nothing is deleted and both cookies are cleared', async ({ value }) => {
+      const caller = await createTestUser();
+      const before = await storedRows();
+
+      const res = await logoutPresenting(caller.accessToken, value);
+
+      await expectSignedOut(res, caller.id);
+      expectBothCookiesCleared(res);
+      expect(await storedRows()).toEqual(before);
     });
   });
 

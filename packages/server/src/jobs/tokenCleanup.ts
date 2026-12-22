@@ -2,6 +2,7 @@ import cron, { type ScheduledTask } from 'node-cron';
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
 import { RefreshToken } from '../models/RefreshToken.js';
 import { User } from '../models/User.js';
+import { expiredUnspentAt } from '../utils/liveRefreshSessions.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { cascadeDeleteUser } from '../utils/cascadeDelete.js';
 import { reapUnverifiedAccounts } from '../utils/unverifiedAccounts.js';
@@ -48,10 +49,7 @@ export function startTokenCleanupJob(): ScheduledTask {
           // Delete UNUSED tokens whose expiresAt has passed. Consumed tokens
           // are excluded so the TTL on `usedAt` can preserve them for the
           // full reuse-detection window even if `expiresAt` has elapsed.
-          const expiredResult = await RefreshToken.deleteMany({
-            expiresAt: { $lte: new Date() },
-            $or: [{ usedAt: { $exists: false } }, { usedAt: null }],
-          });
+          const expiredResult = await RefreshToken.deleteMany(expiredUnspentAt(new Date()));
 
           // Safety net: delete consumed tokens older than the reuse-detection
           // window. The TTL index on `usedAt` should already evict these; this

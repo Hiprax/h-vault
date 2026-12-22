@@ -3084,7 +3084,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'logout',
         tags: ['Auth'],
         summary: 'Logout current session',
-        description: 'Revokes the current refresh token and clears the cookie.',
+        description:
+          "Ends the caller's own session: deletes the refresh token named by the cookie and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('Logged out'),
@@ -3924,7 +3925,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'listSessions',
         tags: ['User'],
         summary: 'List active sessions',
-        description: 'Returns all active sessions for the authenticated user.',
+        description:
+          'Returns the live sessions of the authenticated user, newest first: a session that has expired is not listed.',
         security: [{ bearerAuth: [] }],
         responses: {
           200: {
