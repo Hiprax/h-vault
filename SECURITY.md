@@ -1855,8 +1855,15 @@ application on the machine and, on some systems, with clipboard-history tools an
 devices via clipboard sync. H-Vault reduces the exposure window but cannot eliminate it.
 
 - Every copy of secret material goes through one guard, which erases the clipboard after
-  the `clipboardClearTimeout` setting (5 to 300 seconds, default 30) and on vault lock,
-  logout, or the tab being closed for good.
+  the `clipboardClearTimeout` setting (5 to 300 seconds, default 30) and on vault lock or
+  logout. Closing the tab for good also asks for an erase, but only as a best effort: a page
+  that is going away may never get to run it, so lock the vault before closing the tab if a
+  copied secret matters.
+- **A lock or logout during a copy erases that copy too.** If the browser is still writing the
+  secret, or the copy is waiting for an earlier erase to finish, the write completes and the
+  erase follows it at once. One further limit: H-Vault stops waiting for a write the browser
+  has not answered after ten seconds and erases then, so a write that lands even later leaves
+  the secret on the clipboard with nothing scheduled to remove it.
 - **Backgrounding the window deliberately does not erase it.** Switching tabs, minimising,
   or being covered by another window is how you get to the application you are pasting
   into, so the deadline, not the visibility change, decides when the secret goes.
@@ -1877,7 +1884,8 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   Safari — your next click or keypress in H-Vault. In practice that means the erase lands
   the next time you interact with the app. Until then the secret is still on the clipboard.
   Locking or logging out _yourself_ (a real click, or `Ctrl`+`L`) erases it immediately on
-  every engine, because that write happens inside your own keypress. An **idle auto-lock** is
+  every engine, because that write happens inside your own keypress; when a copy is still being
+  written, the erase follows it and may need that next interaction. An **idle auto-lock** is
   timer-driven, so on Firefox and Safari its erase is retried at your next interaction like
   any other.
 - **The erase is unconditional and cannot verify what it is erasing.** Confirming that the

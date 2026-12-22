@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- **Locking or signing out while a secret is still being copied no longer skips the clipboard erase (client).** The request was lost when that copy was the first one, or was waiting for an earlier secret's erase to finish, so the secret stayed on the clipboard behind the lock screen until its own deadline (30 seconds by default, up to 5 minutes). The erase now follows as soon as the copy completes and, like any other, is retried at your next interaction if the browser refuses it. Closing the tab in that moment asks for the same erase, but remains a best effort.
+
 ### Security
 
 - **Mongoose 9.13.5 and MongoDB driver 7.9.1 (server)**, fixing GHSA-25v4-hrwm-qj9f, GHSA-xfcm-rmv3-crmq and GHSA-5554-xpxf-j3jr (bypasses of Mongoose's `sanitizeFilter` and `sanitizeProjection`) and GHSA-c5cf-gf4q-92vj (OIDC sign-in to the database); H-Vault uses none of those three features. The driver also keeps connection-string credentials out of its error messages (CVE-2026-129930).

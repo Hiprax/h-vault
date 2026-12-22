@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { advanceClockBy } from './clock.js';
+import { HeldClipboard, type HeldWrite } from './heldClipboard.js';
 import {
   copySecretToClipboard,
   eraseCopiedSecretNow,
@@ -566,6 +567,314 @@ describe('clipboardService', () => {
 
       expect(written).toEqual(['B', '']);
       expect(getClipboardGuardState().pending).toBe(false);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // A lock, a logout or a page discard that arrives while a copy is UNSETTLED.
+  //
+  // Two copies used to be invisible to it. A FIRST copy has no earlier secret, so
+  // nothing was "pending" while its write was running and the request was dropped
+  // as if nothing had been copied. A copy QUEUED behind a running erase was not
+  // counted until that erase settled, so the request looked like a duplicate of
+  // the erase already running. Either way the secret then sat behind the lock
+  // screen until its own deadline.
+  //
+  // The queued or running copy is never cancelled: it is written and erased at
+  // once, because a cancellation would report "Failed to copy" on a lock screen.
+  // -------------------------------------------------------------------------
+  describe('erase-now while a copy is unsettled', () => {
+    let clipboard: HeldClipboard;
+
+    beforeEach(() => {
+      clipboard = new HeldClipboard().install();
+    });
+
+    /** Let every queued continuation run WITHOUT moving the clock to a deadline. */
+    async function settle(): Promise<void> {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    const CLEAN = { pending: false, deadlineAt: null, overdue: false };
+
+    /** Everything a finished cleanup must leave behind: nothing. */
+    function expectFullyClean(): void {
+      expect(clipboard.contents).toBe('');
+      expect(getClipboardGuardState()).toEqual(CLEAN);
+      // No deadline is left that could later empty something copied elsewhere.
+      expect(vi.getTimerCount()).toBe(0);
+    }
+
+    /**
+     * A copy made after the cleanup is an ordinary one. This is also what shows
+     * that no earlier copy is still counted and no request is still recorded: a
+     * leftover count would block its deadline erase, a leftover request would
+     * erase it on the spot.
+     */
+    async function expectNextCopyIsOrdinary(): Promise<void> {
+      const before = clipboard.writes.length;
+      await copySecretToClipboard('next', 30_000);
+      await settle();
+      expect(clipboard.contents).toBe('next');
+      expect(getClipboardGuardState()).toEqual({
+        pending: true,
+        deadlineAt: Date.now() + 30_000,
+        overdue: false,
+      });
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(clipboard.contents).toBe('next');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(clipboard.writes.slice(before)).toEqual(['next', '']);
+      expectFullyClean();
+    }
+
+    /** Copy A, then leave the erase its deadline started running. */
+    async function copyAAndHoldItsErase(): Promise<HeldWrite> {
+      await copySecretToClipboard('A', 5_000);
+      const eraseOfA = clipboard.holdNext();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(clipboard.writes).toEqual(['A', '']);
+      return eraseOfA;
+    }
+
+    it('erases a FIRST copy the moment its held write lands', async () => {
+      const write = clipboard.holdNext();
+      const eraseWrite = clipboard.holdNext();
+      const copy = copySecretToClipboard('s3cret', 30_000);
+
+      eraseCopiedSecretNow();
+      await settle();
+      // The erase waits for the copy: an empty string now could land before it.
+      expect(clipboard.writes).toEqual(['s3cret']);
+
+      write.land();
+      await expect(copy).resolves.toBeUndefined();
+      await settle();
+      // Issued at once, not at the 30 s deadline, and not believed until confirmed.
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+      expect(getClipboardGuardState().pending).toBe(true);
+
+      eraseWrite.land();
+      await settle();
+      expectFullyClean();
+      await expectNextCopyIsOrdinary();
+    });
+
+    it('erases a copy that was QUEUED behind a running erase the moment it lands', async () => {
+      const eraseOfA = await copyAAndHoldItsErase();
+      const writeOfB = clipboard.holdNext();
+      const copyB = copySecretToClipboard('B', 30_000);
+
+      eraseCopiedSecretNow();
+      await settle();
+      expect(clipboard.writes).toEqual(['A', '']);
+
+      eraseOfA.land();
+      await settle();
+      expect(clipboard.writes).toEqual(['A', '', 'B']);
+
+      writeOfB.land();
+      await expect(copyB).resolves.toBeUndefined();
+      await settle();
+      expect(clipboard.writes).toEqual(['A', '', 'B', '']);
+      expectFullyClean();
+      await expectNextCopyIsOrdinary();
+    });
+
+    it('erases a queued copy when the erase it waited for was REFUSED', async () => {
+      const eraseOfA = await copyAAndHoldItsErase();
+      const copyB = copySecretToClipboard('B', 30_000);
+      eraseCopiedSecretNow();
+
+      eraseOfA.refuse(NOT_FOCUSED);
+      await copyB;
+      await settle();
+
+      expect(clipboard.writes).toEqual(['A', '', 'B', '']);
+      expectFullyClean();
+    });
+
+    it('still erases the older secret when both its erase and the queued copy are refused', async () => {
+      const eraseOfA = await copyAAndHoldItsErase();
+      const writeOfB = clipboard.holdNext();
+      const copyB = copySecretToClipboard('B', 30_000);
+      const refused = expect(copyB).rejects.toBe(NOT_FOCUSED);
+      eraseCopiedSecretNow();
+
+      eraseOfA.refuse(NOT_FOCUSED);
+      await settle();
+      expect(clipboard.contents).toBe('A');
+      writeOfB.refuse(NOT_FOCUSED);
+      await refused;
+      await settle();
+
+      expect(clipboard.writes).toEqual(['A', '', 'B', '']);
+      expectFullyClean();
+    });
+
+    it.each([
+      ['in the order they were asked for', false],
+      ['in the opposite order', true],
+    ])('waits for the LAST of several queued copies settling %s', async (_label, lastFirst) => {
+      const eraseOfA = await copyAAndHoldItsErase();
+      const writeOfB = clipboard.holdNext();
+      const writeOfC = clipboard.holdNext();
+      const copyB = copySecretToClipboard('B', 30_000);
+      const copyC = copySecretToClipboard('C', 30_000);
+      eraseCopiedSecretNow();
+
+      eraseOfA.land();
+      await settle();
+      expect(clipboard.writes).toEqual(['A', '', 'B', 'C']);
+
+      const [first, second] = lastFirst ? [writeOfC, writeOfB] : [writeOfB, writeOfC];
+      first.land();
+      await (lastFirst ? copyC : copyB);
+      await settle();
+      // The other is still being written, so an erase now could land underneath it.
+      expect(clipboard.writes).toEqual(['A', '', 'B', 'C']);
+
+      second.land();
+      await Promise.all([copyB, copyC]);
+      await settle();
+      // One erase for the lot, once nothing is left that could overwrite it.
+      expect(clipboard.writes).toEqual(['A', '', 'B', 'C', '']);
+      expectFullyClean();
+      await expectNextCopyIsOrdinary();
+    });
+
+    it.each([
+      ['the refused copy settles first', true],
+      ['the refused copy settles last', false],
+    ])(
+      'erases the copy that landed out of two first copies when %s',
+      async (_label, refuseFirst) => {
+        const writeOfB = clipboard.holdNext();
+        const writeOfC = clipboard.holdNext();
+        const copyB = copySecretToClipboard('B', 30_000);
+        const copyC = copySecretToClipboard('C', 30_000);
+        const refused = expect(copyC).rejects.toBe(NOT_FOCUSED);
+        eraseCopiedSecretNow();
+
+        const steps = [
+          () => {
+            writeOfC.refuse(NOT_FOCUSED);
+          },
+          () => {
+            writeOfB.land();
+          },
+        ];
+        if (!refuseFirst) steps.reverse();
+        steps[0]?.();
+        await settle();
+        expect(clipboard.writes).toEqual(['B', 'C']);
+        steps[1]?.();
+        await copyB;
+        await refused;
+        await settle();
+
+        expect(clipboard.writes).toEqual(['B', 'C', '']);
+        expectFullyClean();
+        await expectNextCopyIsOrdinary();
+      },
+    );
+
+    it('writes nothing more when the first copy is REFUSED, and forgets the request', async () => {
+      const write = clipboard.holdNext();
+      const copy = copySecretToClipboard('s3cret', 30_000);
+      const refused = expect(copy).rejects.toBe(NOT_FOCUSED);
+      eraseCopiedSecretNow();
+
+      write.refuse(NOT_FOCUSED);
+      await refused;
+      await settle();
+
+      // The secret never reached the clipboard, so there is nothing to erase, and
+      // an erase here would empty whatever the user copied elsewhere.
+      expect(clipboard.writes).toEqual(['s3cret']);
+      expectFullyClean();
+      await expectNextCopyIsOrdinary();
+    });
+
+    it('erases a first copy that TIMED OUT, and ignores its late outcome', async () => {
+      const write = clipboard.holdNext();
+      const copy = copySecretToClipboard('s3cret', 30_000);
+      const timedOut = expect(copy).rejects.toThrow('Clipboard write timed out');
+      eraseCopiedSecretNow();
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(clipboard.writes).toEqual(['s3cret']);
+      await vi.advanceTimersByTimeAsync(1);
+      await timedOut;
+      await settle();
+      // The write may still have reached the clipboard, so it is erased now.
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+      expectFullyClean();
+
+      // The browser lands it after the guard stopped waiting. This is the known
+      // limit of a bounded wait: the value is back and nothing is watching it. What
+      // is pinned is that the late answer changes no state of the guard's.
+      write.land();
+      await settle();
+      expect(clipboard.contents).toBe('s3cret');
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+      expect(getClipboardGuardState()).toEqual(CLEAN);
+      expect(vi.getTimerCount()).toBe(0);
+      await expectNextCopyIsOrdinary();
+    });
+
+    it('keeps the secret pending when the deferred erase is refused, and retries it', async () => {
+      const write = clipboard.holdNext();
+      const eraseWrite = clipboard.holdNext();
+      const copy = copySecretToClipboard('s3cret', 30_000);
+      eraseCopiedSecretNow();
+      write.land();
+      await copy;
+      await settle();
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+
+      eraseWrite.refuse(NOT_FOCUSED);
+      await settle();
+      expect(clipboard.contents).toBe('s3cret');
+      expect(getClipboardGuardState()).toMatchObject({ pending: true, overdue: true });
+
+      // The next moment the document can write: focus, a click, a key press.
+      flushDueErase();
+      await settle();
+      expect(clipboard.writes).toEqual(['s3cret', '', '']);
+      expectFullyClean();
+    });
+
+    it('issues one erase however many times it is asked', async () => {
+      const write = clipboard.holdNext();
+      const copy = copySecretToClipboard('s3cret', 30_000);
+      eraseCopiedSecretNow();
+      eraseCopiedSecretNow();
+      write.land();
+      await copy;
+      await settle();
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+
+      eraseCopiedSecretNow();
+      await settle();
+      expect(clipboard.writes).toEqual(['s3cret', '']);
+      expectFullyClean();
+    });
+
+    it('leaves a queued copy its normal deadline when no erase was asked for', async () => {
+      const eraseOfA = await copyAAndHoldItsErase();
+      const copyB = copySecretToClipboard('B', 30_000);
+
+      eraseOfA.land();
+      await copyB;
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(clipboard.writes).toEqual(['A', '', 'B']);
+      expect(clipboard.contents).toBe('B');
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(clipboard.writes).toEqual(['A', '', 'B', '']);
+      expectFullyClean();
     });
   });
 

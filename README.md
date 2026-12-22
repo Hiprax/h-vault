@@ -384,9 +384,10 @@ no user of a shared deployment is stuck inside it.
   opt-in setting with its own delay — off by default, because the timeout you configured should be
   the one that governs.
 - **Clipboard hygiene** — a single shared deadline erases copied secrets from the OS clipboard, on
-  that deadline and on lock. Switching tabs or minimising deliberately does **not** erase it: that is
-  how you go somewhere to paste. If the browser refuses the erase while the window is in the
-  background, it is retried the moment the window can write again rather than being abandoned.
+  that deadline, on lock and on sign-out. Switching tabs or minimising deliberately does **not**
+  erase it: that is how you go somewhere to paste. If the browser refuses the erase while the
+  window is in the background, it is retried the moment the window can write again rather than
+  being abandoned.
 - **Degrades honestly** — one corrupt item never breaks the list. It is flagged, a banner offers
   a re-sync, and the item stays deletable instead of crashing the page.
 
