@@ -4,17 +4,24 @@ import { Loader2 } from 'lucide-react';
 import { VaultItemDetail } from '../components/vault/VaultItemDetail';
 import { VaultItemForm, useCustomFieldsLimit } from '../components/vault/VaultItemForm';
 import { isUndecodableData } from '../lib/vaultData';
+import { useViewLifetime } from '../hooks/useViewLifetime';
 import { useVaultStore } from '../stores/vaultStore';
 
+/**
+ * One vault item, or its editor.
+ *
+ * One route element serves every item, so a browser-history jump can go straight
+ * from one to another. The view is KEYED by the id for that reason: without the
+ * key, an editor opened on one item would stay open on the next and save the
+ * first item's values into it. What belongs to the whole vault stays out here,
+ * so moving between items reads nothing again.
+ */
 export default function VaultItemPage() {
   const { id } = useParams<{ id: string }>();
-  const navigate = useNavigate();
   const items = useVaultStore((s) => s.items);
-  const trashItems = useVaultStore((s) => s.trashItems);
   const loading = useVaultStore((s) => s.loading);
   const fetchItems = useVaultStore((s) => s.fetchItems);
   const fetchTrashItems = useVaultStore((s) => s.fetchTrashItems);
-  const [editing, setEditing] = useState(false);
   // Read here and handed to the editor, so the form itself issues no request.
   const customFieldsLimit = useCustomFieldsLimit();
   const initialFetchDone = useRef(false);
@@ -34,6 +41,19 @@ export default function VaultItemPage() {
   }, [items.length, loading, fetchItems, fetchTrashItems]);
 
   if (!id) return <Navigate to="/vault" replace />;
+
+  return <VaultItemView key={id} id={id} customFieldsLimit={customFieldsLimit} />;
+}
+
+/** Everything about one item id; a new id starts it afresh. */
+function VaultItemView({ id, customFieldsLimit }: { id: string; customFieldsLimit: number }) {
+  const navigate = useNavigate();
+  const items = useVaultStore((s) => s.items);
+  const trashItems = useVaultStore((s) => s.trashItems);
+  const loading = useVaultStore((s) => s.loading);
+  const fetchItems = useVaultStore((s) => s.fetchItems);
+  const [editing, setEditing] = useState(false);
+  const isShowing = useViewLifetime();
 
   // Search both regular and trash items
   const item = items.find((i) => i.id === id) ?? trashItems.find((i) => i.id === id);
@@ -98,5 +118,12 @@ export default function VaultItemPage() {
     );
   }
 
-  return <VaultItemDetail item={item} onEdit={() => setEditing(true)} isTrashed={isTrashed} />;
+  return (
+    <VaultItemDetail
+      item={item}
+      onEdit={() => setEditing(true)}
+      isTrashed={isTrashed}
+      isShowing={isShowing}
+    />
+  );
 }

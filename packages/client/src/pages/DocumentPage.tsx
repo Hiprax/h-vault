@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, Navigate, useParams } from 'react-router';
 import { TriangleExclamationPoint, Loader2 } from 'lucide-react';
 import { getApiErrorMessage } from '../lib/utils';
 import { useDocumentsConfig } from '../hooks/useDocumentsConfig';
 import { useDocumentsStore } from '../stores/documentsStore';
 import { useVaultFolders } from '../hooks/useVaultFolders';
+import { useViewLifetime } from '../hooks/useViewLifetime';
 import { DocumentDetail } from '../components/documents/DocumentDetail';
 import { StorageUnavailable } from '../components/documents/StorageUnavailable';
 
@@ -34,25 +35,38 @@ function BackToDocuments() {
  * route does, so a server with no document store is never asked for a document
  * it cannot produce and the 503 its endpoints would answer with — redacted to
  * its status text in production — never has to be interpreted.
+ *
+ * One route element serves every document, so a browser-history jump can go
+ * straight from one to another. The view is KEYED by the id for that reason:
+ * without the key, an open edit draft or delete confirmation would stay on
+ * screen and act on the next document.
  */
 export default function DocumentPage() {
   const { id } = useParams<{ id: string }>();
   const config = useDocumentsConfig();
+
+  // The folder names the move menu and the details row offer. They belong to the
+  // vault store, which this route does not otherwise use, so a reader who came
+  // straight here by URL has never loaded them.
+  useVaultFolders(config?.enabled === true);
+
+  if (config === null) return <Spinner />;
+  if (!config.enabled) return <StorageUnavailable />;
+  if (id === undefined) return <Navigate to="/documents" replace />;
+
+  return <DocumentView key={id} id={id} />;
+}
+
+/** Everything about one document id; a new id starts it afresh. */
+function DocumentView({ id }: { id: string }) {
   const documents = useDocumentsStore((s) => s.documents);
   const trashDocuments = useDocumentsStore((s) => s.trashDocuments);
   const documentsLoading = useDocumentsStore((s) => s.documentsLoading);
   const trashLoading = useDocumentsStore((s) => s.trashLoading);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const isShowing = useViewLifetime();
 
-  const enabled = config?.enabled === true;
-  const requested = useRef(false);
-
-  // The folder names the move menu and the details row offer. They belong to the
-  // vault store, which this route does not otherwise use, so a reader who came
-  // straight here by URL has never loaded them.
-  useVaultFolders(enabled);
-
-  // The decision to fetch is made ONCE, at mount, from what the store already
+  // The decision to fetch is made once per visit, from what the store already
   // holds — read imperatively so this effect does not depend on the two arrays
   // and re-run every time one of them is replaced.
   //
@@ -62,11 +76,6 @@ export default function DocumentPage() {
   // over again. Arriving by URL, or at a document that is in the trash, means
   // neither list can be assumed, so both are read.
   useEffect(() => {
-    // `id === undefined` is checked HERE as well as at the render below, because
-    // an effect runs whatever the render returned: without it, a mount with no id
-    // would decrypt both whole lists on its way to a redirect.
-    if (!enabled || id === undefined || requested.current) return;
-    requested.current = true;
     const store = useDocumentsStore.getState();
     const known =
       store.documents.some((doc) => doc.id === id) ||
@@ -75,17 +84,17 @@ export default function DocumentPage() {
     void Promise.all([store.fetchDocuments(), store.fetchTrash()]).catch((error: unknown) => {
       setLoadError(getApiErrorMessage(error, 'This document could not be loaded.'));
     });
-  }, [enabled, id]);
-
-  if (config === null) return <Spinner />;
-  if (!config.enabled) return <StorageUnavailable />;
-  if (id === undefined) return <Navigate to="/documents" replace />;
+  }, [id]);
 
   const active = documents.find((doc) => doc.id === id);
   const trashed = trashDocuments.find((doc) => doc.id === id);
   const document = active ?? trashed;
 
-  if (document) return <DocumentDetail document={document} isTrashed={active === undefined} />;
+  if (document) {
+    return (
+      <DocumentDetail document={document} isTrashed={active === undefined} isShowing={isShowing} />
+    );
+  }
 
   if (loadError !== null) {
     return (

@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 
 /**
- * Complete a sandbox frame's handshake under jsdom, for the two QR suites.
+ * Complete a sandbox frame's handshake under jsdom, for the suites named below.
  *
  * NOT yet the one definition in the repository, and the difference matters in a
  * codebase where "ONE definition" is a load-bearing phrase: three other suites
@@ -10,10 +10,10 @@ import { vi } from 'vitest';
  * `tests/document-transform.test.ts`. Folding those in is worth doing and is not
  * this file's claim to have done.
  *
- * What it IS, is the single definition for the two suites that need a REAL
+ * What it IS, is the single definition for the suites that need a REAL
  * `connectSandbox` driving a REAL `MessagePort`: the QR driver's own integration
- * test, and the scan panel's frame-lifetime test. Both have to solve the same
- * two jsdom problems, and a second copy of the solution is a second place for it
+ * test, the scan panel's frame-lifetime test, and the document page's identity
+ * test. Each has to solve the same two jsdom problems, and a second copy of the solution is a second place for it
  * to drift.
  *
  * The problems, both of them properties of the harness rather than of the code

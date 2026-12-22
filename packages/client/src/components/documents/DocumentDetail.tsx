@@ -424,9 +424,22 @@ function formatTimestamp(value: string): string {
 interface DocumentDetailProps {
   document: DecryptedDocument;
   isTrashed: boolean;
+  /**
+   * Whether the reader is still on this document's page, asked when a delete or
+   * a restore finishes. The page answers it and not this component, which is
+   * unmounted when the deleted row leaves the store. Absent means yes.
+   */
+  isShowing?: () => boolean;
 }
 
-export function DocumentDetail({ document: doc, isTrashed }: DocumentDetailProps) {
+/**
+ * One document's detail view.
+ *
+ * It holds per-document state (drafts, dialogs, the open preview) and resets none
+ * of it: `DocumentPage` keys its view by the document's id, so another document
+ * is always another instance.
+ */
+export function DocumentDetail({ document: doc, isTrashed, isShowing }: DocumentDetailProps) {
   const navigate = useNavigate();
   const { toast } = useToast();
   const folders = useVaultStore((s) => s.folders);
@@ -497,33 +510,10 @@ export function DocumentDetail({ document: doc, isTrashed }: DocumentDetailProps
    * bytes that read would have rejected, and a second read path here would be a
    * second place for one of those checks to go missing.
    *
-   * Keyed on the document ID, so opening another document reads that one; the
-   * abort in the cleanup is what stops the previous read finishing into a
-   * component that is now showing something else. It also ends the read on a
-   * lock, because `ProtectedRoute` swaps this whole subtree out.
+   * The abort in the cleanup ends the read when this view goes away: on a
+   * navigation, another document included, and on a lock, because
+   * `ProtectedRoute` swaps this whole subtree out.
    */
-  // Per-document preview state, reset when the document changes.
-  //
-  // `DocumentPage` renders this component without a `key`, so React REUSES the
-  // instance across a detail-to-detail navigation and every piece of state below
-  // would otherwise follow the reader to the next document: a failure banner
-  // from the previous file, or a link dialog still offering the previous file's
-  // destination. `previewBytes` was already reset by the read effect; these two
-  // were not. Derived during render rather than in an effect (React's documented
-  // adjust-state-when-a-prop-changes pattern) so the stale banner is never
-  // painted even for one frame.
-  const [seenId, setSeenId] = useState(doc.id);
-  if (seenId !== doc.id) {
-    setSeenId(doc.id);
-    setPreviewBytes(null);
-    setPreviewUnavailable(null);
-    setPendingLink(null);
-    // Full screen is a viewing mode for THIS document. Carried forward, the next
-    // file opens filling the viewport without anyone having asked it to — and
-    // does so over a spinner, because `previewBytes` above has just been cleared.
-    setPreviewExpanded(false);
-  }
-
   useEffect(() => {
     // `degraded` rather than `meta === null`: a document whose blob will not
     // open has NO refusal text — there is no name to read a mode from and no
@@ -744,7 +734,7 @@ export function DocumentDetail({ document: doc, isTrashed }: DocumentDetailProps
           title: isTrashed ? 'Document permanently deleted' : 'Document moved to trash',
           type: 'success',
         });
-        void navigate('/documents');
+        if (isShowing?.() !== false) void navigate('/documents');
       })
       .catch((error: unknown) => {
         toast({ title: getApiErrorMessage(error, 'Failed to delete document'), type: 'error' });
@@ -753,13 +743,14 @@ export function DocumentDetail({ document: doc, isTrashed }: DocumentDetailProps
         setDeleteLoading(false);
         setShowDelete(false);
       });
-  }, [deleteDocument, doc.id, isTrashed, navigate, purgeDocument, toast]);
+  }, [deleteDocument, doc.id, isShowing, isTrashed, navigate, purgeDocument, toast]);
 
   const handleRestore = useCallback(() => {
     setRestoreLoading(true);
     void restoreDocument(doc.id)
       .then(() => {
         toast({ title: 'Document restored', type: 'success' });
+        if (isShowing?.() === false) return;
         // Land where the document now IS. A reader who reached this page from the
         // trash would otherwise be returned to the trash — the one view the row
         // they just restored is, correctly, no longer in.
@@ -772,7 +763,7 @@ export function DocumentDetail({ document: doc, isTrashed }: DocumentDetailProps
       .finally(() => {
         setRestoreLoading(false);
       });
-  }, [clearFilters, doc.id, navigate, restoreDocument, toast]);
+  }, [clearFilters, doc.id, isShowing, navigate, restoreDocument, toast]);
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">

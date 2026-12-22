@@ -89,8 +89,6 @@ import { DocumentDetail } from '../../src/components/documents/DocumentDetail';
 /* -------------------------------------------------------------------------- */
 
 const DOC_ID = '66c0f1a2b3c4d5e6f7a8b9c0';
-/** A second document, for the case that navigates from one detail view to another. */
-const OTHER_ID = '66c0f1a2b3c4d5e6f7a8b9ff';
 
 const pristineDocuments = useDocumentsStore.getState();
 const pristineVault = useVaultStore.getState();
@@ -407,50 +405,6 @@ describe('DocumentDetail — the chrome around the frame', () => {
     }
   });
 
-  it('does not carry one document’s failure banner to the next', async () => {
-    // `DocumentPage` renders this component WITHOUT a `key`, so React reuses the
-    // instance across a detail-to-detail navigation. Without an explicit reset,
-    // the previous document's "could not be opened" banner — and, worse, a link
-    // dialog still offering the previous document's destination — would follow
-    // the reader to the next file, which reads as a fault in a document that is
-    // perfectly fine.
-    harness.readDocumentPlaintext.mockRejectedValueOnce(new Error('segment 2 did not verify'));
-    const view = renderDetail(makeDocument());
-    await waitFor(() => {
-      expect(screen.getByTestId('document-download-to-view')).toHaveTextContent(
-        /segment 2 did not verify/,
-      );
-    });
-
-    harness.readDocumentPlaintext.mockResolvedValue({
-      meta: makeMeta({ name: 'other.md' }),
-      bytes: new Uint8Array(new TextEncoder().encode('# Other')),
-    });
-    view.rerender(
-      <MemoryRouter initialEntries={['/documents/other']}>
-        <Routes>
-          <Route
-            path="/documents/:id"
-            element={
-              <DocumentDetail
-                document={makeDocument({
-                  id: '66c0f1a2b3c4d5e6f7a8b9c1',
-                  meta: makeMeta({ name: 'other.md' }),
-                })}
-                isTrashed={false}
-              />
-            }
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(frame()).not.toBeNull();
-    });
-    expect(screen.queryByTestId('document-download-to-view')).toBeNull();
-  });
-
   it('does not re-read the whole document when only its name changed', async () => {
     // A rename re-seals the small metadata blob and touches no stored byte, but
     // `updateDocumentMeta` builds a fresh `meta` OBJECT — so a read keyed on that
@@ -482,44 +436,6 @@ describe('DocumentDetail — the chrome around the frame', () => {
       expect(screen.getByRole('heading', { level: 2, name: 'renamed.md' })).toBeInTheDocument();
     });
     expect(harness.readDocumentPlaintext).toHaveBeenCalledTimes(1);
-  });
-
-  it('gives a second document a NEW iframe element', async () => {
-    const view = renderDetail(makeDocument());
-    await waitFor(() => {
-      expect(frame()).not.toBeNull();
-    });
-    const first = frame();
-
-    harness.readDocumentPlaintext.mockResolvedValue({
-      meta: makeMeta({ name: 'other.md' }),
-      bytes: new Uint8Array(new TextEncoder().encode('# Other')),
-    });
-    view.rerender(
-      <MemoryRouter initialEntries={['/documents/other']}>
-        <Routes>
-          <Route
-            path="/documents/:id"
-            element={
-              <DocumentDetail
-                document={makeDocument({
-                  id: '66c0f1a2b3c4d5e6f7a8b9c1',
-                  meta: makeMeta({ name: 'other.md' }),
-                })}
-                isTrashed={false}
-              />
-            }
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(frame()).not.toBeNull();
-      // ELEMENT IDENTITY, so one document can never observe the next: a reused
-      // element would keep the previous document's live port.
-      expect(frame()).not.toBe(first);
-    });
   });
 });
 
@@ -1045,39 +961,5 @@ describe('DocumentDetail — full screen', () => {
     );
     expect(document.body.textContent).not.toContain('master password');
     expect(screen.getByRole('button', { name: /^Download\b/ })).toBeInTheDocument();
-  });
-
-  it('does not carry full screen from one document to the next', async () => {
-    const view = renderDetail(makeDocument());
-    await waitFor(() => {
-      expect(frame()).not.toBeNull();
-    });
-    fireEvent.click(toggle());
-    expect(section()).toHaveAttribute('role', 'dialog');
-
-    const next = makeDocument({ id: OTHER_ID, meta: makeMeta({ name: 'other.md' }) });
-    view.rerender(
-      <MemoryRouter initialEntries={[`/documents/${next.id}`]}>
-        <Routes>
-          <Route
-            path="/documents/:id"
-            element={<DocumentDetail document={next} isTrashed={false} />}
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    // The next file must not open filling the viewport without anyone asking —
-    // over a spinner, at that, because its bytes have just been cleared.
-    expect(screen.getByTestId('document-content')).not.toHaveAttribute('role');
-
-    // The rerender above starts a read of the SECOND document, which lands its
-    // plaintext in a `.then` after this body has finished and outside `act(...)`.
-    // Settled rather than left to fall outside, which React reports and which is
-    // the shape that lets an assertion read a DOM one render behind. The frame is
-    // waited for so the settle covers the whole read rather than one tick of it.
-    await waitFor(() => {
-      expect(frame()).not.toBeNull();
-    });
   });
 });

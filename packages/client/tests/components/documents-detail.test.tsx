@@ -1094,9 +1094,8 @@ describe('DocumentPage — finding the document', () => {
     // The route that mounts this page always supplies an `:id`, so this guards a
     // future caller rather than a reachable URL — but a guard that rendered
     // nothing would be a blank page, so what it does is pinned. And it reads
-    // nothing: an effect runs whatever the render returned, so without the same
-    // check in the effect a mount with no id would decrypt both whole lists on
-    // its way to the redirect.
+    // nothing: the read belongs to the view of one document, which a mount with
+    // no id never renders, so no list is decrypted on the way to the redirect.
     await waitFor(() => {
       expect(screen.getByTestId('documents-list-route')).toBeInTheDocument();
     });
