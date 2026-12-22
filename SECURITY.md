@@ -305,6 +305,24 @@ security posture, not a disclaimer.
   and its storage, so the other account's tab can still be sent to the sign-in page by a reload.
   Deleting an account follows the same rule for the cookies: it ends every session of the deleted
   account and leaves another account's cookies in place.
+- **A sign-out the server never hears of.** Ending a session on the server takes a valid access
+  token, which a page never stores and which lasts `JWT_ACCESS_EXPIRY` (five minutes by
+  default). A page that holds none, after a reload for example, renews it first and then signs
+  out. It waits at most five seconds for the server and then signs out in the browser only: the
+  keys and the vault are gone from the page, but the session stays valid until it expires (7
+  days after its last renewal, or up to 30 days when remembered), for anyone who holds its
+  cookie: a copy of it, or this browser itself, which can still have it (worth knowing on a
+  shared computer). That is what happens when the server cannot be reached or refuses, when a
+  renewal in this tab or another is not answered within a few seconds, when the computer's clock
+  is more than a minute behind, when the page can no longer tell which account it is signed in
+  to, or when another tab of the account signs out at the same moment and is itself not heard.
+  To end such a session, sign in again and revoke it on the Sessions page. Signing in, signing
+  out and renewing all change the one session cookie, so the tabs of a browser send these
+  requests one at a time. The wait is limited (ten seconds; three for a sign-out that holds a
+  valid token) and then the request goes ahead: a renewal stalled for longer, or a sign-out sent
+  beside a slow sign-in, can still replace or clear the cookie of that sign-in, which then ends
+  when it next has to be renewed. It cannot hand that tab another account's session, because the
+  owner of every renewed token is checked.
 - **The audit log's size.** A rate bounds how fast the log grows, not how large it gets, so the
   log is also bounded by size, and its entries come in two classes. **Activity** entries (what an
   account did to its own items, folders, documents and backups, and each vault lock and unlock) are capped at **100,000 per

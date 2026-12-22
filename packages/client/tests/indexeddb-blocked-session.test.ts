@@ -153,7 +153,7 @@ async function signIn(user: TestUser): Promise<void> {
   useAuthStore.setState({
     isAuthenticated: true,
     isLocked: false,
-    accessToken: 'access-token',
+    accessToken: accessTokenFor(user.userId),
     user: { userId: user.userId, email: user.email },
     vaultKey: mockVaultKey,
     mek: mockMek,

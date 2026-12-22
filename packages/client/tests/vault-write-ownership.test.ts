@@ -76,6 +76,7 @@ import { useUIStore } from '../src/stores/uiStore';
 import { useVaultStore } from '../src/stores/vaultStore';
 import { held, type Held } from './support/restoringSession';
 import { freshVaultKey } from './support/vaultFieldSealer';
+import { accessTokenFor } from './support/accessTokens.js';
 
 const USER_A = '66c0f1a2b3c4d5e6f7a8b9a0';
 const USER_B = '66c0f1a2b3c4d5e6f7a8b9b0';
@@ -88,7 +89,7 @@ let keyB: CryptoKey;
 /** Unlock the vault as `userId`, on vault-key generation 0 like every new account. */
 function signIn(userId: string, vaultKey: CryptoKey): void {
   useAuthStore.setState({
-    accessToken: `token-of-${userId}`,
+    accessToken: accessTokenFor(userId),
     user: { userId, email: `${userId}@example.com` },
     isAuthenticated: true,
     isLocked: false,
@@ -239,7 +240,7 @@ describe.each(kinds)('creating a $kind', ({ seals, api, create, listed }) => {
     const outcome = outcomeOf(create());
     await seal.reached;
 
-    useAuthStore.getState().setAccessToken('refreshed-token');
+    useAuthStore.getState().setAccessToken(accessTokenFor(USER_A, 2));
     seal.release();
 
     expect(await outcome).toBe('created');

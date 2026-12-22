@@ -260,6 +260,7 @@ import { useVaultStore } from '../src/stores/vaultStore';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
 import { settleImportFlow } from './support/settleImport';
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -414,7 +415,7 @@ describe('SettingsPage import flow', () => {
     mockImportVaultApi.mockImplementation(acceptImport({ insertedCount: 1, updatedCount: 1 }));
 
     useAuthStore.setState({
-      accessToken: 'token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -1909,7 +1910,7 @@ describe('an import whose session changes while it runs', () => {
     vi.mocked(logoutApi).mockResolvedValue({ data: { success: true } } as never);
     useUIStore.getState().setStaleVaultKeyVersion(null);
     useAuthStore.setState({
-      accessToken: 'token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -2268,7 +2269,7 @@ describe('an import whose session changes while it runs', () => {
     await startNativeImport(12);
     await answer.reached();
 
-    await act(async () => useAuthStore.getState().setAccessToken('refreshed-token'));
+    await act(async () => useAuthStore.getState().setAccessToken(accessTokenFor(USER_ID, 2)));
     await answer.release();
     await settled();
 

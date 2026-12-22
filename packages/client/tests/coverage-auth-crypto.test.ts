@@ -150,6 +150,7 @@ import { useAutoLock } from '../src/hooks/useAutoLock.js';
 import { useConnectionStatus } from '../src/hooks/useConnectionStatus.js';
 import type { CryptoService as CryptoServiceType } from '../src/services/crypto/cryptoService.js';
 import { advanceClockBy } from './clock.js';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -390,7 +391,7 @@ describe('authStore — best-effort side effects', () => {
     const cacheError = new Error('IndexedDB unavailable');
     vi.mocked(offlineCache.clear).mockRejectedValueOnce(cacheError);
     useAuthStore.setState({
-      accessToken: 'access-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'a@b.c' },
       isAuthenticated: true,
       vaultKey: mockVaultKeyCK,

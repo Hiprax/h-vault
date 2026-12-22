@@ -238,16 +238,27 @@ describe('documentsApi — upload lifecycle', () => {
   it('aborts a transfer with a bounded per-call timeout when one is given', async () => {
     await abortDocumentUploadApi(DOC_ID, 5000);
 
-    expect(mockDelete).toHaveBeenCalledWith(`/documents/uploads/${DOC_ID}`, { timeout: 5000 });
+    expect(mockDelete.mock.calls).toStrictEqual([
+      [`/documents/uploads/${DOC_ID}`, { timeout: 5000 }],
+    ]);
   });
 
-  it('aborts without a timeout key at all when none is given', async () => {
+  it('binds an abort to the session it was decided in when one is named', async () => {
+    await abortDocumentUploadApi(DOC_ID, 5000, 0);
+
+    expect(mockDelete.mock.calls).toStrictEqual([
+      [`/documents/uploads/${DOC_ID}`, { timeout: 5000, _hvEpoch: 0 }],
+    ]);
+  });
+
+  it('aborts without a timeout or session key at all when none is given', async () => {
     await abortDocumentUploadApi(DOC_ID);
 
     // An explicit `timeout: undefined` would be indistinguishable to axios but is
     // a different object; the negative pins that no timeout is imposed by default,
-    // because this client deliberately has no global one.
-    expect(mockDelete).toHaveBeenCalledWith(`/documents/uploads/${DOC_ID}`, {});
+    // because this client deliberately has no global one. Strict, because the loose
+    // matcher treats a key set to `undefined` as absent.
+    expect(mockDelete.mock.calls).toStrictEqual([[`/documents/uploads/${DOC_ID}`, {}]]);
   });
 });
 

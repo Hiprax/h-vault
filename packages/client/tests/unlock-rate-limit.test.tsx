@@ -72,7 +72,6 @@ vi.mock('../src/services/api/client', () => ({
   // envelope validation and CSRF invalidation are its concern and are covered by
   // `refresh-multitab.test.ts`.
   performTokenRefresh: vi.fn(),
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
   clearCsrfToken: vi.fn(),
 }));
 

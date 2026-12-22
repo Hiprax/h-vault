@@ -54,7 +54,7 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
         // retry and keep everything intact instead.
         if (isSessionGone(error)) {
           sessionExpiredRef.current = true;
-          await logout();
+          await logout({ sessionGone: true });
           return;
         }
         setIsRefreshing(false);

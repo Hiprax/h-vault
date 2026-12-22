@@ -75,7 +75,6 @@ vi.mock('../src/services/api/client', () => ({
   // `api.post` here only ever sees the authenticated /auth/verify-unlock probe.
   performTokenRefresh: vi.fn(),
   clearCsrfToken: vi.fn(),
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../src/services/crypto/cryptoService', () => ({

@@ -235,6 +235,16 @@ describe('API Documentation', () => {
       expect(description).toContain('expired is not listed');
     });
 
+    it('the account deletion says what goes, what it needs, and whose cookie it leaves alone', () => {
+      const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
+      const description = paths['/user']?.['delete']?.description ?? '';
+      expect(description).toContain('Permanently deletes the account and everything it owns');
+      expect(description).toContain('a current TOTP code (not a backup code)');
+      expect(description).toContain(
+        'unless the refresh cookie is the session of another account signed in on the same browser',
+      );
+    });
+
     it('the permanent delete says the server’s key copy goes, and what a full backup still holds', () => {
       const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
       const description = paths['/documents/{id}/permanent']?.['delete']?.description ?? '';

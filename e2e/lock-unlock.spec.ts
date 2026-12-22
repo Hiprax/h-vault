@@ -1,5 +1,14 @@
 import { test, expect } from '@playwright/test';
-import { createAuthenticatedUser, authGet, createItem } from './helpers';
+import {
+  authGet,
+  createAuthenticatedUser,
+  createItem,
+  getCsrf,
+  lockViaUi,
+  registerAndSignInViaUI,
+  testDb,
+  LAZY_ROUTE_TIMEOUT_MS,
+} from './helpers';
 
 /**
  * Lock/Unlock E2E tests.
@@ -104,6 +113,59 @@ test.describe('Vault Lock/Unlock', () => {
       expect(unlockRes.ok()).toBe(true);
       const body = (await unlockRes.json()) as { pagination: { total: number } };
       expect(body.pagination.total).toBe(1);
+    });
+  });
+
+  test.describe('Signing out of a locked vault after a reload', () => {
+    test('revokes the session, although the reload dropped its access token', async ({
+      page,
+      context,
+      playwright,
+      baseURL,
+    }) => {
+      const { email } = await registerAndSignInViaUI(page);
+      await lockViaUi(page);
+      await page.reload();
+      const signOut = page.getByRole('button', { name: 'Logout' });
+      await expect(signOut).toBeVisible({ timeout: LAZY_ROUTE_TIMEOUT_MS });
+
+      const db = await testDb();
+      const account = await db.collection('users').findOne({ email });
+      if (!account) throw new Error('The signed-in account is not stored');
+      const liveSessions = () =>
+        db.collection('refresh_tokens').countDocuments({
+          userId: account._id,
+          usedAt: null,
+          expiresAt: { $gt: new Date() },
+        });
+      expect(await liveSessions()).toBe(1);
+      // What anyone who copied the browser's cookies holds while the person signs out.
+      const copied = (await context.cookies()).find(({ name }) => name === 'refreshToken');
+      if (!copied) throw new Error('The signed-in browser holds no refresh cookie');
+
+      const answers: number[] = [];
+      page.on('response', (res) => {
+        if (res.url().endsWith('/api/v1/auth/logout')) answers.push(res.status());
+      });
+      await signOut.click();
+      await expect(page).toHaveURL(/\/login/, { timeout: LAZY_ROUTE_TIMEOUT_MS });
+      expect(answers).toEqual([200]);
+      // Signing out renews the token first, and that alone spends the copied cookie. So
+      // it is this count, before the replay, that says the session itself is over.
+      expect(await liveSessions()).toBe(0);
+
+      const thief = await playwright.request.newContext({
+        ...(baseURL === undefined ? {} : { baseURL }),
+        storageState: { cookies: [copied], origins: [] },
+      });
+      try {
+        const replayed = await thief.post('/api/v1/auth/refresh', {
+          headers: { 'x-csrf-token': await getCsrf(thief) },
+        });
+        expect(replayed.status()).toBe(401);
+      } finally {
+        await thief.dispose();
+      }
     });
   });
 

@@ -5,7 +5,7 @@
  * (/api/v1), so paths here start from /auth/...
  */
 
-import type { AxiosResponse } from 'axios';
+import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import type {
   ApiResponse,
   CreatedInvitation,
@@ -14,7 +14,9 @@ import type {
   RegisterResponse,
   EmailStatusResponse,
 } from '@hvault/shared';
+import { sessionEpoch } from '../../lib/sessionEpoch.js';
 import { api, performTokenRefresh } from './client.js';
+import { withRefreshLock, type RefreshLockTerms } from './refreshLock.js';
 
 // ---------------------------------------------------------------------------
 // Request payload types
@@ -95,23 +97,39 @@ export function createInvitationApi(
   return api.post('/auth/invitations', data);
 }
 
+/**
+ * POST a request that replaces or clears the browser's sign-in cookie, in its turn with
+ * every other one that does (`refreshLock.ts`).
+ *
+ * It belongs to the session it was asked for in, not to the one it finds after waiting.
+ * And a 401 is its own answer, never a reason to refresh: that would wait for the lock
+ * this request holds.
+ */
+function postInTurn<T>(
+  url: string,
+  data?: unknown,
+  config?: AxiosRequestConfig,
+  terms?: RefreshLockTerms,
+): Promise<AxiosResponse<T>> {
+  const bound = { _hvEpoch: sessionEpoch(), _skipAuthRefresh: true, ...config };
+  return withRefreshLock(() => api.post<T>(url, data, bound), terms);
+}
+
 export function loginApi(data: LoginPayload): Promise<AxiosResponse<ApiResponse<LoginResponse>>> {
-  return api.post('/auth/login', data);
+  return postInTurn('/auth/login', data);
 }
 
 export function login2faApi(
   data: Login2faPayload,
 ): Promise<AxiosResponse<ApiResponse<SuccessfulLoginResponse>>> {
-  return api.post('/auth/login/2fa', data);
+  return postInTurn('/auth/login/2fa', data);
 }
 
 /**
  * Rotate the access token and return it.
  *
  * A thin alias for `performTokenRefresh`, which is the single implementation:
- * it takes the cross-tab refresh lock (the refresh cookie is shared by every tab
- * of the origin, and two tabs presenting the same pre-rotation token trip the
- * server's reuse detection and revoke the whole family), validates the response
+ * it takes the cross-tab refresh lock (`refreshLock.ts`), validates the response
  * envelope, stores the new access token, and invalidates the CSRF token that the
  * cookie rotation just made stale.
  *
@@ -123,23 +141,40 @@ export function refreshTokenApi(): Promise<string> {
   return performTokenRefresh();
 }
 
-/**
- * Revoke the current session server-side.
- *
- * @param timeoutMs Optional per-call timeout (ms). Bounds how long the caller
- *   blocks on this best-effort request so a stalled/black-holed connection
- *   cannot delay local session teardown indefinitely. A per-call timeout is
- *   used deliberately instead of a global Axios timeout, which would risk
- *   aborting the legitimately-long backup-restore / vault-key-rotation calls.
- */
-export function logoutApi(timeoutMs?: number): Promise<AxiosResponse<ApiResponse<null>>> {
-  return api.post('/auth/logout', undefined, timeoutMs !== undefined ? { timeout: timeoutMs } : {});
+/** What a sign-out's request is bound to. */
+export interface SignOutTerms {
+  /** The session it ends (`lib/sessionEpoch.ts`), so it never leaves under the next one's name. */
+  epoch: number;
+  /**
+   * When the caller stops waiting. A signal and not an Axios `timeout`, which counts from
+   * the moment the request is sent and so covers no wait before that.
+   */
+  signal: AbortSignal;
+  /** When to stop waiting for the request's turn and send it all the same. */
+  lockBy: AbortSignal;
+}
+
+/** Revoke the current session server-side. */
+export function logoutApi({
+  epoch,
+  signal,
+  lockBy,
+}: SignOutTerms): Promise<AxiosResponse<ApiResponse<null>>> {
+  return postInTurn(
+    '/auth/logout',
+    undefined,
+    { _hvEpoch: epoch, _hvWaitUntil: signal, signal },
+    { signal, lockBy },
+  );
 }
 
 /**
  * Record a `vault_lock` audit entry server-side (session stays alive).
  *
- * @param timeoutMs Optional per-call timeout (ms) — see {@link logoutApi}.
+ * @param timeoutMs Optional per-call timeout (ms). Bounds a best-effort request on a
+ *   stalled/black-holed connection. A per-call timeout is used deliberately instead
+ *   of a global Axios timeout, which would risk aborting the legitimately-long
+ *   backup-restore / vault-key-rotation calls.
  */
 export function lockApi(timeoutMs?: number): Promise<AxiosResponse<ApiResponse<null>>> {
   return api.post('/auth/lock', undefined, timeoutMs !== undefined ? { timeout: timeoutMs } : {});

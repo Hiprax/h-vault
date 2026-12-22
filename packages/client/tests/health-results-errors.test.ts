@@ -33,7 +33,7 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { BLOCKED_OPEN_GRACE_MS, deriveUserHash } from '../src/services/offlineCache';
-import { clearHealthResults, enqueueWrite } from '../src/services/health/healthResultsDb';
+import { clearHealthResults, enqueueWrite, openDb } from '../src/services/health/healthResultsDb';
 import {
   loadHealthResults,
   saveBreachResults,
@@ -46,6 +46,7 @@ import {
   outlastGracePeriod,
   replaceIndexedDB,
   watchBlockedOpens,
+  withIndexedDB,
   type BlockWatch,
 } from './indexeddbFailures.js';
 
@@ -122,6 +123,34 @@ describe('healthResultsStore — a database that will not open', () => {
     await blockDatabaseWithNewerVersion(userId);
 
     await expect(clearHealthResults(userId)).resolves.toBeUndefined();
+  });
+});
+
+describe('healthResultsStore — a browser with no IndexedDB at all', () => {
+  it('says so instead of opening anything, before the account is even hashed', async () => {
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+
+    await withIndexedDB(undefined, async () => {
+      await expect(openDb(nextUser())).rejects.toThrow(/^IndexedDB is not available$/);
+    });
+
+    expect(digest).not.toHaveBeenCalled();
+  });
+
+  it('is a cache miss to a load and nothing to a save or a clear', async () => {
+    const userId = nextUser();
+    const key = await makeKey();
+
+    await withIndexedDB(undefined, async () => {
+      await expect(
+        saveBreachResults(userId, key, [{ id: 'a', v: 'v1', breach: 3 }], 0, 1),
+      ).resolves.toBeUndefined();
+      await expect(loadHealthResults(userId, key)).resolves.toBeNull();
+      await expect(clearHealthResults(userId)).resolves.toBeUndefined();
+    });
+
+    // Nothing was kept anywhere for a later, working database to serve.
+    await expect(loadHealthResults(userId, key)).resolves.toBeNull();
   });
 });
 

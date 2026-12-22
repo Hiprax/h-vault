@@ -59,7 +59,6 @@ vi.mock('../../src/services/api/client', () => ({
   api: { post: vi.fn(), get: vi.fn(), put: vi.fn(), delete: vi.fn() },
   performTokenRefresh: vi.fn(),
   clearCsrfToken: vi.fn(),
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../../src/services/crypto/cryptoService', () => ({

@@ -149,6 +149,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { FULL_BACKUP_MAGIC } from '../src/services/backup/fullBackupMagic';
 import type { DocumentRestoreReport } from '../src/services/backup/restoreFullBackupDocuments';
 import { OTHER_VAULT_KEY, held, switchAccount } from './support/restoringSession';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -330,7 +331,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   docsConfig.current = { enabled: true };
   useAuthStore.setState({
-    accessToken: 'test-token',
+    accessToken: accessTokenFor('u1'),
     user: { userId: 'u1', email: 'test@example.com' },
     isAuthenticated: true,
     isLocked: false,
@@ -1363,7 +1364,7 @@ describe('restoring a full backup through the same form', () => {
       await renderBackup();
       await startRestore(fullBackupFile());
       await act(async () => {
-        useAuthStore.setState({ accessToken: 'refreshed-token' });
+        useAuthStore.setState({ accessToken: accessTokenFor('u1', 2) });
       });
       await settle(() => seal.resolve(RESEALED));
 

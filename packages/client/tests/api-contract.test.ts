@@ -47,6 +47,7 @@ vi.mock('../src/services/api/client', () => ({
   clearCsrfToken: vi.fn(),
 }));
 
+import { sessionEpoch } from '../src/lib/sessionEpoch';
 import * as authApi from '../src/services/api/authApi';
 import * as userApi from '../src/services/api/userApi';
 import * as vaultApi from '../src/services/api/vaultApi';
@@ -189,6 +190,10 @@ describe('authApi wire contract', () => {
     expectCall(mockPost, 'POST', '/auth/invitations', payload);
   });
 
+  // A sign-in belongs to the session it was asked for in, and its 401 is an answer about
+  // the password, never a reason to refresh.
+  const signInConfig = () => ({ _hvEpoch: sessionEpoch(), _skipAuthRefresh: true });
+
   it('POSTs login to /auth/login carrying deviceInfo when supplied', async () => {
     const payload = {
       email: 'user@example.com',
@@ -196,7 +201,7 @@ describe('authApi wire contract', () => {
       deviceInfo: { userAgent: 'ua', fingerprint: 'fp' },
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload);
+    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
   });
 
   it('POSTs login carrying rememberMe when supplied', async () => {
@@ -206,13 +211,13 @@ describe('authApi wire contract', () => {
       rememberMe: true,
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload);
+    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
   });
 
   it('POSTs the 2FA step to /auth/login/2fa (not /auth/2fa)', async () => {
     const payload = { tempToken: 'temp', code: '123456' };
     await authApi.login2faApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login/2fa', payload);
+    expectCall(mockPost, 'POST', '/auth/login/2fa', payload, signInConfig());
   });
 
   it('POSTs verify-email / forgot-password / reset-password / unlock-account to their own routes', async () => {
@@ -282,19 +287,24 @@ describe('authApi wire contract', () => {
     await expect(authApi.refreshTokenApi()).rejects.toBe(failure);
   });
 
-  // logoutApi/lockApi take a per-call timeout because the shared Axios instance
-  // deliberately has NO global timeout (that would abort the legitimately-long
-  // 30 MB backup-restore / rotation requests). Both arms of that conditional
-  // are real: omit the arg and no timeout may be forced onto the request.
-  it('attaches a per-call timeout to logout only when one is given', async () => {
-    await authApi.logoutApi(5000);
-    expectCall(mockPost, 'POST', '/auth/logout', undefined, { timeout: 5000 });
-
-    mockPost.mockClear();
-    await authApi.logoutApi();
-    expectCall(mockPost, 'POST', '/auth/logout', undefined, {});
+  // Both are bounded per call because the shared Axios instance deliberately has NO
+  // global timeout (that would abort the legitimately-long 30 MB backup-restore /
+  // rotation requests). A sign-out's bound covers more than its one request, so it is a
+  // signal; and it names the session it ends, or it could end the next one.
+  it('binds logout to its session and to its caller’s deadline', async () => {
+    const { signal } = new AbortController();
+    await authApi.logoutApi({ epoch: 7, signal, lockBy: new AbortController().signal });
+    expectCall(mockPost, 'POST', '/auth/logout', undefined, {
+      _hvEpoch: 7,
+      _hvWaitUntil: signal,
+      _skipAuthRefresh: true,
+      signal,
+    });
+    expect(mockPost.mock.calls[0]?.[2]).toHaveProperty('signal', signal);
   });
 
+  // Both arms of that conditional are real: omit the arg and no timeout may be forced
+  // onto the request.
   it('attaches a per-call timeout to lock only when one is given', async () => {
     await authApi.lockApi(5000);
     expectCall(mockPost, 'POST', '/auth/lock', undefined, { timeout: 5000 });

@@ -143,6 +143,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures / helpers
@@ -375,7 +376,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     vi.clearAllMocks();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -2187,7 +2188,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('goes on when only the access token was refreshed meanwhile', async () => {
       const seal = await holdAtReencryption();
       await act(async () => {
-        useAuthStore.setState({ accessToken: 'refreshed-token' });
+        useAuthStore.setState({ accessToken: accessTokenFor('u1', 2) });
       });
       await settle(() => seal.resolve(RESEALED));
 
@@ -3049,7 +3050,7 @@ describe('BackupSettingsPage — every control has an accessible name', () => {
     vi.clearAllMocks();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,

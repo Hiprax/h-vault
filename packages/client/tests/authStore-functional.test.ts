@@ -96,6 +96,9 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 
 vi.mock('../src/services/api/client', () => ({
   clearCsrfToken: vi.fn(),
+  // A sign-out with no usable token asks for one first. Here the server cannot be reached;
+  // what follows from each answer is in `api-session-ownership.test.ts`.
+  performTokenRefresh: () => Promise.reject(new Error('Network Error')),
 }));
 
 // The documents store is a COLLABORATOR here, not the unit under test: what
@@ -175,6 +178,7 @@ import {
   __resetClipboardGuardForTests,
   getClipboardGuardState,
 } from '../src/services/clipboard/clipboardService.js';
+import { accessTokenFor } from './support/accessTokens.js';
 import { HeldClipboard, startUnsettledCopy, UNSETTLED_COPIES } from './heldClipboard.js';
 
 // ---------------------------------------------------------------------------
@@ -1754,20 +1758,32 @@ describe('Phase 5.2 — lock/logout secure state before the network call', () =>
     expect(useAuthStore.getState().isLocked).toBe(true);
   });
 
-  it('logout() passes a bounded per-call timeout to logoutApi', async () => {
-    useAuthStore.setState({
-      accessToken: 'access-token',
-      isAuthenticated: true,
-      isLocked: false,
-      vaultKey: {} as CryptoKey,
-      mek: {} as CryptoKey,
-    });
+  it('logout() waits five seconds for logoutApi and no longer', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(logoutApi).mockReturnValue(new Promise<never>(() => {}) as never);
+      useAuthStore.setState({
+        accessToken: accessTokenFor('user-1'),
+        isAuthenticated: true,
+        isLocked: false,
+        vaultKey: {} as CryptoKey,
+        mek: {} as CryptoKey,
+      });
 
-    await useAuthStore.getState().logout();
+      const signingOut = useAuthStore.getState().logout();
+      const { signal } = vi.mocked(logoutApi).mock.calls[0]![0];
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(signal.aborted).toBe(false);
+      expect(useAuthStore.getState().isAuthenticated).toBe(true);
 
-    expect(logoutApi).toHaveBeenCalledWith(5000);
-    expect(useAuthStore.getState().accessToken).toBeNull();
-    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await signingOut;
+      expect(signal.aborted).toBe(true);
+      expect(useAuthStore.getState()).toMatchObject({ accessToken: null, isAuthenticated: false });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('logout() still clears state when logoutApi rejects (timeout/abort)', async () => {

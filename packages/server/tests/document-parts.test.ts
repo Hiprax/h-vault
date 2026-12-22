@@ -65,6 +65,7 @@ vi.mock('../src/services/storage/index.js', async (importOriginal) => {
 import app from '../src/app.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
 import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
+import { createModuleLogger } from '../src/utils/logger.js';
 import { Document } from '../src/models/Document.js';
 import { JobLock } from '../src/models/JobLock.js';
 import { acquireJobLock, releaseJobLock } from '../src/utils/jobLock.js';
@@ -774,6 +775,8 @@ describe('a single-segment part whose staging row disappears while its bytes are
     await DocumentUpload.deleteOne({ _id: seeded.id });
     const remove = vi.spyOn(storageRef.current!, 'deleteObject');
     const lock = vi.spyOn(JobLock, 'findOneAndUpdate');
+    // Cached by module name, so this is the controller's own logger.
+    const failures = vi.spyOn(createModuleLogger('document-controller'), 'error');
 
     expectGone(await part.finish());
 
@@ -781,6 +784,8 @@ describe('a single-segment part whose staging row disappears while its bytes are
     expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
     // Taking it would answer a completion being retried right now with a conflict.
     expect(lock).not.toHaveBeenCalled();
+    // Having no proof is an answer, not a fault to report to the operator.
+    expect(failures).not.toHaveBeenCalled();
   });
 
   it('keeps the bytes of a completion that failed while its insert was still running', async () => {
@@ -851,6 +856,24 @@ describe('a single-segment part whose staging row disappears while its bytes are
       expiresAt: new Date(Date.now() + 60 * 60 * 1000),
       ...Object.fromEntries(Object.entries(wrong).map(([field, value]) => [field, value()])),
     });
+
+    expectGone(await part.finish());
+
+    expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+  });
+
+  it('no longer takes a proof at the very instant it expires', async () => {
+    const seeded = await seedSingle();
+    const part = await holdPart(seeded);
+    await DocumentUpload.deleteOne({ _id: seeded.id });
+    const instant = Date.now();
+    await DocumentUploadAbort.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(seeded.id),
+      userId: new mongoose.Types.ObjectId(user.id),
+      objectKey: seeded.objectKey,
+      expiresAt: new Date(instant),
+    });
+    vi.spyOn(Date, 'now').mockReturnValue(instant);
 
     expectGone(await part.finish());
 

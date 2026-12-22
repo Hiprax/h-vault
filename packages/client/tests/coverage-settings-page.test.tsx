@@ -406,6 +406,7 @@ import {
 } from '../src/services/api/vaultApi';
 import { DOCUMENT_PAGE_SIZE, MAX_DOCUMENT_PAGES } from '../src/services/api/documentsApi';
 import { settleImportFlow } from './support/settleImport';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Typed handles on the mocks
@@ -803,7 +804,7 @@ describe('SettingsPage — error paths and branches', () => {
     setProfile();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,

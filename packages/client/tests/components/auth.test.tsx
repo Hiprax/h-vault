@@ -50,9 +50,6 @@ vi.mock('../../src/services/api/client', () => ({
   // has become — `api.post` here only ever sees `/auth/verify-unlock`.
   performTokenRefresh: vi.fn(),
   clearCsrfToken: vi.fn(),
-  // Matches the real fallback: with no Web Locks API (jsdom) the refresh runs
-  // directly. Cross-tab serialization is covered by `refresh-multitab.test.ts`.
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../../src/services/crypto/cryptoService', () => ({

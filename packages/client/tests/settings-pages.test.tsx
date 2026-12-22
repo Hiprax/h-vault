@@ -345,6 +345,7 @@ import { useUIStore } from '../src/stores/uiStore';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { clearSettingsCache } from '../src/hooks/useUserSettings';
 import { settleImportFlow } from './support/settleImport';
+import { accessTokenFor } from './support/accessTokens.js';
 
 /** Resets every cryptoService stub and re-arms its default (see `cryptoServiceDefaults`). */
 function resetCryptoServiceStub(): void {
@@ -469,7 +470,7 @@ describe('SettingsPage', () => {
     });
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -2716,7 +2717,7 @@ describe('BackupSettingsPage', () => {
     resetCryptoServiceStub();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,

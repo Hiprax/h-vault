@@ -12,14 +12,19 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { encryptedStorage } from './encryptedStorage.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import { registerApi, loginApi, login2faApi, logoutApi, lockApi } from '../services/api/authApi.js';
-import { clearCsrfToken } from '../services/api/client.js';
+import { clearCsrfToken, performTokenRefresh } from '../services/api/client.js';
 import { deriveUserHash, offlineCache } from '../services/offlineCache.js';
 import { clearHealthResults } from '../services/health/healthResultsDb.js';
 import { clearSettingsCache } from '../hooks/useUserSettings.js';
 import { eraseCopiedSecretNow } from '../services/clipboard/clipboardService.js';
 import { endScanSession } from '../services/totpImport/heldSecrets.js';
 import { logger } from '../lib/logger.js';
-import { decodeJwtPayload } from '../lib/accessToken.js';
+import {
+  ACCESS_TOKEN_FRESHNESS_MARGIN_MS,
+  decodeJwtPayload,
+  isAccessTokenUsable,
+} from '../lib/accessToken.js';
+import { beforeAbort } from '../lib/beforeAbort.js';
 import { advanceSessionEpoch, sessionEpoch } from '../lib/sessionEpoch.js';
 import { useVaultStore } from './vaultStore.js';
 import { useUIStore, type SignedOutReason } from './uiStore.js';
@@ -36,13 +41,20 @@ import {
 import { getDeviceFingerprint } from '../utils/deviceFingerprint.js';
 
 /**
- * Bounded per-call timeout (ms) for the best-effort lock/logout network calls.
+ * How long the best-effort lock/logout network calls may take (ms): the one request of a
+ * lock, and everything a sign-out asks the server together.
  * These requests must never block local session teardown indefinitely on a
- * stalled/black-holed connection. A per-call timeout is used deliberately
+ * stalled/black-holed connection. A per-call bound is used deliberately
  * instead of a global Axios timeout, which would risk aborting the
  * legitimately-long backup-restore / vault-key-rotation requests.
  */
 const LOCK_LOGOUT_TIMEOUT_MS = 5000;
+
+/**
+ * How far into a sign-out (ms) it still waits for something better than what it holds. The
+ * rest of {@link LOCK_LOGOUT_TIMEOUT_MS} is for the request that ends the session.
+ */
+const LOGOUT_PATIENCE_MS = 3000;
 
 /**
  * localStorage key for the cold-start "remember me" hint. It is a bare marker
@@ -160,8 +172,11 @@ interface AuthState {
     liveVaultKey?: VerifyUnlockResult,
   ) => Promise<void>;
   lock: (reason?: LockReason) => Promise<void>;
-  /** The person, or a dead session, ends it: tells the server and this account's tabs. */
-  logout: () => Promise<void>;
+  /**
+   * The person, or a dead session, ends it: tells the server and this account's tabs.
+   * `sessionGone`: the server has just refused to refresh it, so it is not asked again.
+   */
+  logout: (options?: { sessionGone?: boolean }) => Promise<void>;
   /**
    * End the session in THIS tab, and nothing else: no sign-out request, no word of it to
    * the other tabs, and the remember-me marker left alone. For a session that is over already or
@@ -349,14 +364,68 @@ interface SignOut {
 
 let signingOut: SignOut | null = null;
 
+/**
+ * Have the server end the session. Never throws, and settles within
+ * {@link LOCK_LOGOUT_TIMEOUT_MS}: the person asked to be signed out, and is.
+ *
+ * The request needs an access token, which is never stored and lasts minutes, so after a
+ * reload or a pause there is none to send, and the session would outlive the sign-out by
+ * days. A new one is asked for first. A session with no known account is not refreshed:
+ * the token could be anyone's, and it would be that person who is signed out.
+ */
+async function revokeSession(epoch: number, sessionGone: boolean): Promise<void> {
+  const deadline = new AbortController();
+  const patience = new AbortController();
+  const timers = [
+    setTimeout(() => {
+      deadline.abort();
+    }, LOCK_LOGOUT_TIMEOUT_MS),
+    setTimeout(() => {
+      patience.abort();
+    }, LOGOUT_PATIENCE_MS),
+  ];
+
+  const ask = async (): Promise<void> => {
+    const { accessToken, user } = useAuthStore.getState();
+    if (user?.userId && !sessionGone && !isAccessTokenUsable(accessToken)) {
+      // One that outlasts this sign-out is still worth sending, so its renewal waits for
+      // its turn only while there is time for that. Once SENT it is waited for in any
+      // case: the server ends the session of the cookie it is sent, and until the answer
+      // that is the spent one.
+      const outlasts = isAccessTokenUsable(
+        accessToken,
+        Date.now() + LOCK_LOGOUT_TIMEOUT_MS - ACCESS_TOKEN_FRESHNESS_MARGIN_MS,
+      );
+      try {
+        await performTokenRefresh({ signal: outlasts ? patience.signal : deadline.signal });
+      } catch (err) {
+        logger.warn('Failed to renew the access token for a sign-out', err);
+      }
+    }
+    // Another tab can hold the lock for longer than there is time. Then this goes without
+    // it: a sign-out that was never sent would leave the session open.
+    if (useAuthStore.getState().accessToken) {
+      await logoutApi({ epoch, signal: deadline.signal, lockBy: patience.signal });
+    }
+  };
+
+  try {
+    await beforeAbort(deadline.signal, ask);
+  } catch (err) {
+    logger.warn('Failed to call logout API', err);
+  } finally {
+    timers.forEach(clearTimeout);
+  }
+}
+
 /** End the session everywhere it is known: this tab, the server, this account's tabs. */
-async function signOut(ending: SignOut): Promise<void> {
+async function signOut(ending: SignOut, sessionGone: boolean): Promise<void> {
   const state = useAuthStore.getState();
   const { accessToken, user, isAuthenticated } = state;
   const ownerId = sessionOwner(state);
   // The session ends when the person says so, not when the server answers: work
   // of this session that finishes during the request below must find it over.
-  advanceSessionEpoch();
+  const epoch = advanceSessionEpoch();
   // Before the request, although the rest of the teardown waits for it. This runs
   // inside the click that asked for the sign-out, which is the activation Firefox
   // and Safari require for a clipboard write, and a stalled connection must not
@@ -367,16 +436,8 @@ async function signOut(ending: SignOut): Promise<void> {
 
   // Call the server BEFORE clearing state so the Axios interceptor can still
   // read the access token from the store and send a valid Bearer header. This
-  // ensures the refresh token is revoked server-side. The bounded per-call
-  // timeout keeps a stalled connection from blocking the teardown indefinitely
-  // (the failure is caught and the teardown proceeds regardless).
-  if (accessToken) {
-    try {
-      await logoutApi(LOCK_LOGOUT_TIMEOUT_MS);
-    } catch (err) {
-      logger.warn('Failed to call logout API', err);
-    }
-  }
+  // ensures the refresh token is revoked server-side.
+  await revokeSession(epoch, sessionGone);
 
   // Still the session this sign-out began for? It can have been cleared during the
   // request (another tab signed out), and someone can have signed in since. Every
@@ -897,7 +958,7 @@ export const useAuthStore = create<AuthState>()(
       // -------------------------------------------------------------------
       // Logout (full cleanup)
       // -------------------------------------------------------------------
-      logout: (): Promise<void> => {
+      logout: ({ sessionGone = false } = {}): Promise<void> => {
         // Asked twice (a second click, a dead session noticed by two requests), it is one
         // sign-out. Each ends the session in this tab, which withdraws every request still
         // waiting to leave: two would withdraw each other's, and the server hear neither.
@@ -905,7 +966,7 @@ export const useAuthStore = create<AuthState>()(
         if (signingOut?.user === user) return signingOut.done;
         const ending: SignOut = { user, announced: false, done: Promise.resolve() };
         signingOut = ending;
-        ending.done = signOut(ending).finally(() => {
+        ending.done = signOut(ending, sessionGone).finally(() => {
           if (signingOut === ending) signingOut = null;
         });
         return ending.done;

@@ -63,6 +63,7 @@ import {
   setHeldVaultKeyClock,
   settleHeldVaultKeyChecks,
 } from '../src/stores/heldVaultKey';
+import { accessTokenFor } from './support/accessTokens.js';
 
 /** A real master key, without paying for PBKDF2. */
 async function freshMek(): Promise<CryptoKey> {
@@ -109,7 +110,7 @@ function unlockedSession(key: CryptoKey): void {
     isLocked: false,
     vaultKey: key,
     mek,
-    accessToken: null,
+    accessToken: accessTokenFor('user-1'),
     vaultKeyVersion: 3,
     lockReason: null,
   });

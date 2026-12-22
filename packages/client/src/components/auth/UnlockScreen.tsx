@@ -235,7 +235,7 @@ export function UnlockScreen() {
 
   /** The session is authoritatively over: tear down and explain why on /login. */
   const endSession = async () => {
-    await logout();
+    await logout({ sessionGone: true });
     // Carry the reason. Without this the user lands on a bare login form with no
     // idea why they were moved, which is exactly how a transient failure used to
     // present — indistinguishable from "your password is wrong".

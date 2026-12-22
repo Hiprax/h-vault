@@ -130,6 +130,7 @@ import {
 } from '../src/services/api/vaultApi';
 
 import type { DecryptedVaultItem, DecryptedFolder } from '../src/stores/vaultStore';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ==========================================================================
 // uiStore
@@ -565,7 +566,7 @@ describe('authStore', () => {
     it('should clear all state to defaults', async () => {
       // Set up a fully authenticated state
       useAuthStore.setState({
-        accessToken: 'some-token',
+        accessToken: accessTokenFor('u1'),
         user: { userId: 'u1', email: 'test@example.com' },
         isAuthenticated: true,
         isLocked: false,
@@ -645,7 +646,7 @@ describe('authStore', () => {
 
     it('should still clear state even if logoutApi throws', async () => {
       useAuthStore.setState({
-        accessToken: 'some-token',
+        accessToken: accessTokenFor('u1'),
         user: { userId: 'u1', email: 'test@example.com' },
         isAuthenticated: true,
       });
@@ -669,7 +670,7 @@ describe('authStore', () => {
       });
 
       useAuthStore.setState({
-        accessToken: 'some-token',
+        accessToken: accessTokenFor('u1'),
         user: { userId: 'u1', email: 'test@example.com' },
         isAuthenticated: true,
       });
@@ -678,7 +679,7 @@ describe('authStore', () => {
 
       // State should still have the token when logoutApi was called
       // so the Axios interceptor can attach the Bearer header
-      expect(stateWhenApiCalled!.accessToken).toBe('some-token');
+      expect(stateWhenApiCalled!.accessToken).toBe(accessTokenFor('u1'));
       expect(stateWhenApiCalled!.isAuthenticated).toBe(true);
 
       // After logout completes, state should be fully cleared

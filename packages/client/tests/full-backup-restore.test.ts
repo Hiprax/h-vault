@@ -1029,15 +1029,18 @@ describe('refusals, decided by where they came from', () => {
     expectAccounted(report);
   });
 
-  it('stops on any other refusal made before a request was sent', async () => {
-    const realStart = useDocumentsStore.getState().startUpload;
-    onTestFinished(() => useDocumentsStore.setState({ startUpload: realStart }));
+  it('stops on any other refusal made before a request was sent, with no transfer to cancel', async () => {
+    const { startUpload, cancelUpload } = useDocumentsStore.getState();
+    onTestFinished(() => useDocumentsStore.setState({ startUpload, cancelUpload }));
+    const cancelled = vi.fn<typeof cancelUpload>();
     useDocumentsStore.setState({
       startUpload: vi.fn().mockRejectedValue(new Error('Vault is locked')),
+      cancelUpload: cancelled,
     });
     const { report } = await restore({ backup: await backupOf([backupB, backupA]) });
     expect(report.stopped).toEqual({ stop: 'failed', message: 'Vault is locked' });
     expect(report.uploaded).toBe(0);
+    expect(cancelled).not.toHaveBeenCalled();
     expectAccounted(report);
   });
 
@@ -1537,6 +1540,24 @@ describe('the rest of the paths', () => {
     };
     const { report } = await restore({ signal: controller.signal });
     expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+    expectAccounted(report);
+  });
+
+  it('cancels no upload for a Stop that lands before it has started one', async () => {
+    const { cancelUpload } = useDocumentsStore.getState();
+    onTestFinished(() => useDocumentsStore.setState({ cancelUpload }));
+    const cancelled = vi.fn<typeof cancelUpload>();
+    useDocumentsStore.setState({ cancelUpload: cancelled });
+    const controller = new AbortController();
+    onRequest = (method, url) => {
+      if (method === 'GET' && url === '/documents/usage') controller.abort('stopped');
+    };
+
+    const { report } = await restore({ signal: controller.signal });
+
+    expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+    expect(uploadsStarted()).toBe(0);
+    expect(cancelled).not.toHaveBeenCalled();
     expectAccounted(report);
   });
 
