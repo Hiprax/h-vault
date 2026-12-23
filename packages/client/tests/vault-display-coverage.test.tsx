@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import React from 'react';
@@ -478,6 +479,11 @@ afterEach(() => {
 // ==========================================================================
 // 1 - VaultItemDetail
 // ==========================================================================
+
+loadBeforeTests(
+  () => import('../src/pages/GeneratorPage'),
+  () => import('../src/pages/VaultItemPage'),
+);
 
 describe('VaultItemDetail', () => {
   const onEdit = vi.fn();

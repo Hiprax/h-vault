@@ -15,7 +15,7 @@
  *    than resolving against an incomplete list.
  */
 import React from 'react';
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, cleanup, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { createHash } from 'node:crypto';
@@ -261,6 +261,7 @@ import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/resto
 import { settleImportFlow } from './support/settleImport';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -386,7 +387,7 @@ function lastImportBody() {
   };
 }
 
-beforeAll(loadSettingsLazyModules);
+loadBeforeTests(loadSettingsLazyModules, () => import('../src/pages/SettingsPage'));
 
 describe('SettingsPage import flow', () => {
   beforeEach(() => {

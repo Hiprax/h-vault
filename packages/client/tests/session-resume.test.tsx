@@ -106,6 +106,7 @@ vi.mock('../src/services/api/userApi', () => ({
 import { resumeSession, shouldAttemptResume } from '../src/services/auth/sessionResume';
 import { useAuthStore, REMEMBER_HINT_KEY } from '../src/stores/authStore';
 import { advanceSessionEpoch, sessionEpoch } from '../src/lib/sessionEpoch';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -528,6 +529,8 @@ vi.mock('../src/pages/VerifyEmailPage', () => pageStub('verify-email'));
 vi.mock('../src/pages/ResetPasswordPage', () => pageStub('reset-password'));
 vi.mock('../src/pages/UnlockAccountPage', () => pageStub('unlock-account'));
 vi.mock('../src/pages/NotFoundPage', () => pageStub('not-found'));
+
+loadBeforeTests(() => import('../src/App'));
 
 async function renderAppAt(path: string): Promise<void> {
   window.history.pushState({}, '', path);

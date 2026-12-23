@@ -7,9 +7,11 @@
  * and any other theme selectors work correctly.
  */
 
+import { isAxiosError } from 'axios';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { OfflineCacheErrorType } from '../services/offlineCache';
+import { sessionEpoch } from '../lib/sessionEpoch';
 import { staleVaultKeyVersion } from '../services/api/staleVaultKey';
 
 // ---------------------------------------------------------------------------
@@ -87,9 +89,10 @@ interface UIState {
    */
   unreadableEntriesNotice: boolean;
   /**
-   * Whether the first-run guide is on screen. The release notes wait while it is,
-   * so two modals never open on top of each other; they open once it closes.
-   * Not persisted: it describes what is on screen now.
+   * Whether the first-run guide is on screen, or its code is still being fetched. The
+   * release notes wait while it is, so two modals never open on top of each other; they
+   * open once it closes, or once it turns out that it cannot be fetched. Not persisted:
+   * it describes this page as it is now.
    */
   onboardingActive: boolean;
   /**
@@ -270,13 +273,25 @@ if (typeof window !== 'undefined') {
  * the vault key from the live wrapper `verify-unlock` answers with. (A session
  * whose READS fail for this reason locks itself to that end; `heldVaultKey.ts`.)
  *
- * Returns `true` when the rejection was this refusal, so a caller can tell it
- * apart from an ordinary failure without parsing the error twice.
+ * ## Whose refusal it is
+ *
+ * An answer can arrive after its session ended, and the number in it is then the
+ * PREVIOUS account's. Signing out has already cleared this notice, so recording it
+ * would put an undismissable "reload" over a session in which every save works.
+ * `_hvEpoch` is the session a request was made in; an error that names none is the
+ * current session's. A lock and an unlock are the same session: there the notice goes by
+ * itself once the unlock brings back the version it names.
+ *
+ * Returns `true` when the rejection was this refusal, recorded or not, so a caller can
+ * tell it apart from an ordinary failure without parsing the error twice.
  */
 export function noteStaleVaultKey(error: unknown): boolean {
   const version = staleVaultKeyVersion(error);
   if (version === null) return false;
-  useUIStore.getState().setStaleVaultKeyVersion(version);
+  const madeIn = isAxiosError(error) ? error.config?._hvEpoch : undefined;
+  if (madeIn === undefined || madeIn === sessionEpoch()) {
+    useUIStore.getState().setStaleVaultKeyVersion(version);
+  }
   return true;
 }
 

@@ -15,7 +15,7 @@
  *    invalidated
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
@@ -407,6 +407,7 @@ import {
 import { DOCUMENT_PAGE_SIZE, MAX_DOCUMENT_PAGES } from '../src/services/api/documentsApi';
 import { settleImportFlow } from './support/settleImport';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Typed handles on the mocks
@@ -790,7 +791,7 @@ function documentPage(rows: ReturnType<typeof documentRow>[], totalPages = 1) {
   return { data: { success: true, data: rows, pagination: { totalPages } } };
 }
 
-beforeAll(loadSettingsLazyModules);
+loadBeforeTests(loadSettingsLazyModules, () => import('../src/pages/SettingsPage'));
 
 describe('SettingsPage — error paths and branches', () => {
   beforeEach(() => {

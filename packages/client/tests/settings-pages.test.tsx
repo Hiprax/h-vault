@@ -20,7 +20,7 @@
  *  - Backup history display
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import React from 'react';
@@ -346,6 +346,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { clearSettingsCache } from '../src/hooks/useUserSettings';
 import { settleImportFlow } from './support/settleImport';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 /** Resets every cryptoService stub and re-arms its default (see `cryptoServiceDefaults`). */
 function resetCryptoServiceStub(): void {
@@ -453,7 +454,11 @@ function answerConfigWithoutDocuments(): void {
   );
 }
 
-beforeAll(loadSettingsLazyModules);
+loadBeforeTests(
+  loadSettingsLazyModules,
+  () => import('../src/pages/SettingsPage'),
+  () => import('../src/pages/BackupSettingsPage'),
+);
 
 describe('SettingsPage', () => {
   beforeEach(async () => {

@@ -12,6 +12,7 @@
  *   - the wrong file type or name offered in the dialog.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
   encryptedStorage: {
@@ -28,6 +29,8 @@ afterEach(() => {
   vi.resetModules();
   delete (window as unknown as Record<string, unknown>)['showSaveFilePicker'];
 });
+
+loadBeforeTests(() => import(JOB));
 
 describe('loadFullBackupJob', () => {
   it('loads the real full backup code', async () => {

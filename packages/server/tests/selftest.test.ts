@@ -16,9 +16,9 @@
  *     would report "this gate cannot fail" — pointing the reader at the wrong
  *     file entirely.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, onTestFinished } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,6 +138,9 @@ describe('the scanner cases attribute a failure to the planted defect alone', ()
 describe('the runner', () => {
   it('is a hard error, naming the task, when a registered gate has no defect case', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'hv-selftest-'));
+    onTestFinished(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
     mkdirSync(path.join(dir, '.testfortress'), { recursive: true });
     writeFileSync(
       path.join(dir, '.testfortress', 'verify.json'),

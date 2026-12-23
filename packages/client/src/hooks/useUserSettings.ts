@@ -113,6 +113,9 @@ const SETTINGS_INVALIDATION_KEY = '__hv_settings_invalidated';
 type SettingsListener = () => void;
 const settingsListeners = new Set<SettingsListener>();
 
+/** Told that {@link cachedSettings} has just been filled. */
+const answerListeners = new Set<() => void>();
+
 export function onSettingsInvalidated(listener: SettingsListener): () => void {
   settingsListeners.add(listener);
   return () => {
@@ -124,11 +127,38 @@ export function onSettingsInvalidated(listener: SettingsListener): () => void {
 // when switching accounts in the same browser session.
 let cachedSettings: UserSettings | null = null;
 let cachedForUserId: string | null = null;
-// In-flight request dedup: while a fetch is running, all consumers share the
-// same promise instead of each firing their own GET /profile. A single vault
+// Another tab has saved since: the values above are the last ones known, and are read
+// again. They are kept until then, because a read that fails must not put the DEFAULT
+// auto-lock time in place of the shorter one this account may have asked for.
+let outdated = false;
+// In-flight request dedup: while a fetch is running, all consumers wait for its
+// answer instead of each firing their own GET /profile. A single vault
 // item detail renders many CopyFields (and a TotpDisplay), each calling this
 // hook — without this guard they would all hit the API on a cold cache.
+//
+// It is also what makes an answer CURRENT: only the fetch on record may fill the
+// cache, so whatever resets this also discards the answer still on its way.
 let inFlight: Promise<void> | null = null;
+
+/** Discard the answer still on its way, and have every mounted consumer ask again. */
+function askAgain(): void {
+  inFlight = null;
+  for (const listener of settingsListeners) {
+    listener();
+  }
+}
+
+// Another tab changed the settings. ONE listener for the page rather than one per
+// consumer: each of those would discard the fetch the one before it had just started,
+// one request per consumer for a single change. It also hears a change made while this
+// tab is locked and no consumer is mounted, so the unlock reads the new values.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== SETTINGS_INVALIDATION_KEY) return;
+    outdated = true;
+    askAgain();
+  });
+}
 
 /**
  * Returns the user's settings. Fetches from the API on first call
@@ -157,132 +187,113 @@ export function useUserSettings(): UserSettings {
 
   const [settings, setSettings] = useState(cachedSettings ?? DEFAULT_SETTINGS);
 
-  // Listen for invalidation signals — same-tab and cross-tab.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    // Every answer reaches every mounted consumer, whichever of them asked: one whose
+    // own request failed would otherwise keep the old values, and `useAutoLock` with
+    // them, although a later request brought the account's.
+    const adopt = () => {
+      if (cachedSettings) setSettings(cachedSettings);
+    };
+    answerListeners.add(adopt);
 
-    let cancelled = false;
-
-    const refetch = () => {
+    // `askAgain()` has already dropped the in-flight fetch before notifying us, so the
+    // first consumer starts ONE new fetch and the rest share it. Without this
+    // subscription an ALREADY-MOUNTED consumer would keep rendering the old value: the
+    // cold-cache effect below does not re-run for it.
+    const unsubscribe = onSettingsInvalidated(() => {
       // Read the auth state live rather than closing over it: `clearSettingsCache()`
       // notifies its listeners synchronously, and `logout()` calls it after it has
       // already nulled the session — a stale closure would fire a doomed GET /profile.
       const { isAuthenticated: authed, isLocked: locked } = useAuthStore.getState();
-      if (!authed || locked) return;
-      void fetchSettings().then(() => {
-        if (!cancelled && cachedSettings) setSettings(cachedSettings);
-      });
-    };
-
-    // Same-tab invalidation. `clearSettingsCache()` (a SettingsPage save) has already
-    // dropped the module cache and the in-flight fetch before notifying us. Without
-    // this subscription an ALREADY-MOUNTED consumer would keep rendering the
-    // pre-save value: the cold-cache effect below does not re-run for it, and the
-    // originating tab never receives its own `storage` event.
-    const unsubscribe = onSettingsInvalidated(refetch);
-
-    // Cross-tab invalidation.
-    const handleStorage = (event: StorageEvent) => {
-      if (event.key !== SETTINGS_INVALIDATION_KEY) return;
-      cachedSettings = null;
-      // Drop any in-flight fetch so the re-fetch reflects the invalidation
-      // rather than deduping against a pre-invalidation request.
-      inFlight = null;
-      refetch();
-    };
-    window.addEventListener('storage', handleStorage);
+      if (authed && !locked) fetchSettings();
+    });
 
     return () => {
-      cancelled = true;
+      answerListeners.delete(adopt);
       unsubscribe();
-      window.removeEventListener('storage', handleStorage);
     };
   }, []);
 
   useEffect(() => {
-    if (!isAuthenticated || isLocked || cachedSettings) return;
-
-    let cancelled = false;
-    void fetchSettings().then(() => {
-      if (!cancelled && cachedSettings) setSettings(cachedSettings);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isAuthenticated, isLocked]);
+    if (!isAuthenticated || isLocked) return;
+    // The answer to another component's request can land after this one rendered and
+    // before it could listen.
+    if (cachedSettings) setSettings(cachedSettings);
+    if (!cachedSettings || outdated) fetchSettings();
+    // `userId` because the reset above has discarded the previous id's fetch.
+  }, [isAuthenticated, isLocked, userId]);
 
   return settings;
+}
+
+/** The account's settings as the server has them now, or `null` when it did not say. */
+async function readSettings(): Promise<UserSettings | null> {
+  try {
+    const res = await getProfileApi();
+    const result = res.data;
+    if (!result.success) return null;
+    const settings = result.data.settings;
+    // Clamped, not merely read. These values arm REAL timers — the auto-lock
+    // deadline and the clipboard erase — and they arrive over the wire, so a
+    // malformed or hostile one must not be armed verbatim. `clampMinutes`
+    // rejects NaN and out-of-range values by falling back to the shared
+    // default, matching the bounds `updateSettingsSchema` enforces on write.
+    // (Absent fields are already filled in server-side, in `getProfile`'s
+    // `withSettingsDefaults`, so the declared types are honest here.)
+    return {
+      autoLockTimeout: clampMinutes(settings.autoLockTimeout, DEFAULT_SETTINGS.autoLockTimeout),
+      lockOnHidden: settings.lockOnHidden,
+      lockOnHiddenDelay: clampMinutes(
+        settings.lockOnHiddenDelay,
+        DEFAULT_SETTINGS.lockOnHiddenDelay,
+      ),
+      clipboardClearTimeout: settings.clipboardClearTimeout,
+      theme: settings.theme,
+      defaultPasswordOptions: clampGenOptions(settings.defaultPasswordOptions),
+    };
+  } catch {
+    // Every consumer keeps what it has.
+    return null;
+  }
 }
 
 /**
  * Fetch settings from the API and populate the module-level cache.
  *
- * In-flight dedup: if a fetch is already running, the existing promise is
- * returned so concurrent first-mount consumers (e.g. the many CopyFields in a
- * vault item detail) share a single GET /profile instead of each issuing their
- * own. Callers read {@link cachedSettings} once the returned promise resolves.
+ * In-flight dedup: if a fetch is already running, no other is started, so
+ * concurrent first-mount consumers (e.g. the many CopyFields in a vault item
+ * detail) share a single GET /profile instead of each issuing their own. The
+ * answer is handed to every mounted consumer.
+ *
+ * An answer counts only while its fetch is still the one on record. A sign-out, an
+ * account switch or a save has replaced that record by then, and the answer belongs to
+ * the previous account, or to the time before the save.
  */
-async function fetchSettings(): Promise<void> {
-  if (inFlight) return inFlight;
+function fetchSettings(): void {
+  if (inFlight) return;
 
-  const pending = (async () => {
-    try {
-      const res = await getProfileApi();
-      const result = res.data;
-      if (result.success) {
-        const settings = result.data.settings;
-        // Clamped, not merely read. These values arm REAL timers — the auto-lock
-        // deadline and the clipboard erase — and they arrive over the wire, so a
-        // malformed or hostile one must not be armed verbatim. `clampMinutes`
-        // rejects NaN and out-of-range values by falling back to the shared
-        // default, matching the bounds `updateSettingsSchema` enforces on write.
-        // (Absent fields are already filled in server-side, in `getProfile`'s
-        // `withSettingsDefaults`, so the declared types are honest here.)
-        const s: UserSettings = {
-          autoLockTimeout: clampMinutes(settings.autoLockTimeout, DEFAULT_SETTINGS.autoLockTimeout),
-          lockOnHidden: settings.lockOnHidden,
-          lockOnHiddenDelay: clampMinutes(
-            settings.lockOnHiddenDelay,
-            DEFAULT_SETTINGS.lockOnHiddenDelay,
-          ),
-          clipboardClearTimeout: settings.clipboardClearTimeout,
-          theme: settings.theme,
-          defaultPasswordOptions: clampGenOptions(settings.defaultPasswordOptions),
-        };
-        cachedSettings = s;
-      }
-    } catch {
-      // Keep defaults
-    }
-  })();
-
+  const pending: Promise<void> = readSettings().then((settings) => {
+    if (inFlight !== pending) return;
+    inFlight = null;
+    if (settings === null) return;
+    cachedSettings = settings;
+    outdated = false;
+    for (const adopt of answerListeners) adopt();
+  });
   inFlight = pending;
-  try {
-    await pending;
-  } finally {
-    // Only clear the shared pointer if it still refers to this fetch — a
-    // concurrent invalidation / user switch may have reset it and started a
-    // newer fetch that must not be clobbered.
-    if (inFlight === pending) inFlight = null;
-  }
 }
 
 /**
- * Clear the cached settings and broadcast to other tabs so they
- * re-fetch on their next render cycle (similar to CSRF invalidation).
+ * Clear the cached settings and broadcast to other tabs so they re-fetch as
+ * soon as they hear of it, or once unlocked (similar to CSRF invalidation).
  */
 export function clearSettingsCache() {
-  cachedSettings = null;
-  // Drop any in-flight fetch so the next consumer starts a fresh request
-  // rather than awaiting (and caching) pre-invalidation data.
-  inFlight = null;
   try {
     localStorage.setItem(SETTINGS_INVALIDATION_KEY, Date.now().toString());
   } catch {
     // localStorage may be unavailable — ignore
   }
-  // Notify same-tab listeners
-  for (const listener of settingsListeners) {
-    listener();
-  }
+  // This tab never receives its own `storage` event.
+  cachedSettings = null;
+  askAgain();
 }

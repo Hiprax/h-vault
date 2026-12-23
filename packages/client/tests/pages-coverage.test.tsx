@@ -16,6 +16,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import React from 'react';
@@ -494,6 +495,13 @@ afterEach(() => {
 // ==========================================================================
 // 2 - ForgotPasswordPage
 // ==========================================================================
+
+loadBeforeTests(
+  () => import('../src/pages/AuditLogPage'),
+  () => import('../src/pages/SessionsPage'),
+  () => import('../src/pages/VaultHealthPage'),
+  () => import('../src/pages/VaultPage'),
+);
 
 describe('ForgotPasswordPage', () => {
   it('renders the form with email input and submit button', () => {

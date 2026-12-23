@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { ACCOUNT_LOCKED_MESSAGE } from '../src/services/auth/sessionFailure';
@@ -8,6 +8,7 @@ import { sessionEpoch } from '../src/lib/sessionEpoch';
 import { useAuthStore } from '../src/stores/authStore';
 import { api, performTokenRefresh } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { installTestClock, uninstallTestClock } from './clock';
 
 /**
  * Build a real `AxiosError` carrying `status`, so the component's failure
@@ -98,6 +99,10 @@ describe('unlock rate limiting — client-side lockout (real component)', () => 
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // The countdown is read off the clock: on a running one, "(2s)" stays on the
+    // button for a single second, which a busy machine can spend before the first
+    // look at it. Standing still, it also makes the deadline an exact number.
+    installTestClock();
 
     vi.mocked(useAuthStore).mockImplementation((selector?: (state: AuthState) => unknown) => {
       // Only the three members UnlockScreen reads are stubbed.
@@ -125,6 +130,8 @@ describe('unlock rate limiting — client-side lockout (real component)', () => 
     mockUnlock.mockResolvedValue(undefined);
   });
 
+  afterEach(uninstallTestClock);
+
   /**
    * Submit one failed unlock: the token refresh succeeds so verify-unlock is
    * reached, then verify-unlock rejects with a genuine 401 (wrong master
@@ -151,29 +158,17 @@ describe('unlock rate limiting — client-side lockout (real component)', () => 
       </MemoryRouter>,
     );
 
-    // Bracket the instant the component computes `until` (Date.now() + 2000
-    // inside applyLockout, which runs asynchronously after the click). Asserting
-    // against these captured bounds — rather than a fresh Date.now() read at
-    // assertion time — makes the check robust to however long the async unlock
-    // flow and re-render take under load, instead of silently budgeting a fixed
-    // slack that a slow CI run can blow (a real wall-clock-timing flake).
-    const before = Date.now();
     submitFailedUnlock();
 
+    await waitFor(() => {
+      expect(localStorage.getItem('__hv_unlock_lockout_until')).toBe(String(Date.now() + 2000));
+    });
+    expect(localStorage.getItem('__hv_unlock_failed_attempts')).toBe('5');
     // The submit button reflects the real cooldown and is disabled.
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /locked \(2s\)/i })).toBeInTheDocument();
+      expect(document.body).toHaveTextContent(/locked \(2s\)/i);
     });
-    const after = Date.now();
-
-    expect(localStorage.getItem('__hv_unlock_failed_attempts')).toBe('5');
     expect(screen.getByRole('button', { name: /locked \(2s\)/i })).toBeDisabled();
-    expect(localStorage.getItem('__hv_unlock_lockout_until')).not.toBeNull();
-
-    // 2s lockout: `until` = T + 2000 for some T in [before, after].
-    const until = Number(localStorage.getItem('__hv_unlock_lockout_until'));
-    expect(until).toBeGreaterThanOrEqual(before + 2000);
-    expect(until).toBeLessThanOrEqual(after + 2000);
   });
 
   it('caps the cooldown at 600s for a high failure count', async () => {
@@ -186,26 +181,16 @@ describe('unlock rate limiting — client-side lockout (real component)', () => 
       </MemoryRouter>,
     );
 
-    // Bracket the instant the component computes `until` (Date.now() + 600_000
-    // inside applyLockout). Asserting against these captured bounds — not a
-    // fresh Date.now() at assertion time — is what keeps this deterministic:
-    // the previous `until > Date.now() + 599_000` left only ~1s of budget for
-    // the async unlock flow + re-render, which a loaded CI run exceeded, turning
-    // a correct cap into a spurious failure.
-    const before = Date.now();
     submitFailedUnlock();
 
+    // Capped at exactly 600s, not the uncapped 1024s.
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /locked \(600s\)/i })).toBeInTheDocument();
+      expect(localStorage.getItem('__hv_unlock_lockout_until')).toBe(String(Date.now() + 600_000));
     });
-    const after = Date.now();
-
-    // Capped at exactly 600s: `until` = T + 600_000 for some T in [before, after].
-    // A larger cooldown (e.g. the uncapped 1024s) would exceed after+600_000; a
-    // smaller one would fall below before+600_000.
-    const until = Number(localStorage.getItem('__hv_unlock_lockout_until'));
-    expect(until).toBeGreaterThanOrEqual(before + 600_000);
-    expect(until).toBeLessThanOrEqual(after + 600_000);
+    await waitFor(() => {
+      expect(document.body).toHaveTextContent(/locked \(600s\)/i);
+    });
+    expect(screen.getByRole('button', { name: /locked \(600s\)/i })).toBeDisabled();
   });
 
   it('does not lock out below the threshold (shows attempts-remaining instead)', async () => {

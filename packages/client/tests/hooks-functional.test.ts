@@ -9,6 +9,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { createElement, useLayoutEffect } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderHook, act, waitFor } from '@testing-library/react';
 
 // ---------------------------------------------------------------------------
@@ -1467,6 +1469,64 @@ describe('useUserSettings', () => {
     expect(result.current).toEqual(DEFAULT_SETTINGS);
   });
 
+  it('asks again with the next component after a read that failed, for the ones before it too', async () => {
+    const stored = { autoLockTimeout: 10, clipboardClearTimeout: 45, theme: 'light' };
+    vi.mocked(getProfileApi)
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValueOnce({
+        data: { success: true, data: { settings: withNewDefaults(stored) } },
+      } as never);
+    useAuthStore.setState({ isAuthenticated: true, isLocked: false });
+    const first = renderHook(() => useUserSettings());
+    await act(() => Promise.resolve());
+    expect(first.result.current).toEqual(DEFAULT_SETTINGS);
+
+    const second = renderHook(() => useUserSettings());
+
+    await waitFor(() => {
+      expect(second.result.current).toEqual(withNewDefaults(stored));
+    });
+    expect(first.result.current).toEqual(withNewDefaults(stored));
+    expect(getProfileApi).toHaveBeenCalledTimes(2);
+  });
+
+  it('is given an answer that lands between its render and its first effect', async () => {
+    const stored = { autoLockTimeout: 10, clipboardClearTimeout: 45, theme: 'light' };
+    const answer = Promise.withResolvers<unknown>();
+    vi.mocked(getProfileApi).mockReturnValue(answer.promise as never);
+    useAuthStore.setState({ isAuthenticated: true, isLocked: false });
+    // Another component has asked, and is gone when the answer comes.
+    renderHook(() => useUserSettings()).unmount();
+    const shown: unknown[] = [];
+    const root = createRoot(document.createElement('div'));
+    const Late = (): null => {
+      shown.push(useUserSettings());
+      useLayoutEffect(() => {
+        answer.resolve({ data: { success: true, data: { settings: withNewDefaults(stored) } } });
+        // Longer than React's time slice, so it lets the answer in before the effects.
+        const until = performance.now() + 20;
+        while (performance.now() < until);
+      }, []);
+      return null;
+    };
+
+    // `act` would run the render and its effects in one go, and leave no such gap.
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', false);
+    try {
+      root.render(createElement(Late));
+      await vi.waitFor(() => {
+        expect(shown.at(-1)).toEqual(withNewDefaults(stored));
+      });
+      expect(shown[0]).toEqual(DEFAULT_SETTINGS);
+      expect(getProfileApi).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+      act(() => {
+        root.unmount();
+      });
+    }
+  });
+
   it('onSettingsInvalidated should call listeners when clearSettingsCache is called', () => {
     const listener = vi.fn();
     const unsubscribe = onSettingsInvalidated(listener);
@@ -1611,5 +1671,181 @@ describe('useUserSettings', () => {
     });
     // The invalidation drops the in-flight pointer so exactly one re-fetch runs.
     expect(vi.mocked(getProfileApi).mock.calls.length).toBe(callsAfterInit + 1);
+  });
+
+  describe('settings asked for again before the last answer came', () => {
+    const ALICES = { autoLockTimeout: 60, clipboardClearTimeout: 300, theme: 'dark' };
+    const BOBS = { autoLockTimeout: 5, clipboardClearTimeout: 10, theme: 'light' };
+
+    /** Every GET /profile, in the order they were sent, each answered by the test. */
+    function holdProfiles(): ((settings: Record<string, unknown>) => Promise<void>)[] {
+      const answers: ((settings: Record<string, unknown>) => Promise<void>)[] = [];
+      vi.mocked(getProfileApi).mockImplementation((() => {
+        const answer = Promise.withResolvers<unknown>();
+        answers.push(async (settings) => {
+          await act(async () => {
+            answer.resolve({
+              data: { success: true, data: { settings: withNewDefaults(settings) } },
+            });
+            await answer.promise;
+          });
+        });
+        return answer.promise;
+      }) as never);
+      return answers;
+    }
+
+    const signedInAs = (userId: string): void => {
+      useAuthStore.setState({
+        isAuthenticated: true,
+        isLocked: false,
+        user: { userId, email: `${userId}@example.com` },
+      });
+    };
+
+    /** The one `storage` event a save in another tab causes here. */
+    const savedInAnotherTab = (): void => {
+      window.dispatchEvent(new StorageEvent('storage', { key: '__hv_settings_invalidated' }));
+    };
+
+    /** What a component mounted now is given, before any request of its own is answered. */
+    function shownToNewcomer(): unknown {
+      const { result, unmount } = renderHook(() => useUserSettings());
+      const shown = result.current;
+      unmount();
+      return shown;
+    }
+
+    /** Alice's request is out when she signs out, and Bob signs in and sends his own. */
+    async function overtakenByBob() {
+      const answers = holdProfiles();
+      signedInAs('u-alice');
+      const { result } = renderHook(() => useUserSettings());
+      expect(answers).toHaveLength(1);
+      act(() => {
+        // The order of a real sign-out: the session first, then the cache.
+        useAuthStore.setState({ isAuthenticated: false, user: null });
+        clearSettingsCache();
+      });
+      act(() => {
+        signedInAs('u-bob');
+      });
+      expect(answers).toHaveLength(2);
+      return { result, answerAlice: answers[0]!, answerBob: answers[1]! };
+    }
+
+    it('a late answer never replaces the settings of the account signed in since', async () => {
+      const { result, answerAlice, answerBob } = await overtakenByBob();
+      await answerBob(BOBS);
+
+      await answerAlice(ALICES);
+
+      expect(result.current).toEqual(withNewDefaults(BOBS));
+      expect(shownToNewcomer()).toEqual(withNewDefaults(BOBS));
+      expect(getProfileApi).toHaveBeenCalledTimes(2);
+    });
+
+    it('a late answer is not shown to that account while its own request is still out', async () => {
+      const { result, answerAlice, answerBob } = await overtakenByBob();
+
+      await answerAlice(ALICES);
+
+      expect(result.current).toEqual(DEFAULT_SETTINGS);
+      expect(shownToNewcomer()).toEqual(DEFAULT_SETTINGS);
+      await answerBob(BOBS);
+      expect(result.current).toEqual(withNewDefaults(BOBS));
+      // The late answer did not make Bob's own request look finished: nobody asked twice.
+      expect(getProfileApi).toHaveBeenCalledTimes(2);
+    });
+
+    it('asks again for an account whose id arrives while the request is out', async () => {
+      const answers = holdProfiles();
+      useAuthStore.setState({ isAuthenticated: true, isLocked: false, user: null });
+      const { result } = renderHook(() => useUserSettings());
+      expect(answers).toHaveLength(1);
+
+      act(() => {
+        signedInAs('u-bob');
+      });
+
+      expect(answers).toHaveLength(2);
+      await answers[0]!(ALICES);
+      await answers[1]!(BOBS);
+      expect(result.current).toEqual(withNewDefaults(BOBS));
+    });
+
+    it('a save in another tab reaches every component, from one request', async () => {
+      const answers = holdProfiles();
+      signedInAs('u-alice');
+      const first = renderHook(() => useUserSettings());
+      const second = renderHook(() => useUserSettings());
+      await answers[0]!(ALICES);
+      expect(answers).toHaveLength(1);
+
+      act(savedInAnotherTab);
+
+      expect(answers).toHaveLength(2);
+      await answers[1]!(BOBS);
+      expect(first.result.current).toEqual(withNewDefaults(BOBS));
+      expect(second.result.current).toEqual(withNewDefaults(BOBS));
+    });
+
+    it('an unlock reads again what another tab saved while this one was locked', async () => {
+      const answers = holdProfiles();
+      signedInAs('u-alice');
+      // The lock screen replaces every page that reads the settings.
+      const before = renderHook(() => useUserSettings());
+      await answers[0]!(ALICES);
+      before.unmount();
+      useAuthStore.setState({ isLocked: true });
+      act(savedInAnotherTab);
+      expect(answers).toHaveLength(1);
+
+      signedInAs('u-alice');
+      const after = renderHook(() => useUserSettings());
+
+      expect(answers).toHaveLength(2);
+      await answers[1]!(BOBS);
+      expect(after.result.current).toEqual(withNewDefaults(BOBS));
+    });
+
+    it('an unlock keeps the values it knew when it cannot read what another tab saved', async () => {
+      const answers = holdProfiles();
+      signedInAs('u-alice');
+      const before = renderHook(() => useUserSettings());
+      await answers[0]!(BOBS);
+      before.unmount();
+      useAuthStore.setState({ isLocked: true });
+      act(savedInAnotherTab);
+      vi.mocked(getProfileApi).mockRejectedValue(new Error('Network error'));
+
+      signedInAs('u-alice');
+      const after = renderHook(() => useUserSettings());
+      await act(() => Promise.resolve());
+
+      expect(getProfileApi).toHaveBeenCalledTimes(2);
+      // Never the default: it would lock later than this account asked for.
+      expect(after.result.current).toEqual(withNewDefaults(BOBS));
+      // Known to be old, so the next component asks again.
+      renderHook(() => useUserSettings());
+      expect(getProfileApi).toHaveBeenCalledTimes(3);
+      await act(() => Promise.resolve());
+    });
+
+    it('a late answer never puts the values from before a save back', async () => {
+      const answers = holdProfiles();
+      signedInAs('u-alice');
+      const { result } = renderHook(() => useUserSettings());
+      act(() => {
+        clearSettingsCache();
+      });
+      expect(answers).toHaveLength(2);
+      await answers[1]!(BOBS);
+
+      await answers[0]!(ALICES);
+
+      expect(result.current).toEqual(withNewDefaults(BOBS));
+      expect(shownToNewcomer()).toEqual(withNewDefaults(BOBS));
+    });
   });
 });

@@ -2661,7 +2661,7 @@ export const swaggerSpec: JsonObject = {
           ...DOCUMENT_ITEM_WRITE_ERRORS,
           409: {
             description:
-              "The completion cannot proceed yet. A vaultKeyVersion that is not the account's current one carries the current one in `data`, so the client rewraps the document key it still holds and retries this request alone rather than re-sending the file; the message distinguishes a key superseded by a rotation from a version the account has never had, which no rotation can explain. A rotation in progress or a completion already in flight carry no data and are retried unchanged." +
+              "The completion cannot proceed yet. A vaultKeyVersion that is not the account's current one carries the current one in `data`, so the client rewraps the document key it still holds and retries this request alone rather than re-sending the file; the message distinguishes a key superseded by a rotation from a version the account has never had, which no rotation can explain. A rotation in progress, a completion already in flight, and a transfer that another request finished, refused or cancelled while this one was at work carry no data and are retried unchanged; the retry is answered with the document when there is one." +
               RESEAL_LOCK_BUSY,
             content: {
               'application/json': {

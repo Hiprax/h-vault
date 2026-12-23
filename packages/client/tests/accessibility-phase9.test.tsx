@@ -8,6 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React, { useRef, useCallback, useState } from 'react';
 import { MemoryRouter } from 'react-router';
@@ -352,6 +353,8 @@ afterEach(async () => {
 // ==========================================================================
 // 7.1 — useInlineDialog hook tests
 // ==========================================================================
+
+loadBeforeTests(() => import('../src/pages/AuditLogPage'));
 
 describe('7.1 — useInlineDialog hook', () => {
   let useInlineDialog: typeof import('../src/components/ui/Dialog').useInlineDialog;

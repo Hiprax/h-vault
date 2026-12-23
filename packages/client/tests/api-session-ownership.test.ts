@@ -28,6 +28,7 @@ vi.mock('../src/services/crypto/cryptoService', () => ({
     importVaultKey: vi.fn(),
     clearKey: vi.fn(),
     clearCryptoKey: vi.fn(),
+    encryptDataWithAad: vi.fn(),
   },
 }));
 
@@ -75,6 +76,7 @@ import { holdEntries } from '../src/services/totpImport/scanSession';
 import { REMEMBER_HINT_KEY, useAuthStore } from '../src/stores/authStore';
 import { documentsMutationGeneration, useDocumentsStore } from '../src/stores/documentsStore';
 import { useUIStore } from '../src/stores/uiStore';
+import { useVaultStore, type DecryptedVaultItem } from '../src/stores/vaultStore';
 import {
   __setRefreshLocks,
   withRefreshLock,
@@ -113,13 +115,19 @@ const ok =
     Promise.resolve({ data, status: 200, statusText: 'OK', headers: {}, config } as AxiosResponse);
 
 const refuse =
-  (status: number, message = 'UNAUTHORIZED'): Answer =>
+  (status: number, message = 'UNAUTHORIZED', data?: unknown): Answer =>
   (config) =>
     Promise.reject(
       new AxiosError(`status ${String(status)}`, AxiosError.ERR_BAD_REQUEST, config, undefined, {
         status,
         statusText: 'Refused',
-        data: { success: false, message, statusCode: status, statusText: 'Refused' },
+        data: {
+          success: false,
+          message,
+          statusCode: status,
+          statusText: 'Refused',
+          ...(data === undefined ? {} : { data }),
+        },
         headers: {},
         config,
       }),
@@ -1246,6 +1254,139 @@ describe('a request belongs to the session it was made in', () => {
 
     expect(times(ITEMS)).toBe(2);
     expect(times('/auth/refresh')).toBe(0);
+  });
+});
+
+/**
+ * Where the browser has a Cookie Store, Axios looks there for a CSRF cookie of its own
+ * and waits for the answer before it sends. This app has no such cookie, and that wait
+ * would sit between the last check of the session and the send, for as long as the
+ * browser makes it.
+ */
+describe('a browser with a cookie store', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('is never asked for a cookie before a request leaves', async () => {
+    const asked: string[] = [];
+    const left: { line: string; headers: Map<string, string> }[] = [];
+    vi.stubGlobal('cookieStore', {
+      get: (name: string) => {
+        asked.push(name);
+        return Promise.resolve({ name, value: 'not-ours' });
+      },
+    });
+    vi.stubGlobal(
+      'XMLHttpRequest',
+      class {
+        readonly status = 200;
+        readonly statusText = 'OK';
+        readonly responseText = JSON.stringify({ success: true, data: { csrfToken: 'csrf-1' } });
+        onloadend: (() => void) | null = null;
+        private line = '';
+        private readonly headers = new Map<string, string>();
+        open(method: string, url: string): void {
+          this.line = `${method} ${url}`;
+        }
+        setRequestHeader(name: string, value: string): void {
+          this.headers.set(name.toLowerCase(), value);
+        }
+        getAllResponseHeaders(): string {
+          return 'content-type: application/json';
+        }
+        send(): void {
+          left.push({ line: this.line, headers: this.headers });
+          queueMicrotask(() => this.onloadend?.());
+        }
+      },
+    );
+    api.defaults.adapter = 'xhr';
+    axios.defaults.adapter = 'xhr';
+    const bearer = accessTokenFor(ALICE.userId);
+    useAuthStore.setState({ accessToken: bearer });
+
+    await expect(api.post('/vault/items', { name: 'x' })).resolves.toMatchObject({ status: 200 });
+
+    expect(left.map(({ line }) => line)).toEqual([
+      'GET /api/v1/csrf-token',
+      'POST /api/v1/vault/items',
+    ]);
+    expect(asked).toEqual([]);
+    // The app's own CSRF token still goes with the write, and nothing of Axios's does.
+    const write = left[1]?.headers;
+    expect(write?.get('x-csrf-token')).toBe('csrf-1');
+    expect(write?.get('authorization')).toBe(`Bearer ${bearer}`);
+    expect(write?.has('x-xsrf-token')).toBe(false);
+  });
+});
+
+describe('a save refused because the account moved to another vault key', () => {
+  const ROW_ID = '65a1b2c3d4e5f60718293a4b';
+  const ROW = `/vault/items/${ROW_ID}`;
+  const REFUSED_FOR_7 = refuse(409, 'The vault key was replaced elsewhere.', {
+    vaultKeyVersion: 7,
+  });
+
+  const noticed = (): number | null => useUIStore.getState().staleVaultKeyVersion;
+
+  /** ALICE saves an item through the real store, and the request is held on the wire. */
+  async function saveHeld(): Promise<{ answer: (with_: Answer) => void; saved: Promise<unknown> }> {
+    unlockedAs(ALICE);
+    useUIStore.setState({ staleVaultKeyVersion: null });
+    vi.mocked(cryptoService.encryptDataWithAad).mockResolvedValue({
+      encrypted: 'c',
+      iv: 'i',
+      tag: 't',
+    });
+    useVaultStore.setState({
+      items: [
+        { id: ROW_ID, itemType: 'note', name: 'Before', data: {}, tags: [], favorite: false },
+      ] as unknown as DecryptedVaultItem[],
+    });
+    const request = hold(ROW);
+    const saved = outcome(
+      useVaultStore.getState().updateItem(ROW_ID, 'note', 'After', { content: 'x' }),
+    );
+    await request.reached;
+    return { answer: request.answer, saved };
+  }
+
+  it('raises the notice while its session lasts, a lock and an unlock in between included', async () => {
+    const { answer, saved } = await saveHeld();
+    await useAuthStore.getState().lock();
+    unlockedAs(ALICE);
+
+    answer(REFUSED_FOR_7);
+
+    expect(await saved).toMatchObject({ response: { status: 409 } });
+    expect(noticed()).toBe(7);
+  });
+
+  it.each([
+    ['another account', BOB],
+    ['the same account again', ALICE],
+  ])('raises none over %s signed in since, and still fails the save', async (_who, next) => {
+    const { answer, saved } = await saveHeld();
+    await useAuthStore.getState().logout();
+    const current = await signIn(next);
+
+    answer(REFUSED_FOR_7);
+
+    expect(await saved).toMatchObject({ response: { status: 409 } });
+    expect(noticed()).toBeNull();
+    expectSignedInAs(next, current);
+  });
+
+  it('raises none over the sign-in page either', async () => {
+    const { answer, saved } = await saveHeld();
+    await useAuthStore.getState().logout();
+
+    answer(REFUSED_FOR_7);
+
+    expect(await saved).toMatchObject({ response: { status: 409 } });
+    expect(noticed()).toBeNull();
+    expectSignedOut();
   });
 });
 

@@ -144,6 +144,7 @@ import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures / helpers
@@ -370,6 +371,8 @@ function staleVaultKeyRejection(): AxiosError {
 }
 
 // ---------------------------------------------------------------------------
+
+loadBeforeTests(() => import('../src/pages/BackupSettingsPage'));
 
 describe('BackupSettingsPage — emails, download, restore branches', () => {
   beforeEach(() => {

@@ -40,8 +40,8 @@ function anotherModalIsOpen(): boolean {
  * notice about a newer release.
  *
  * The dialog opens by itself at most ONCE per mount, from the first status read,
- * and never over another modal or while the first-run guide is on screen (it
- * waits for the guide to close). A later refresh, when the tab becomes visible
+ * and never over another modal or while the first-run guide is on screen or on its
+ * way (it waits for the guide to close). A later refresh, when the tab becomes visible
  * again, only updates the badge and the notice: opening a dialog over whatever
  * the user came back to would take over a screen they were using.
  *

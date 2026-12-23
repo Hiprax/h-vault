@@ -470,24 +470,42 @@ function deriveFraming(engine: readonly { partNumber: number; bytes: number }[])
 }
 
 /**
- * Releases everything a transfer is holding: the engine-side parts (or the stored
- * object, for a single-segment transfer) and the staging row.
+ * Releases everything a transfer is holding: the staging row and the engine-side
+ * parts (or the stored object, once there is one).
  *
- * Used by the one refusal at completion that can never become a success by being
- * retried with the same bytes — the quota. The received bytes ARE the bytes the
- * account cannot hold, so keeping them would bill the operator for storage that is
- * over budget until the staging TTL fired, and the reservation the transfer made
- * at init would keep the rest of the user's budget locked with it.
+ * Used by the two refusals at completion that can never become a success by being
+ * retried with the same bytes, the size cap and the quota. The received bytes ARE the
+ * bytes the account cannot hold, so keeping them would bill the operator for storage
+ * that is over budget until the staging TTL fired, and the reservation the transfer
+ * made at init would keep the rest of the user's budget locked with it.
  *
- * Best-effort on the engine side, and deliberately so: the staging row is what
- * names these objects, so the row must go even if the engine call fails. What is
- * left behind then is an orphan the collector's sweep reclaims, which is the case
- * that sweep exists for.
+ * Claim, THEN delete, for the reason `abortUpload` gives: the object key is the key a
+ * completion commits. A completion that outlived its lock can have committed this very
+ * document while the caller was still measuring the transfer, and the caller's quota
+ * total then counts the document's own bytes against it. Every completion deletes the
+ * staging row before it inserts, so a row that is still here is no document's, and one
+ * that is gone means the bytes may be: nothing is deleted, and the caller is told to
+ * retry, which answers with the document (or with a 404 when a cancel, the TTL or
+ * another refusal took the row). What this cannot see is a completion of several parts
+ * that has assembled its object and not deleted its row yet: the quota's caller is kept
+ * apart from it by the rotation lock, and the size cap refuses both alike.
+ *
+ * Best-effort on the engine side, and deliberately so: the row goes even if the engine
+ * call fails. What is left behind then is an orphan the collector's sweep reclaims,
+ * which is the case that sweep exists for.
  */
 async function releaseTransfer(
   upload: Pick<IDocumentUpload, '_id' | 'userId' | 'objectKey'>,
   engine: EngineLedger,
 ): Promise<void> {
+  const claimed = await DocumentUpload.findOneAndDelete({
+    _id: upload._id,
+    userId: upload.userId,
+  }).lean();
+  if (!claimed) {
+    throw transferChanged();
+  }
+
   try {
     if (engine.mode === 'object') {
       await getStorage().deleteObject(upload.objectKey);
@@ -501,8 +519,16 @@ async function releaseTransfer(
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
 
-  await DocumentUpload.deleteOne({ _id: upload._id, userId: upload.userId });
+/**
+ * The answer to a completion whose transfer another request took meanwhile. It carries
+ * no vault key version, so the browser simply asks again.
+ */
+function transferChanged(): Error {
+  return httpErrors.conflict(
+    'This transfer changed while it was being completed. Please retry the completion.',
+  );
 }
 
 /**
@@ -1852,14 +1878,26 @@ async function completeUnderLock(
       // framing already derived. A part re-sent in the meantime either carries a new
       // number this call does not name, or replaces one it does and the engine refuses
       // the whole completion.
-      await getStorage().completeMultipartUpload(
-        upload.objectKey,
-        engine.s3UploadId,
-        // From the ENGINE's ledger, never from the staging row: these etags are the
-        // engine's own receipts and the staging copy is a record of them, not a
-        // source.
-        engine.parts.map((part) => ({ partNumber: part.partNumber, etag: part.etag })),
-      );
+      try {
+        await getStorage().completeMultipartUpload(
+          upload.objectKey,
+          engine.s3UploadId,
+          // From the ENGINE's ledger, never from the staging row: these etags are the
+          // engine's own receipts and the staging copy is a record of them, not a
+          // source.
+          engine.parts.map((part) => ({ partNumber: part.partNumber, etag: part.etag })),
+        );
+      } catch (error) {
+        // The engine listed this upload's parts a moment ago and no longer knows it. The
+        // parts have been joined, by a completion that outlived its lock or by an earlier
+        // attempt of this very call whose answer was lost, or a cancel or a refusal has
+        // dropped them.
+        // A 404 would make the browser give up a file that may be stored; asked again,
+        // this handler finds the document, or measures the joined object
+        // (`readAssembledLedger`), or answers a 404 of its own when there is neither.
+        if (isStorageNotFound(error)) throw transferChanged();
+        throw error;
+      }
     }
 
     // Claim the transfer, atomically, and the two modes claim it differently because
@@ -1886,9 +1924,7 @@ async function completeUnderLock(
         receivedBytes: ciphertextBytes,
       }).lean();
       if (!claimed) {
-        throw httpErrors.conflict(
-          'This transfer changed while it was being completed. Please retry the completion.',
-        );
+        throw transferChanged();
       }
     } else {
       await DocumentUpload.deleteOne({ _id: id, userId });

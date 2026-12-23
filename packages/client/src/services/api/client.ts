@@ -106,6 +106,7 @@ export async function ensureCsrfToken(): Promise<string> {
   const fetching: Promise<string> = axios
     .get<{ data: { csrfToken: string } }>('/api/v1/csrf-token', {
       withCredentials: true,
+      withXSRFToken: false, // As for `api` below.
     })
     .then((res) => {
       const token = res.data.data.csrfToken;
@@ -158,6 +159,10 @@ if (typeof window !== 'undefined') {
 export const api = axios.create({
   baseURL: '/api/v1',
   withCredentials: true,
+  // Off, not unused: left to itself, Axios looks for a CSRF cookie of its own, which this
+  // app does not have, and where the browser has a Cookie Store it waits for the answer
+  // before it sends. That wait would sit between the session check below and the send.
+  withXSRFToken: false,
   headers: {
     'Content-Type': 'application/json',
   },

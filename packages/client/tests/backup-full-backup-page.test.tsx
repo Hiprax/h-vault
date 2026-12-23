@@ -150,6 +150,7 @@ import { FULL_BACKUP_MAGIC } from '../src/services/backup/fullBackupMagic';
 import type { DocumentRestoreReport } from '../src/services/backup/restoreFullBackupDocuments';
 import { OTHER_VAULT_KEY, held, switchAccount } from './support/restoringSession';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -403,6 +404,8 @@ beforeEach(() => {
 });
 
 // ---------------------------------------------------------------------------
+
+loadBeforeTests(() => import('../src/pages/BackupSettingsPage'));
 
 describe('Backup Configuration explains every option', () => {
   it('lists what each control does, each line its own sentence that names the control first', async () => {
