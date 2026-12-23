@@ -1132,6 +1132,53 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     expect(screen.getByPlaceholderText('Backup password')).toBeInTheDocument();
   });
 
+  it('says why the server refused a download, and reads the history again', async () => {
+    const sentence = 'Finish the interrupted vault key rotation in Settings, then try again.';
+    const historyReads = () =>
+      mockApiGet.mock.calls.filter(([url]) => url === '/backup/history').length;
+    mockApiGet.mockImplementation((url: string) => {
+      if (url === '/backup/history')
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
+          },
+        });
+      if (url === '/backup/download')
+        // A text download's refusal: the JSON body arrives as an unparsed string.
+        return Promise.reject(
+          Object.assign(new Error('Request failed with status code 409'), {
+            isAxiosError: true,
+            response: { status: 409, data: JSON.stringify({ success: false, message: sentence }) },
+          }),
+        );
+      return Promise.resolve({ data: {} });
+    });
+
+    await openDownloadPrompt();
+    const readsBefore = historyReads();
+    fireEvent.change(screen.getByPlaceholderText('Backup password'), {
+      target: { value: 'BackupPass!' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Download$/ }));
+    });
+
+    await waitFor(() => {
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Failed to download backup',
+        description: sentence,
+        type: 'error',
+      });
+    });
+    // A download cut off part-way leaves a failed row: the list is read again.
+    await waitFor(() => {
+      expect(historyReads()).toBe(readsBefore + 1);
+    });
+    expect(screen.getByPlaceholderText('Backup password')).toBeInTheDocument();
+  });
+
   it('reports a download failure when the profile response is unsuccessful', async () => {
     mockGetProfileApi
       .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))

@@ -46,6 +46,7 @@ import {
   useDocumentsStore,
   type DecryptedDocument,
 } from '../../stores/documentsStore.js';
+import { downloadBackupApi } from '../api/backupApi.js';
 import { api } from '../api/client.js';
 import { getProfileApi } from '../api/userApi.js';
 import { isSessionGone } from '../auth/sessionFailure.js';
@@ -270,12 +271,7 @@ async function run(
   if (mek === null || vaultKey === null) throw abortedStop(signal);
 
   options.onProgress({ phase: 'vault' });
-  const text = (
-    await sendWithRetries(
-      () => api.get<string>('/backup/download', { responseType: 'text', signal }),
-      retry,
-    )
-  ).data;
+  const text = (await sendWithRetries(() => downloadBackupApi(signal), retry)).data;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

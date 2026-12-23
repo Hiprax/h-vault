@@ -8,6 +8,7 @@ import { BackupLog } from '../models/BackupLog.js';
 import { config } from '../config/index.js';
 import { derivePurposeKey } from './token.js';
 import { isEmailConfigured, sendBackupRecipientConfirmationEmail, tokenLink } from './email.js';
+import { BACKUP_KEY_REFUSAL_TEXT, type BackupKeyRefusal } from './backupKeyState.js';
 import { claimOutboundMail } from './outboundMailBudget.js';
 import { notifySecurityEvent } from './securityNotifications.js';
 import { createModuleLogger, errorMessage } from './logger.js';
@@ -624,9 +625,15 @@ export async function sendOwedRecipientConfirmations(
 }
 
 /** Why a backup run mailed nothing, as the `backup_failed` audit row names it. */
-export type UndeliverableReason = 'no_confirmed_recipient' | 'daily_mail_budget';
+export type UndeliverableReason =
+  | 'no_confirmed_recipient'
+  | 'daily_mail_budget'
+  // The keys the file would bundle are not settled (`utils/backupKeyState.ts`). An
+  // account that is gone is not here: nothing is recorded for it.
+  | Exclude<BackupKeyRefusal, 'account_gone'>;
 
 const UNDELIVERABLE_TEXT: Record<UndeliverableReason, string> = {
+  ...BACKUP_KEY_REFUSAL_TEXT,
   no_confirmed_recipient: 'No confirmed backup recipient',
   daily_mail_budget:
     'Sending to every confirmed recipient would have gone over the daily backup email limit',

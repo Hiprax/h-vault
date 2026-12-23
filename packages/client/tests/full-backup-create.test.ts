@@ -100,6 +100,11 @@ function ok(data: unknown, config: InternalAxiosRequestConfig): AxiosResponse {
 }
 
 function refuse(refusal: Refusal, config: InternalAxiosRequestConfig): Promise<never> {
+  const body = {
+    success: false,
+    message: refusal.message ?? 'nope',
+    statusCode: refusal.status,
+  };
   return Promise.reject(
     new AxiosError(
       `Request failed with status code ${String(refusal.status)}`,
@@ -109,7 +114,8 @@ function refuse(refusal: Refusal, config: InternalAxiosRequestConfig): Promise<n
       {
         status: refusal.status,
         statusText: 'Error',
-        data: { success: false, message: refusal.message ?? 'nope', statusCode: refusal.status },
+        // Axios parses no body of a request that asked for text, a refusal's included.
+        data: config.responseType === 'text' ? JSON.stringify(body) : body,
         headers: refusal.headers ?? {},
         config,
       },
@@ -641,6 +647,20 @@ describe('createFullBackup — every early end saves nothing', () => {
     );
     const { result, target } = await run();
     expect(result).toMatchObject({ saved: false, stop: 'key-changed' });
+    expect(requests).toEqual(['/backup/download']);
+    await expectDiscarded(target);
+  });
+
+  it('says why the server refused the vault download, though the refusal came as text', async () => {
+    downloadRefusal = {
+      status: 409,
+      message: 'Finish the interrupted vault key rotation in Settings, then try again.',
+    };
+    const { result, target } = await run();
+    expect(result).toMatchObject({
+      saved: false,
+      message: 'Finish the interrupted vault key rotation in Settings, then try again.',
+    });
     expect(requests).toEqual(['/backup/download']);
     await expectDiscarded(target);
   });

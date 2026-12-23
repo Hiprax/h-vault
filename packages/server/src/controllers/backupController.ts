@@ -47,6 +47,14 @@ import {
 } from '../utils/jsonStream.js';
 import { sendDeadlineMs } from '../utils/heavyResponseBudget.js';
 import { hasCycle } from '../utils/folderGraph.js';
+import {
+  BACKUP_KEY_REFUSAL_TEXT,
+  BackupKeyStateError,
+  assertBackupKeyStateUnchanged,
+  captureBackupKeyState,
+  type BackupFileKeys,
+  type BackupKeyState,
+} from '../utils/backupKeyState.js';
 import { claimOutboundMail } from '../utils/outboundMailBudget.js';
 import {
   applyRecipientList,
@@ -180,15 +188,21 @@ async function countNetNewRestoreRows(
   return netNew;
 }
 
-/** The rows a backup carries: every folder, and every live (untrashed) item. */
+/**
+ * The rows a backup carries: every folder, and every live (untrashed) item. From the
+ * PRIMARY, like the keys they are bundled with: a lagging secondary could serve rows
+ * from before a rotation beside the key from after it.
+ */
 const backupFolderRows = (userId: string) =>
   Folder.find({ userId })
+    .read('primary')
     .select(EXPORTED_ROW_PROJECTION)
     .batchSize(ROW_CURSOR_BATCH_SIZE)
     .lean()
     .cursor();
 const backupItemRows = (userId: string) =>
   VaultItem.find({ userId, deletedAt: { $exists: false } })
+    .read('primary')
     .select(EXPORTED_ROW_PROJECTION)
     .batchSize(ROW_CURSOR_BATCH_SIZE)
     .lean()
@@ -200,35 +214,17 @@ interface BackupTally {
   folderCount: number;
 }
 
-type BackupAccount = NonNullable<Awaited<ReturnType<typeof readBackupAccount>>>;
-
-/** The account a backup is built for, with the key material the file carries. */
-function readBackupAccount(userId: string) {
-  return User.findById(userId).lean();
-}
-
 /** Room left in an envelope's counts for the digits a full vault's counts take. */
 const ENVELOPE_COUNT_DIGITS = 16;
 
 /** The members a backup document closes with: wrapped keys, counts, the document summary. */
 function backupClosingMembers(
-  user: BackupAccount,
+  keys: BackupFileKeys,
   tally: BackupTally,
   documentSummary: DocumentSummary,
 ): Record<string, unknown> {
   return {
-    encryptedVaultKey: user.encryptedVaultKey,
-    vaultKeyIv: user.vaultKeyIv,
-    vaultKeyTag: user.vaultKeyTag,
-    backupEncryption: {
-      encryptedBWK: user.settings.backup.encryptedBWK,
-      bwkIv: user.settings.backup.bwkIv,
-      bwkTag: user.settings.backup.bwkTag,
-      bwkSalt: user.settings.backup.bwkSalt,
-      bwkEncryptedVaultKey: user.settings.backup.bwkEncryptedVaultKey,
-      bwkVaultKeyIv: user.settings.backup.bwkVaultKeyIv,
-      bwkVaultKeyTag: user.settings.backup.bwkVaultKeyTag,
-    },
+    ...keys,
     metadata: { itemCount: tally.itemCount, folderCount: tally.folderCount },
     // The documents this backup does NOT contain. Optional and additive on the
     // wire: a backup written before this field existed must still restore, which
@@ -255,7 +251,7 @@ const backupHead = (): string =>
  */
 async function estimateBackupBytes(
   userId: string,
-  user: BackupAccount,
+  keys: BackupFileKeys,
   documentSummary: DocumentSummary,
   maxSizeBytes: number,
 ): Promise<number> {
@@ -264,7 +260,7 @@ async function estimateBackupBytes(
       backupHead() +
         '[],"folders":[]' +
         closingMembers(
-          backupClosingMembers(user, { itemCount: 0, folderCount: 0 }, documentSummary),
+          backupClosingMembers(keys, { itemCount: 0, folderCount: 0 }, documentSummary),
         ),
       'utf8',
     ) + ENVELOPE_COUNT_DIGITS;
@@ -300,15 +296,17 @@ async function estimateBackupBytes(
  * contract.
  *
  * `beforeLastChunk` runs once every row has been produced and before the closing
- * brace is, which is where the download records itself: after the content, and
- * before the client can observe the end of the response.
+ * brace is. That is where the bundled keys are checked again
+ * (`assertBackupKeyStateUnchanged`), a throw leaving the document without its end, and
+ * where the download then records itself: after the content, and before the client can
+ * observe the end of the response.
  */
 async function* backupDocument(
   userId: string,
-  user: BackupAccount,
+  keys: BackupFileKeys,
   documentSummary: DocumentSummary,
   tally: BackupTally,
-  beforeLastChunk?: () => Promise<void>,
+  beforeLastChunk: () => Promise<void>,
 ): AsyncGenerator<string> {
   yield backupHead();
   yield* jsonArrayOf(backupItemRows(userId), () => {
@@ -318,15 +316,16 @@ async function* backupDocument(
   yield* jsonArrayOf(backupFolderRows(userId), () => {
     tally.folderCount += 1;
   });
-  yield closingMembers(backupClosingMembers(user, tally, documentSummary)).slice(0, -1);
-  await beforeLastChunk?.();
+  yield closingMembers(backupClosingMembers(keys, tally, documentSummary)).slice(0, -1);
+  await beforeLastChunk();
   yield '}';
 }
 
 /**
  * The whole backup as one string, for the one caller that needs the file whole:
  * the mailed backup, whose attachment has to be complete before it is sent. The
- * download streams the same document instead.
+ * download streams the same document instead. Rejects with a `BackupKeyStateError`
+ * when the keys it bundles are not settled, or moved while its rows were read.
  */
 async function collectBackupData(
   userId: string,
@@ -335,13 +334,16 @@ async function collectBackupData(
   json: string;
   itemCount: number;
 }> {
-  const user = await readBackupAccount(userId);
-  if (!user) throw httpErrors.notFound('User not found');
+  const state = await captureBackupKeyState(userId);
   const documentSummary = await collectDocumentSummary(userId);
-  await estimateBackupBytes(userId, user, documentSummary, maxSizeBytes);
+  await estimateBackupBytes(userId, state.keys, documentSummary, maxSizeBytes);
   const tally: BackupTally = { itemCount: 0, folderCount: 0 };
   let json = '';
-  for await (const chunk of backupDocument(userId, user, documentSummary, tally)) json += chunk;
+  for await (const chunk of backupDocument(userId, state.keys, documentSummary, tally, () =>
+    assertBackupKeyStateUnchanged(state),
+  )) {
+    json += chunk;
+  }
   return { json, itemCount: tally.itemCount };
 }
 
@@ -372,6 +374,20 @@ async function sendSupersededBackupWrite(
   });
   sendStaleVaultKey(res, new StaleVaultKeyError(current, 'rotated'));
 }
+
+/**
+ * A key-state refusal as the HTTP error it is answered with: 404 for an account that
+ * is gone, 400 without backup encryption, 409 (no `data`) otherwise. Anything else
+ * passes through unchanged.
+ */
+function asBackupRefusal(err: unknown): unknown {
+  if (!(err instanceof BackupKeyStateError)) return err;
+  if (err.reason === 'account_gone') return httpErrors.notFound(err.message);
+  if (err.reason === 'not_configured') return httpErrors.badRequest(DOWNLOAD_NOT_CONFIGURED);
+  return httpErrors.conflict(err.message);
+}
+
+const DOWNLOAD_NOT_CONFIGURED = 'Backup encryption must be configured before downloading backups';
 
 // ── Handlers ─────────────────────────────────────────────────────────
 
@@ -665,6 +681,14 @@ export const confirmBackupRecipient = catchAsync(
   },
 );
 
+/** What a manual backup that mailed nothing on purpose is answered with, by reason. */
+const UNDELIVERED_TRIGGER_TEXT: Record<UndeliverableReason, string> = {
+  ...BACKUP_KEY_REFUSAL_TEXT,
+  no_confirmed_recipient:
+    'No backup recipient is confirmed, so nothing was sent. Review the recipients in Backup settings.',
+  daily_mail_budget: `Sending this backup to every confirmed recipient would go over the daily backup email limit (${String(MAX_BACKUP_MAILS_PER_USER_PER_DAY)} per account). Nothing was sent; try again tomorrow.`,
+};
+
 export const triggerBackup = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
 
@@ -722,7 +746,18 @@ export const triggerBackup = catchAsync(async (req: Request, res: Response): Pro
     }
 
     const maxSizeBytes = config.BACKUP_MAX_SIZE_MB * 1024 * 1024;
-    const { json, itemCount } = await collectBackupData(userId, maxSizeBytes);
+    let built: Awaited<ReturnType<typeof collectBackupData>>;
+    try {
+      built = await collectBackupData(userId, maxSizeBytes);
+    } catch (err: unknown) {
+      // The keys the file would carry are not settled: nothing is mailed, no mail
+      // budget is spent, and the owner reads why in the answer and in the history.
+      if (!(err instanceof BackupKeyStateError) || err.reason === 'account_gone') {
+        throw asBackupRefusal(err);
+      }
+      return recordUndeliverable(err.reason);
+    }
+    const { json, itemCount } = built;
     const fileSizeBytes = Buffer.byteLength(json, 'utf8');
 
     // Final size check on the complete serialized payload (includes metadata overhead)
@@ -849,11 +884,7 @@ export const triggerBackup = catchAsync(async (req: Request, res: Response): Pro
   }
 
   if ('undeliverable' in outcome) {
-    throw httpErrors.conflict(
-      outcome.undeliverable === 'no_confirmed_recipient'
-        ? 'No backup recipient is confirmed, so nothing was sent. Review the recipients in Backup settings.'
-        : `Sending this backup to every confirmed recipient would go over the daily backup email limit (${String(MAX_BACKUP_MAILS_PER_USER_PER_DAY)} per account). Nothing was sent; try again tomorrow.`,
-    );
+    throw httpErrors.conflict(UNDELIVERED_TRIGGER_TEXT[outcome.undeliverable]);
   }
   const responseData = outcome.sent;
 
@@ -894,29 +925,44 @@ export const triggerBackup = catchAsync(async (req: Request, res: Response): Pro
  * client left, the deadline passed, a cursor failed) is recorded too, as failed and
  * `completed: false`: whatever reached the client before the cut is still a copy of
  * the vault that left the server.
+ *
+ * The keys in the file are captured before the first row and checked again after the
+ * last (`utils/backupKeyState.ts`): 409 while nothing has been sent, a cut connection
+ * and a failed row afterwards.
  */
 export const downloadBackup = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
 
-  const user = await readBackupAccount(userId);
-
-  if (!user) {
-    throw httpErrors.notFound('User not found');
+  // Nothing has been sent yet, so every refusal here is a whole error response, a
+  // rotation that landed during the size check included (it is checked again below,
+  // once the rows have gone out).
+  let state: BackupKeyState;
+  let documentSummary: DocumentSummary;
+  let estimate: number;
+  try {
+    state = await captureBackupKeyState(userId);
+    if (!state.isConfigured) throw new BackupKeyStateError('not_configured');
+    documentSummary = await collectDocumentSummary(userId);
+    estimate = await estimateBackupBytes(
+      userId,
+      state.keys,
+      documentSummary,
+      config.BACKUP_MAX_SIZE_MB * 1024 * 1024,
+    );
+    await assertBackupKeyStateUnchanged(state);
+  } catch (err: unknown) {
+    throw asBackupRefusal(err);
   }
-
-  if (!user.settings.backup.isConfigured) {
-    throw httpErrors.badRequest('Backup encryption must be configured before downloading backups');
-  }
-
-  const maxSizeBytes = config.BACKUP_MAX_SIZE_MB * 1024 * 1024;
-  const documentSummary = await collectDocumentSummary(userId);
-  const estimate = await estimateBackupBytes(userId, user, documentSummary, maxSizeBytes);
 
   const downloadCtx = getRequestContext(req);
   const tally: BackupTally = { itemCount: 0, folderCount: 0 };
-  // An object rather than a `let`: the flag is set inside `record`, which the
-  // compiler cannot see running before the check below.
-  const recording = { done: false };
+  // An object rather than two `let`s: both are set inside callbacks the compiler
+  // cannot see running before the check below. `failure` is what the history row of a
+  // download that did not finish says.
+  const recording = {
+    done: false,
+    failure: 'The download ended before the whole file was sent',
+  };
   // The audit row FIRST (`createAuditLog` never throws), then the history row in
   // its own try: this runs inside the stream, just before the last byte, so a
   // history write that throws would destroy a file already all but delivered, and
@@ -937,7 +983,7 @@ export const downloadBackup = catchAsync(async (req: Request, res: Response): Pr
         fileSizeBytes,
         itemCount: tally.itemCount,
         sentTo: ['download'],
-        ...(completed ? {} : { errorMessage: 'The download ended before the whole file was sent' }),
+        ...(completed ? {} : { errorMessage: recording.failure }),
       });
     } catch (err: unknown) {
       logger.error('Could not write a backup download to the backup history', {
@@ -955,11 +1001,32 @@ export const downloadBackup = catchAsync(async (req: Request, res: Response): Pr
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
   let produced = 0;
+  /**
+   * After the last row, before the closing brace: the keys this file carries are still
+   * the account's, or the file is left without its end and recorded as failed with the
+   * reason. An account whose erasure began is recorded nowhere: the row would outlive it.
+   */
+  const finish = async (): Promise<void> => {
+    try {
+      await assertBackupKeyStateUnchanged(state);
+    } catch (err: unknown) {
+      if (err instanceof BackupKeyStateError) {
+        recording.failure = err.message;
+        recording.done = err.reason === 'account_gone';
+      }
+      throw err;
+    }
+    await record(true, produced + 1);
+  };
   const outcome = await sendJsonStream(
     res,
     (async function* counting() {
-      for await (const chunk of backupDocument(userId, user, documentSummary, tally, () =>
-        record(true, produced + 1),
+      for await (const chunk of backupDocument(
+        userId,
+        state.keys,
+        documentSummary,
+        tally,
+        finish,
       )) {
         produced += Buffer.byteLength(chunk, 'utf8');
         yield chunk;

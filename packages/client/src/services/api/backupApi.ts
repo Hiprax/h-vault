@@ -1,4 +1,4 @@
-import type { AxiosResponse } from 'axios';
+import { isAxiosError, type AxiosResponse } from 'axios';
 import type {
   ApiResponse,
   IBackupLogEntry,
@@ -10,14 +10,14 @@ import { api } from './client';
 /**
  * The backup endpoints, as typed wrappers.
  *
- * DELIBERATELY INCOMPLETE, and this note is the record of that. The history read
- * and the two recipient calls live here; `/backup/setup`, `/backup/settings`, `/backup/trigger`,
- * `/backup/download`, `/backup/restore` and `/backup/change-password` are still
+ * DELIBERATELY INCOMPLETE, and this note is the record of that. The history read,
+ * the download and the two recipient calls live here; `/backup/setup`, `/backup/settings`,
+ * `/backup/trigger`, `/backup/restore` and `/backup/change-password` are still
  * inline `api.*` calls inside `BackupSettingsPage`, with two more in
  * `SettingsPage`. They belong here too — `api-contract.test.ts` pins the exact
  * verb, URL and parameter shape for the modules in this directory against a
  * mirror of the real route table, and an inline call gets none of that — but
- * moving seven of them inside a pagination fix would be seven more blocks of
+ * moving them all inside a pagination fix would have been that many more blocks of
  * changed code to justify for no user-visible gain. Move them when you next have
  * a reason to touch one.
  *
@@ -36,6 +36,40 @@ export function getBackupHistoryApi(
   params?: BackupHistoryParams,
 ): Promise<AxiosResponse<PaginatedResponse<IBackupLogEntry>>> {
   return api.get('/backup/history', { params });
+}
+
+/**
+ * The vault backup, as the TEXT the server sent: a caller signs or embeds those bytes.
+ *
+ * Asking for text means Axios parses no body, a refusal's included, so the sentence a
+ * refusal carries ("Finish the interrupted vault key rotation in Settings, …") would
+ * reach nobody. A 4xx body is parsed here, on the same error, so `getApiErrorMessage`
+ * reads it as it does everywhere else. A 5xx is redacted and says nothing, so it is
+ * left alone.
+ */
+export async function downloadBackupApi(signal?: AbortSignal): Promise<AxiosResponse<string>> {
+  try {
+    return await api.get<string>('/backup/download', {
+      responseType: 'text',
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if (isAxiosError(error) && error.response && error.response.status < 500) {
+      error.response.data = parsedRefusal(error.response.data);
+    }
+    throw error;
+  }
+}
+
+/** The JSON object in `body`, or `body` itself when it is not the text of one. */
+function parsedRefusal(body: unknown): unknown {
+  if (typeof body !== 'string') return body;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return typeof parsed === 'object' && parsed !== null ? parsed : body;
+  } catch {
+    return body;
+  }
 }
 
 /** What `PUT /backup/recipients` answers with. */

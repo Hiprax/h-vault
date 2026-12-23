@@ -514,8 +514,18 @@ holds is the account's, judges every entry in the browser, and then either **rec
 your backup password (it opens the copy, re-seals under your current key only what that copy
 opens, and leaves every other entry exactly as it is) or **deletes** them for good once you enter
 your master password. A key rotation given the backup password recovers what the copy opens as
-well; one without it stops and asks before it replaces the copy. The server cannot forge that copy
-(it never has the backup password), only hand back an older one.
+well; one without it stops and asks first. The server cannot forge that copy (it never has the
+backup password), only hand back an older one.
+
+**A key rotation removes the copy of the key it replaces**, in the same write that stores the new
+key, and with your backup password the browser then saves a copy of the new one. If it could not,
+or you gave no backup password, Settings says so: use **Change Backup Password** on the Backup page
+(the same password may be entered again). Until then your backups restore to this account only.
+
+**A backup is not delivered when its keys change while it is being made**: a download is cut off, a
+mailed backup is not sent, and the backup history shows it as failed. While a key rotation is
+running or was left unfinished, a backup is refused with what to do about it. Entries that were
+already unreadable are backed up as they are.
 
 ### Document encryption
 
@@ -1833,14 +1843,14 @@ npm run test:e2e                # Playwright
 
 | Suite      | Files | What it covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Server** | 279   | Supertest against an in-memory MongoDB: auth, refresh reuse detection, vault and folder CRUD, cycle and depth guards, 2FA, backup/restore atomicity and cross-account restore, import/export, cross-user isolation, concurrent operations, rate limiters, background jobs, CSRF, config validation, and the Docker/pipeline invariants                                                                                                                                                                                                                                           |
-| **Client** | 260   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
+| **Server** | 282   | Supertest against an in-memory MongoDB: auth, refresh reuse detection, vault and folder CRUD, cycle and depth guards, 2FA, backup/restore atomicity and cross-account restore, import/export, cross-user isolation, concurrent operations, rate limiters, background jobs, CSRF, config validation, and the Docker/pipeline invariants                                                                                                                                                                                                                                           |
+| **Client** | 261   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
 | **Shared** | 23    | Schemas, constants, utilities, barrel exports                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | **E2E**    | 32    | Playwright, Chromium over all of it plus a Firefox leg over the clipboard and auto-lock specs: full auth, vault, folder, 2FA, import/export, backup/restore, lock/unlock, a vault key changed in another browser, address-field and file-encryption journeys, plus the encrypted document store — upload, byte-exact download, the format-and-repair review, trash/restore/purge, a quota refusal — the full backup and its restore after a permanent delete, identity phone numbers, the isolated preview frame, and the app shell as the only scroller on every signed-in page |
 
 **Files** counts every test file each suite owns on disk, which is not the same as the number the
 command above runs: the server's default Vitest config excludes `tests/resource/**` and
-`tests/storage/**`, so `npm run test -w packages/server` collects fewer than the 279 on disk and
+`tests/storage/**`, so `npm run test -w packages/server` collects fewer than the 282 on disk and
 those two directories run under their own gates (`test:resource`, `test:storage`). The number of
 test _cases_ is a third figure again, and it is ratcheted rather than written down here —
 `.testfortress/baseline.json`'s `tests.count` is a floor fed from the JUnit reports, and it only

@@ -216,6 +216,7 @@ describe('a failure after the first byte', () => {
         skip: () => chain,
         limit: () => chain,
         batchSize: () => chain,
+        read: () => chain,
         lean: () => chain,
         cursor: () => cursor,
       };
@@ -285,6 +286,7 @@ describe('a failure after the first byte', () => {
         skip: () => chain,
         limit: () => chain,
         batchSize: () => chain,
+        read: () => chain,
         lean: () => chain,
         cursor: () => cursor,
       };

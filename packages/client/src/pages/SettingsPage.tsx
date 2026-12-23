@@ -549,6 +549,13 @@ interface RewrappedPendingVaultKey {
 }
 
 /**
+ * What became of the backup's copy of the vault key after a rotation: written again
+ * for the new key; not made, because no backup password was given; not written though
+ * it should have been; or nothing to write, on an account without backup encryption.
+ */
+type BackupCopyOutcome = 'updated' | 'cleared' | 'failed' | 'none';
+
+/**
  * The interrupted rotation's vault key, re-wrapped from the OLD master-encryption
  * key to the new one — or nothing at all when there is no such key to carry.
  *
@@ -2006,26 +2013,36 @@ export default function SettingsPage() {
     };
 
     /**
-     * Step 5: the backup's copy of the vault key, re-wrapped under the key just
-     * committed (or dropped, without a backup password), read off `current` — the
-     * profile as it stands AFTER the commit, whose generation names that key.
-     * Non-critical: a failure leaves backups working, just without the copy.
-     * Resolves to whether the copy now holds `newVaultKey`.
+     * Step 5: a new copy of the vault key for the backup, under the backup key. Made
+     * from `newVaultKey` and read off `current` — the profile as it stands AFTER the
+     * commit, whose generation names that key — or from `null` when it could not be
+     * read, which writes nothing.
+     *
+     * The commit itself dropped the copy of the key it replaced, so until this has
+     * written a new one the account's backups carry none: they restore to this
+     * account, and nowhere else. That is why the outcome is returned, and why a
+     * rotation reports anything but `updated` or `none` (`warnAboutBackupCopy`).
      */
     const rewrapBackupAfterRotation = async (
-      current: IUserProfile,
+      current: IUserProfile | null,
       newVaultKey: CryptoKey,
-    ): Promise<boolean> => {
+    ): Promise<BackupCopyOutcome> => {
+      // Without the profile after the commit, the last one read says whether this
+      // account has a backup copy to lose at all.
+      const backup = (current ?? freshProfile ?? profile)?.settings.backup;
+      const bwkWrapper = backup?.isConfigured ? completeBwkWrapper(backup) : null;
+      if (bwkWrapper === null) return 'none';
+      // What not writing the copy amounts to: without the backup password none could
+      // be made, with it one should have been.
+      const notWritten = rotationBackupPassword ? 'failed' : 'cleared';
+      if (current === null) return notWritten;
       try {
         // An account with no stored generation has never rotated, so `0`.
         const rotatedVaultKeyVersion = current.vaultKeyVersion ?? 0;
-        const backup = current.settings.backup;
-        const bwkWrapper = backup.isConfigured ? completeBwkWrapper(backup) : null;
-        if (bwkWrapper === null) return false;
         if (rotationBackupPassword) {
           // User provided backup password — decrypt BWK and re-encrypt new vault key
           const rawBwk = await unwrapBwk(bwkWrapper, rotationBackupPassword);
-          if (rawBwk === null) return false;
+          if (rawBwk === null) return 'failed';
           let bwkVaultKeyData: { encrypted: string; iv: string; tag: string };
           try {
             bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(newVaultKey, rawBwk);
@@ -2044,27 +2061,42 @@ export default function SettingsPage() {
             // account's own.
             vaultKeyVersion: rotatedVaultKeyVersion,
           });
-          return true;
+          return 'updated';
         }
-        // No backup password — clear stale bwkEncryptedVaultKey
+        // No backup password: no copy can be made. The commit has dropped the old
+        // one already, and this says the same again.
         await api.post('/backup/setup', {
           authHash,
           ...bwkWrapper,
-          // Named on the CLEARING branch too: this call is how a client
-          // legitimately drops a wrapper the rotation just made stale, and
-          // the endpoint is guarded as a whole rather than by which fields
-          // a body happens to carry.
+          // Named on the CLEARING branch too: the endpoint is guarded as a whole
+          // rather than by which fields a body happens to carry.
           vaultKeyVersion: rotatedVaultKeyVersion,
         });
+      } catch {
+        // The rotation stands; what is missing is the copy, and the outcome says so.
+      }
+      return notWritten;
+    };
+
+    /**
+     * Tells the owner that their backups hold no copy of the key a rotation just
+     * committed, and how to put one there. Not for a recovery: that is a re-seal,
+     * which keeps the key and the copy, and it reports the copy itself.
+     */
+    const warnAboutBackupCopy = (outcome: BackupCopyOutcome): void => {
+      if (outcome === 'cleared') {
         toast({
           title:
             'Vault key rotated. To restore backups on a different account, please update your backup password.',
           type: 'warning',
         });
-        return false;
-      } catch {
-        // Non-critical — backup will still work, just without BWK-encrypted vault key
-        return false;
+      } else if (outcome === 'failed') {
+        toast({
+          title: 'Your backups do not hold a copy of the new vault key',
+          description:
+            'Saving it failed, or could not be confirmed. Use Change Backup Password on the Backup page to save it; you can enter the same password again. Until then, backups still restore to this account with your current master password, but not to another one, and cannot recover your entries after a master password reset.',
+          type: 'warning',
+        });
       }
     };
 
@@ -2301,7 +2333,7 @@ export default function SettingsPage() {
       }
 
       // A rotation given the backup password opens the backup's copy of a vault
-      // key BEFORE any row is read. The copy is replaced once this rotation
+      // key BEFORE any row is read. The copy is dropped when this rotation
       // commits, so whatever only it opens is carried across now, under the new
       // key, rather than lost with it; and a wrong backup password stops here,
       // with nothing read, instead of silently failing the re-wrap afterwards.
@@ -2555,13 +2587,13 @@ export default function SettingsPage() {
         }
       }
 
-      // Protecting the way back. A rotation (never a re-seal) replaces the backup's
-      // copy of the vault key once it commits, re-wrapped with the backup password
-      // or dropped without it, and after a master password reset that copy may be
-      // the only key left that opens the rows this one cannot. So when rows stay
-      // unopened, the account stores a copy and no backup password was typed (which
-      // would have tried the copy above), this stops before sending anything until
-      // the user either types it or confirms the rotation anyway.
+      // Protecting the way back. A rotation (never a re-seal) drops the backup's copy
+      // of the vault key when it commits (the server does, in the same write), and a
+      // new one is made only with the backup password; after a master password reset
+      // that copy may be the only key left that opens the rows this one cannot. So when
+      // rows stay unopened, the account stores a copy and no backup password was typed
+      // (which would have tried the copy above), this stops before sending anything
+      // until the user either types it or confirms the rotation anyway.
       if (
         !resealing &&
         undecryptable.length > 0 &&
@@ -2695,7 +2727,9 @@ export default function SettingsPage() {
               },
               mek,
             );
-            if (stillLive) copyUpdated = await rewrapBackupAfterRotation(current, oldVaultKey);
+            if (stillLive) {
+              copyUpdated = (await rewrapBackupAfterRotation(current, oldVaultKey)) === 'updated';
+            }
           } catch {
             // The recovery is saved; only the copy's update is left undone.
           }
@@ -2730,21 +2764,19 @@ export default function SettingsPage() {
 
         // Step 5: the backup copy. Not after a re-seal: the key did not change, so
         // the backup's copy of it is still right.
+        let committedProfile: IUserProfile | null = null;
         try {
-          const profileRes = await getProfileApi();
-          const profileData = profileRes.data;
-          if (profileData.success) {
-            // The committed rotation clears the pending wrapper, so this re-read is
-            // also what retires the "finish the interrupted rotation" offer. A
-            // failure here leaves it showing, and the finish path re-reads the
-            // profile before acting, so the stale offer answers "nothing left to
-            // finish" rather than re-committing a superseded key.
-            setProfile(profileData.data);
-            await rewrapBackupAfterRotation(profileData.data, newVaultKey);
-          }
+          // The committed rotation clears the pending wrapper, so this re-read is
+          // also what retires the "finish the interrupted rotation" offer. A
+          // failure here leaves it showing, and the finish path re-reads the
+          // profile before acting, so the stale offer answers "nothing left to
+          // finish" rather than re-committing a superseded key.
+          committedProfile = await readFreshProfile();
         } catch {
-          // Non-critical — backup will still work, just without BWK-encrypted vault key
+          // The rotation stands. The copy cannot be written without this read, which
+          // the warning below says.
         }
+        warnAboutBackupCopy(await rewrapBackupAfterRotation(committedProfile, newVaultKey));
       }
 
       announceRotation(false);
@@ -2794,7 +2826,7 @@ export default function SettingsPage() {
           sentForCommit.wrapper,
           refreshed.vaultKeyVersion ?? 0,
         );
-        await rewrapBackupAfterRotation(refreshed, sentForCommit.newVaultKey);
+        warnAboutBackupCopy(await rewrapBackupAfterRotation(refreshed, sentForCommit.newVaultKey));
         announceRotation(true);
         return;
       }
@@ -2856,7 +2888,14 @@ export default function SettingsPage() {
       setRotatingVaultKey(false);
       setRotationProgress(0);
     }
-  }, [rotationMode, rotationPassword, rotationBackupPassword, rotateAnywayConfirmed, toast]);
+  }, [
+    profile,
+    rotationMode,
+    rotationPassword,
+    rotationBackupPassword,
+    rotateAnywayConfirmed,
+    toast,
+  ]);
 
   /**
    * Is a crashed rotation still outstanding on this account?

@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { AxiosError, AxiosHeaders } from 'axios';
 
 // ---------------------------------------------------------------------------
 // Mock the Axios instance so nothing touches the network or the CSRF flow.
@@ -48,6 +49,7 @@ vi.mock('../src/services/api/client', () => ({
 }));
 
 import { sessionEpoch } from '../src/lib/sessionEpoch';
+import { getApiErrorMessage } from '../src/lib/utils';
 import * as authApi from '../src/services/api/authApi';
 import * as userApi from '../src/services/api/userApi';
 import * as vaultApi from '../src/services/api/vaultApi';
@@ -94,6 +96,7 @@ const SERVER_ROUTES = new Set<string>([
   'DELETE /user',
   // routes/backup.ts — the calls this module wraps so far; the rest of the backup
   // calls are still inline in `BackupSettingsPage` and belong here too.
+  'GET /backup/download',
   'GET /backup/history',
   'PUT /backup/recipients',
   'POST /backup/recipients/confirm',
@@ -648,6 +651,44 @@ describe('backupApi wire contract', () => {
     await backupApi.confirmBackupRecipientApi({ token: 'aaa.bbb.ccc' });
     expectCall(mockPost, 'POST', '/backup/recipients/confirm', { token: 'aaa.bbb.ccc' });
   });
+
+  it('downloads the vault backup as text, handing on the abort signal only when there is one', async () => {
+    mockGet.mockResolvedValue({ data: '{"items":[]}' });
+    expect((await backupApi.downloadBackupApi()).data).toBe('{"items":[]}');
+    expectCall(mockGet, 'GET', '/backup/download', { responseType: 'text' });
+    const { signal } = new AbortController();
+    await backupApi.downloadBackupApi(signal);
+    expect(mockGet).toHaveBeenLastCalledWith('/backup/download', { responseType: 'text', signal });
+  });
+
+  /** A refusal of a text download, whose JSON body Axios leaves unparsed. */
+  const refusal = (status: number, data: unknown): AxiosError =>
+    new AxiosError(`Request failed with status code ${String(status)}`, 'ERR', undefined, null, {
+      status,
+      statusText: '',
+      headers: {},
+      config: { headers: new AxiosHeaders() },
+      data,
+    });
+
+  it('gives a refused download the server’s own sentence back, on the same error', async () => {
+    const error = refusal(409, '{"success":false,"message":"Finish the rotation first."}');
+    mockGet.mockRejectedValue(error);
+    await expect(backupApi.downloadBackupApi()).rejects.toBe(error);
+    expect(getApiErrorMessage(error)).toBe('Finish the rotation first.');
+  });
+
+  it.each([
+    ['a server fault', 500, '{"message":"Internal Server Error"}'],
+    ['a page from a proxy', 413, '<html>too large</html>'],
+    ['a body that is no object', 409, 'null'],
+    ['a body already parsed', 409, { message: 'As it was.' }],
+  ])('leaves the body of %s as it came', async (_case, status, data) => {
+    const error = refusal(status, data);
+    mockGet.mockRejectedValue(error);
+    await expect(backupApi.downloadBackupApi()).rejects.toBe(error);
+    expect(error.response!.data).toBe(data);
+  });
 });
 
 describe('API surface', () => {
@@ -714,6 +755,7 @@ describe('API surface', () => {
       'getBackupHistoryApi',
       'updateBackupRecipientsApi',
       'confirmBackupRecipientApi',
+      'downloadBackupApi',
     ]);
 
     const untested = exported.filter((name) => !covered.has(name));

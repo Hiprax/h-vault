@@ -4992,6 +4992,9 @@ describe('SettingsPage — error paths and branches', () => {
       );
     });
     expect(mockApiPost).toHaveBeenCalledWith('/backup/setup', expect.anything());
+    // One report. The warning about a copy a ROTATION dropped would be wrong here: a
+    // recovery keeps the key, and the server keeps the copy.
+    expect(mockToast).toHaveBeenCalledTimes(1);
     expectSessionUntouched();
   });
 

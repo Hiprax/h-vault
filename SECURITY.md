@@ -1422,6 +1422,39 @@ Every read that decides one of these writes, or hands a session the wrapped key 
 is made against the primary of a replica set, so a deployment whose connection string prefers
 secondaries cannot answer it from a node that has not yet seen the latest rotation.
 
+### A rotation while a backup is being made
+
+A backup carries the account's wrapped vault key, and a copy of that key under the backup key, next
+to entries sealed under it. The keys and the entries are read at different moments, so a rotation
+in between used to give a file whose own keys did not open its entries, mailed or saved as a
+success. Every backup (a download, a manual one, a scheduled one) now reads its keys once, from the
+primary database, refuses to start while a rotation is running or unfinished, and reads them again
+after the last entry: if the vault key, the master password or the backup password changed, a
+download is cut off before its end, a mailed one is not sent, and the backup history says why.
+
+A rotation also removes the stored copy of the key it replaces, in the write that stores the new
+one. Only the browser can make a copy of the new key, and only with the backup password; it used to
+be the browser's request that replaced the old copy, and when that request failed, every later
+backup carried a copy that opened nothing in it. A rotation made from this version on leaves either
+a copy of the new key or none, and Settings says when it leaves none (unless the page is closed
+before it can, or both the rotation's answer and the check after it are lost). A re-seal keeps the key and so the
+copy, and a password reset keeps the copy of the earlier key on purpose (see
+[After a master password reset](#after-a-master-password-reset)).
+
+**A copy that was already out of date before this version cannot be detected.** The server cannot
+open it, and nothing recorded that the browser's request had failed, so backups go on carrying it:
+they restore to this account while its master password is unchanged, but not to another one. The next rotation removes it, and Change
+Backup Password replaces it with a copy of the current key. If Settings lists unreadable entries,
+recover them first: that copy may be the only key that opens them.
+
+What this does not promise is that every entry in a backup opens. Entries that were already
+unreadable are carried as they are. On a database without transactions, a password reset that
+lands while a rotation is running discards the key that rotation is still moving entries to, and a
+backup made after it can hold entries under either key. A backup can also hold an entry whose
+creation was withdrawn a moment later because a rotation had begun, sealed under a key that is no
+longer the account's. And on a replica set, the primary's answer is not proof against a failover
+that rolls a write back.
+
 ### A rotation stopped part way through
 
 A rotation re-encrypts every entry and then swaps the vault key, and on a database that cannot
@@ -1485,7 +1518,7 @@ storage quota.
 
 **One copy of the earlier key usually survives.** Setting up backup encryption stores a copy of the
 vault key sealed under the backup wrapping key, which only the backup password opens, and a reset
-does not touch it. Unless a rotation made since then replaced it, that copy is the key in use before
+does not touch it. Unless a rotation made since then removed it, that copy is the key in use before
 the reset. Settings, **Unreadable Entries**, offers to recover with it: the browser opens the copy
 with your backup password, re-seals under your current key exactly the entries only that copy opens
 (for a document, by re-wrapping its key), and sends that as an ordinary re-seal. Your current key does

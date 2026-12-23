@@ -240,6 +240,31 @@ async function lowerRotationFence(userId: string): Promise<void> {
 }
 
 /**
+ * What a rotation's COMMIT removes from the account, in the same write that stores
+ * the new key. Both topologies' commits use it, and nothing else may.
+ *
+ * - The crash-recovery wrapper: committed, it is redundant (see
+ *   {@link lowerRotationFence}).
+ * - The backup's copy of the vault key (sealed under the backup key, for a restore
+ *   into another account). It is a copy of the key being REPLACED, and the server
+ *   cannot make one of the new key. Left in place, it went into every later backup
+ *   beside rows it does not open, unless the browser's follow-up request replaced
+ *   it. Now it is either right or absent: the browser writes a new one when it was
+ *   given the backup password.
+ *
+ * Not for a re-seal, whose key does not change, and not for a password reset, after
+ * which the old copy is the only way back to the old rows.
+ */
+const SUPERSEDED_BY_ROTATION = {
+  pendingEncryptedVaultKey: '',
+  pendingVaultKeyIv: '',
+  pendingVaultKeyTag: '',
+  'settings.backup.bwkEncryptedVaultKey': '',
+  'settings.backup.bwkVaultKeyIv': '',
+  'settings.backup.bwkVaultKeyTag': '',
+} as const;
+
+/**
  * Sends one page of vault items, serialized from the cursor a row at a time.
  *
  * A page is up to 200 rows of up to half a megabyte each, and building it as a lean
@@ -1361,11 +1386,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             {
               $set: userUpdate,
               $inc: { vaultKeyVersion: 1 },
-              $unset: {
-                pendingEncryptedVaultKey: '',
-                pendingVaultKeyIv: '',
-                pendingVaultKeyTag: '',
-              },
+              $unset: SUPERSEDED_BY_ROTATION,
             },
             { session: txnSession },
           );
@@ -2065,11 +2086,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             // value computed from the `user` read above, which happened before the
             // rotation lock was taken.
             $inc: { vaultKeyVersion: 1 },
-            $unset: {
-              pendingEncryptedVaultKey: '',
-              pendingVaultKeyIv: '',
-              pendingVaultKeyTag: '',
-            },
+            $unset: SUPERSEDED_BY_ROTATION,
           });
           if (keyWrite.matchedCount === 0) {
             logger.warn('Vault key rotation aborted: the master password changed mid-rotation', {

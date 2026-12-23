@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router';
+import { isAxiosError } from 'axios';
 import type zxcvbnType from 'zxcvbn';
 import { getZxcvbn } from '../lib/lazyZxcvbn';
 import {
@@ -34,7 +35,11 @@ import { useToast } from '../components/ui/Toast';
 import { useBeforeUnloadWarning } from '../hooks/useBeforeUnloadWarning';
 import { getProfileApi } from '../services/api/userApi';
 import { api } from '../services/api/client';
-import { getBackupHistoryApi, updateBackupRecipientsApi } from '../services/api/backupApi';
+import {
+  downloadBackupApi,
+  getBackupHistoryApi,
+  updateBackupRecipientsApi,
+} from '../services/api/backupApi';
 import { Pagination } from '../components/ui/Pagination';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { decryptVaultField, isBoundField } from '../services/crypto/vaultField';
@@ -613,6 +618,7 @@ export default function BackupSettingsPage() {
     }
     setDownloading(true);
     let decryptedBwk: ArrayBuffer | undefined;
+    let requested = false;
     try {
       // Fetch profile to get backup encryption metadata
       const profileRes = await getProfileApi();
@@ -636,7 +642,8 @@ export default function BackupSettingsPage() {
       }
 
       // Download backup JSON from server
-      const res = await api.get<string>('/backup/download', { responseType: 'text' });
+      requested = true;
+      const res = await downloadBackupApi();
       const backupJson = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
 
       // Canonicalize: parse and re-serialize to ensure the HMAC is computed
@@ -663,15 +670,23 @@ export default function BackupSettingsPage() {
       toast({ title: 'Backup downloaded with integrity signature', type: 'success' });
       setShowDownloadPassword(false);
       setDownloadBackupPassword('');
-      // `GET /backup/download` writes its own `{ status: 'success', sentTo:
-      // ['download'] }` row — the server has always logged downloads, and this
-      // page has never shown one without a full reload.
-      refreshHistory();
-    } catch {
-      toast({ title: 'Failed to download backup', type: 'error' });
+    } catch (err: unknown) {
+      // A 4xx is shown as the server wrote it: it names what to do next (finish an
+      // interrupted rotation, wait for one that is running). Nothing else says why.
+      const status = isAxiosError(err) ? err.response?.status : undefined;
+      toast({
+        title: 'Failed to download backup',
+        ...(status !== undefined && status >= 400 && status < 500
+          ? { description: getApiErrorMessage(err) }
+          : {}),
+        type: 'error',
+      });
     } finally {
       if (decryptedBwk) cryptoService.clearKey(decryptedBwk);
       setDownloading(false);
+      // The server writes its own history row for a download, a failed one when it
+      // was cut off part-way, so the list is read again whatever came back.
+      if (requested) refreshHistory();
     }
   }, [downloadBackupPassword, refreshHistory, toast]);
 

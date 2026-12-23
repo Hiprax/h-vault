@@ -114,6 +114,19 @@ describe('Vault key rotation — transaction (replica-set) branch', () => {
     const itemId2 = await createItemViaApi();
     const folderId = await createFolderViaApi();
 
+    // The backup's copy of the vault key this rotation replaces.
+    await User.updateOne(
+      { _id: user.id },
+      {
+        $set: {
+          'settings.backup.isConfigured': true,
+          'settings.backup.bwkEncryptedVaultKey': 'copy-of-the-replaced-key',
+          'settings.backup.bwkVaultKeyIv': 'copy-iv',
+          'settings.backup.bwkVaultKeyTag': 'copy-tag',
+        },
+      },
+    );
+
     // Prove the transaction branch is taken by spying on startSession — the
     // sequential fallback never opens a session.
     const startSessionSpy = vi.spyOn(mongoose, 'startSession');
@@ -180,6 +193,14 @@ describe('Vault key rotation — transaction (replica-set) branch', () => {
     expect(updatedUser!.encryptedVaultKey).toBe('txn-new-vault-key');
     expect(updatedUser!.vaultKeyIv).toBe('txn-new-vault-key-iv');
     expect(updatedUser!.vaultKeyTag).toBe('txn-new-vault-key-tag');
+
+    // The copy of the replaced key left with it; backups stay configured.
+    const { isConfigured, bwkEncryptedVaultKey, bwkVaultKeyIv, bwkVaultKeyTag } =
+      updatedUser!.settings.backup;
+    expect({ isConfigured, copy: [bwkEncryptedVaultKey, bwkVaultKeyIv, bwkVaultKeyTag] }).toEqual({
+      isConfigured: true,
+      copy: [undefined, undefined, undefined],
+    });
 
     // Fence lowered again on the way out.
     expect(updatedUser!.rotationInProgress).toBe(false);

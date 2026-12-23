@@ -36,6 +36,7 @@ import { startBackupScheduler } from '../src/jobs/backupScheduler.js';
 import { suspendThirdPartyRecipients } from '../src/utils/backupRecipients.js';
 import { claimOutboundMail } from '../src/utils/outboundMailBudget.js';
 import { installTestClock, uninstallTestClock } from './clock.js';
+import { duringWalk } from './support/backupCoherence.js';
 import { settleTrackedJobs } from './support/trackedJobs.js';
 import {
   createTestUser,
@@ -581,25 +582,18 @@ describe('the scheduler sends only to confirmed recipients (F-05)', () => {
     expect(audit.map((row) => row.metadata)).toEqual([{ reason: 'no_confirmed_recipient' }]);
   });
 
-  it('a suspension that lands while the run waits stops the mail: recipients are re-read before sending', async () => {
+  it('a suspension that lands during the run stops the mail: recipients are re-read before sending', async () => {
     const user = await scheduledUser();
     await putRecipients(user, ['third@example.org']);
     await confirm(lastConfirmationToken('third@example.org'));
     transport.sent.length = 0;
 
-    // The run's last check before mailing; the account was read at the start.
-    const original = User.exists.bind(User);
-    const spy = vi
-      .spyOn(User, 'exists')
-      .mockImplementationOnce(((...args: unknown[]) =>
-        suspendThirdPartyRecipients(user.id).then(() =>
-          (original as (...a: unknown[]) => unknown)(...args),
-        )) as unknown as typeof User.exists);
-    try {
-      await runScheduledBackup();
-    } finally {
-      spy.mockRestore();
-    }
+    // While the rows are being read: the account was read at the start of the run.
+    const walk = duringWalk('folders', { walk: 1, row: 0 }, () =>
+      suspendThirdPartyRecipients(user.id),
+    );
+    await runScheduledBackup();
+    expect(walk.ran()).toBe(true);
 
     expect(backupMailsTo()).toEqual([]);
     const audit = await AuditLog.find({ userId: user.id, action: 'backup_failed' }).lean();

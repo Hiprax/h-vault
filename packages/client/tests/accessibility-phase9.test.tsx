@@ -354,7 +354,11 @@ afterEach(async () => {
 // 7.1 — useInlineDialog hook tests
 // ==========================================================================
 
-loadBeforeTests(() => import('../src/pages/AuditLogPage'));
+loadBeforeTests(
+  () => import('../src/pages/AuditLogPage'),
+  () => import('../src/components/vault/VaultItemForm'),
+  () => import('../src/components/vault/VaultList'),
+);
 
 describe('7.1 — useInlineDialog hook', () => {
   let useInlineDialog: typeof import('../src/components/ui/Dialog').useInlineDialog;
