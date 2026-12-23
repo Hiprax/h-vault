@@ -1036,11 +1036,13 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
    */
   const unchangedCredentialFilter = { _id: userId, authHash: user.authHash };
 
-  /** What a rotation that lost that race is told. */
+  /**
+   * What a rotation, or a re-seal, that lost that race is told. At most 200
+   * characters, the remedy included: the client cuts a longer one there.
+   */
   const credentialMovedMessage =
     'Vault key rotation failed: the master password for this account was changed while the ' +
-    'rotation was running, so the new vault key would have been sealed under a password that ' +
-    'no longer exists. The vault key was not changed. Sign in again and retry.';
+    'request was running. The vault key was not changed. Sign in again and retry.';
 
   // Track errors from the non-transactional fallback path so that
   // partial failures can be reported in the response.
@@ -1517,19 +1519,30 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
       // key the account still stores. Writing one anyway would offer "finish the
       // interrupted rotation" for a rotation that never happened, and refuse every
       // later rotation until somebody did.
-      await User.updateOne(
-        { _id: userId },
-        {
-          $set: resealing
-            ? { rotationInProgress: true }
-            : {
-                rotationInProgress: true,
-                pendingEncryptedVaultKey: newEncryptedVaultKey,
-                pendingVaultKeyIv: newVaultKeyIv,
-                pendingVaultKeyTag: newVaultKeyTag,
-              },
-        },
-      );
+      //
+      // Conditioned on the credential like the commit below, and for the pending
+      // wrapper's sake: this request proved its password before it took the lock, so a
+      // password change may have committed in between, and a reset (which takes no
+      // lock) at any moment until now. The wrapper is sealed under the MEK of the
+      // password that was proved. Stored over a newer one it could never be opened,
+      // and no abort removes it, so every later rotation and backup would be refused
+      // until the owner discarded it. A miss stops here, with no row rewritten.
+      const marked = await User.updateOne(unchangedCredentialFilter, {
+        $set: resealing
+          ? { rotationInProgress: true }
+          : {
+              rotationInProgress: true,
+              pendingEncryptedVaultKey: newEncryptedVaultKey,
+              pendingVaultKeyIv: newVaultKeyIv,
+              pendingVaultKeyTag: newVaultKeyTag,
+            },
+      });
+      if (marked.matchedCount === 0) {
+        logger.warn('Vault key rotation refused: the master password changed before it began', {
+          userId,
+        });
+        throw httpErrors.conflict(credentialMovedMessage);
+      }
 
       // Helper to roll back successfully-written items and folders to their
       // pre-rotation ciphertext. Best-effort: rollback failures are logged but

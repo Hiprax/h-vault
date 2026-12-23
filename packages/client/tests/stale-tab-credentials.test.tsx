@@ -1,0 +1,617 @@
+/**
+ * Changing the master password, or rotating the vault key, from a tab the account has
+ * moved on from.
+ *
+ * Another tab or browser can reset or change the password while this one is open.
+ * Neither moves the vault key's version, so the server cannot tell that this tab holds
+ * the vault key, or the master key, from before. A change sent from it would store the
+ * old vault key over the new one; a rotation would seal the new vault key under a
+ * password that is gone. Both leave a vault nothing opens, so the tab has to notice.
+ * And when the server refuses a change and ends the session, the reason shown is a
+ * sentence, not `TOKEN_INVALID`.
+ *
+ * The `api` instance, its interceptors, the auth store and the crypto are real; an
+ * adapter stands in for the server and only the password stretch is a plain digest.
+ */
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
+import axios, { AxiosError, type AxiosAdapter, type AxiosResponse } from 'axios';
+import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
+import { loadSettingsLazyModules } from './settingsLazyModules';
+import { loadBeforeTests } from './support/loadBeforeTests';
+import { accessTokenFor } from './support/accessTokens';
+
+const mocks = vi.hoisted(() => ({ toast: vi.fn() }));
+
+vi.mock('../src/components/ui/Toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
+vi.mock('../src/stores/encryptedStorage', () => ({
+  encryptedStorage: {
+    getItem: vi.fn().mockResolvedValue(null),
+    setItem: vi.fn().mockResolvedValue(undefined),
+    removeItem: vi.fn(),
+  },
+  isStorageDegraded: vi.fn().mockReturnValue(false),
+}));
+vi.mock('../src/services/offlineCache', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/services/offlineCache')>()),
+  offlineCache: {
+    clear: vi.fn().mockResolvedValue(undefined),
+    setUser: vi.fn().mockResolvedValue(undefined),
+    getCachedItems: vi.fn().mockResolvedValue([]),
+    getCachedFolders: vi.fn().mockResolvedValue([]),
+  },
+}));
+// It reads the whole vault in the background; not what is under test here.
+vi.mock('../src/components/settings/UnreadableEntriesCard', () => ({
+  UnreadableEntriesCard: () => null,
+}));
+
+import { useAuthStore } from '../src/stores/authStore';
+import { api, clearCsrfToken } from '../src/services/api/client';
+import { cryptoService } from '../src/services/crypto/cryptoService';
+import { advanceSessionEpoch } from '../src/lib/sessionEpoch';
+import { SESSION_ENDED_MESSAGE } from '../src/lib/sessionOwnership';
+import { getZxcvbn } from '../src/lib/lazyZxcvbn';
+
+const USER = { userId: '65a1b2c3d4e5f60718293a4b', email: 'owner@example.com' };
+const CURRENT = 'CurrentMasterPassword1!';
+const NEXT = 'Qw7!nBv4$Zx8#Lp2&Mt6';
+const CHANGE = '/user/change-password';
+const REFRESH = '/auth/refresh';
+const ROTATE = '/vault/items/bulk-reencrypt';
+const VERSION = 4;
+
+const CREDENTIAL_MOVED =
+  'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+  'this change was not applied. Sign in with the newer password.';
+const SESSION_ENDED =
+  'This session has ended, so this change was not applied. Sign in with your newest master password.';
+const OLD_KEY =
+  'This tab still holds the vault key from before a password reset, so nothing was changed. Sign out, sign in again, then change your master password.';
+const STALE_TAB =
+  'Rotation aborted: this page holds a vault key that is no longer the account’s. Reload the app and try again.';
+const ROTATED = 'Vault key rotated successfully';
+const FINISHED = 'Interrupted vault key rotation finished';
+const CHANGED = 'Password changed. Please log in again with your new password.';
+
+interface Wrapper {
+  encrypted: string;
+  iv: string;
+  tag: string;
+}
+type Answer = (config: AxiosResponse['config']) => Promise<AxiosResponse>;
+
+/** The account as the server holds it, and how it answers the requests under test. */
+let stored: { wrapper: Wrapper; vaultKeyVersion: number; pending?: Wrapper };
+let onProfile: Answer;
+let onChange: Answer;
+let onRefresh: Answer;
+/** Every request sent, in order, and the bodies of the password changes. */
+let seen: string[];
+let changes: Record<string, unknown>[];
+let rotations: Record<string, unknown>[];
+
+const answer = (data: unknown): Answer => {
+  return (config) =>
+    Promise.resolve({ data, status: 200, statusText: 'OK', headers: {}, config } as AxiosResponse);
+};
+const refuse = (status: number, message: string): Answer => {
+  return (config) =>
+    Promise.reject(
+      new AxiosError(`Request failed: ${String(status)}`, 'ERR_BAD_REQUEST', config, undefined, {
+        status,
+        statusText: '',
+        data: { success: false, message, statusCode: status, statusText: '' },
+        headers: {},
+        config,
+      }),
+    );
+};
+const count = (url: string): number => seen.filter((entry) => entry === url).length;
+
+const server: AxiosAdapter = (config) => {
+  const url = config.url ?? '';
+  seen.push(url);
+  if (url.includes('csrf-token')) return answer({ data: { csrfToken: 'test-csrf' } })(config);
+  if (url === '/user/profile') return onProfile(config);
+  if (url === REFRESH) return onRefresh(config);
+  if (url === CHANGE) {
+    changes.push(JSON.parse(config.data as string) as Record<string, unknown>);
+    return onChange(config);
+  }
+  if (url === ROTATE) {
+    rotations.push(JSON.parse(config.data as string) as Record<string, unknown>);
+    return answer({ success: true, data: { updatedCount: 0 } })(config);
+  }
+  if (url === '/config') {
+    return answer({
+      success: true,
+      data: { fileEncryption: { maxSizeMB: 50 }, documents: { enabled: false } },
+    })(config);
+  }
+  // An empty vault: what matters here is the key, not the entries.
+  if (url === '/vault/items' || url === '/vault/items/trash' || url === '/folders') {
+    return answer({ success: true, data: [], pagination: { totalPages: 1 } })(config);
+  }
+  if (url === '/auth/logout') return answer({ success: true })(config);
+  return refuse(404, 'Not found')(config);
+};
+
+const digestKey = async (text: string): Promise<CryptoKey> =>
+  crypto.subtle.importKey(
+    'raw',
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)),
+    'AES-GCM',
+    true,
+    ['encrypt', 'decrypt'],
+  );
+
+const profile: Answer = (config) =>
+  answer({
+    success: true,
+    data: {
+      email: USER.email,
+      emailVerified: true,
+      twoFactorEnabled: false,
+      encryptedVaultKey: stored.wrapper.encrypted,
+      vaultKeyIv: stored.wrapper.iv,
+      vaultKeyTag: stored.wrapper.tag,
+      vaultKeyVersion: stored.vaultKeyVersion,
+      interruptedRotation: stored.pending !== undefined,
+      ...(stored.pending === undefined
+        ? {}
+        : {
+            pendingEncryptedVaultKey: stored.pending.encrypted,
+            pendingVaultKeyIv: stored.pending.iv,
+            pendingVaultKeyTag: stored.pending.tag,
+          }),
+      kdfIterations: 600_000,
+      settings: {
+        autoLockTimeout: 15,
+        lockOnHidden: false,
+        lockOnHiddenDelay: 1,
+        clipboardClearTimeout: 30,
+        theme: 'system',
+        backup: { enabled: false, isConfigured: false },
+      },
+    },
+  })(config);
+
+/** A vault key nobody else has, and the wrapper that opens to it under `password`. */
+async function newVaultKey(password: string): Promise<{ key: CryptoKey; wrapper: Wrapper }> {
+  const key = await cryptoService.importVaultKey(cryptoService.generateVaultKey());
+  const mek = await digestKey(`mek:${password}`);
+  return { key, wrapper: await cryptoService.encryptVaultKey(key, mek) };
+}
+
+const originalApiAdapter = api.defaults.adapter;
+const originalAxiosAdapter = axios.defaults.adapter;
+
+beforeAll(loadSettingsLazyModules);
+loadBeforeTests(() => import('../src/pages/SettingsPage'), getZxcvbn);
+
+beforeEach(async () => {
+  vi.spyOn(cryptoService, 'deriveKeys').mockImplementation(async (password) => ({
+    masterEncryptionKey: await digestKey(`mek:${password}`),
+    authKey: new TextEncoder().encode(password).buffer as ArrayBuffer,
+  }));
+  const held = await newVaultKey(CURRENT);
+  stored = { wrapper: held.wrapper, vaultKeyVersion: VERSION };
+  onProfile = profile;
+  onChange = answer({ success: true, data: null });
+  onRefresh = (config) =>
+    answer({ success: true, data: { accessToken: accessTokenFor(USER.userId, 2) } })(config);
+  seen = [];
+  changes = [];
+  rotations = [];
+  clearCsrfToken();
+  localStorage.clear();
+  api.defaults.adapter = server;
+  // The CSRF token is asked for outside the `api` instance.
+  axios.defaults.adapter = server;
+  useAuthStore.setState({
+    accessToken: accessTokenFor(USER.userId),
+    user: USER,
+    isAuthenticated: true,
+    isLocked: false,
+    vaultKey: held.key,
+    mek: await digestKey(`mek:${CURRENT}`),
+    vaultKeyVersion: VERSION,
+  });
+});
+
+afterEach(() => {
+  // Before the store is emptied: the page is subscribed to it.
+  cleanup();
+  if (originalApiAdapter !== undefined) api.defaults.adapter = originalApiAdapter;
+  if (originalAxiosAdapter !== undefined) axios.defaults.adapter = originalAxiosAdapter;
+  clearCsrfToken();
+  vi.restoreAllMocks();
+  mocks.toast.mockReset();
+  useAuthStore.setState({
+    accessToken: null,
+    vaultKey: null,
+    mek: null,
+    user: null,
+    isAuthenticated: false,
+  });
+});
+
+const titles = (): string[] =>
+  mocks.toast.mock.calls.map(([toast]) => (toast as { title: string }).title);
+
+async function openSettings(): Promise<void> {
+  const { default: SettingsPage } = await import('../src/pages/SettingsPage');
+  await act(async () => {
+    render(
+      <MemoryRouter>
+        <SettingsPage />
+      </MemoryRouter>,
+    );
+  });
+}
+
+/** Presses `button` and returns everything the page then said. */
+async function submit(button: string): Promise<string[]> {
+  seen = [];
+  mocks.toast.mockClear();
+  // Real Web Crypto settles outside React's view, so the work runs inside one `act`.
+  await act(async () => {
+    fireEvent.click(screen.getByText(button));
+    // A guard against work that never reports, not an expectation about its speed.
+    await vi.waitFor(() => expect(titles()).not.toHaveLength(0), { timeout: 20_000 });
+  });
+  return titles();
+}
+
+/** Rotates the vault key from the page and returns everything it then said. */
+async function rotate(open: string, confirm: string, password = CURRENT): Promise<string[]> {
+  await openSettings();
+  fireEvent.click(await screen.findByText(open));
+  fireEvent.change(await screen.findByPlaceholderText('Master password'), {
+    target: { value: password },
+  });
+  return submit(confirm);
+}
+
+/** Changes the password from the page and returns everything it then said. */
+async function changePassword(current = CURRENT): Promise<string[]> {
+  await openSettings();
+  fireEvent.click(await screen.findByText('Change'));
+  for (const [field, value] of [
+    ['Current master password', current],
+    ['New master password', NEXT],
+    ['Confirm new password', NEXT],
+  ] as const) {
+    fireEvent.change(screen.getByPlaceholderText(field), { target: { value } });
+  }
+  return submit('Change Password');
+}
+
+/** The vault key a stored wrapper opens to under `password`, compared with `key`. */
+async function opensTo(body: Record<string, unknown>, key: CryptoKey): Promise<boolean> {
+  const raw = await cryptoService.decryptVaultKey(
+    body.newEncryptedVaultKey as string,
+    body.newVaultKeyIv as string,
+    body.newVaultKeyTag as string,
+    await digestKey(`mek:${NEXT}`),
+  );
+  return cryptoService.vaultKeyEqualsRaw(key, raw);
+}
+
+describe('a password change from a tab that holds the vault key from before a reset', () => {
+  it('sends nothing, says how to go on, and keeps the session', async () => {
+    // The reset gave the account a new vault key and left its version where it was.
+    stored.wrapper = (await newVaultKey(CURRENT)).wrapper;
+
+    expect(await changePassword()).toEqual([OLD_KEY]);
+
+    expect(count(CHANGE)).toBe(0);
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it('releases both keys derived from the passwords when it refuses', async () => {
+    stored.wrapper = (await newVaultKey(CURRENT)).wrapper;
+    const derived: CryptoKey[] = [];
+    vi.mocked(cryptoService.deriveKeys).mockImplementation(async (password) => {
+      const masterEncryptionKey = await digestKey(`mek:${password}`);
+      derived.push(masterEncryptionKey);
+      return {
+        masterEncryptionKey,
+        authKey: new TextEncoder().encode(password).buffer as ArrayBuffer,
+      };
+    });
+    const released = vi.spyOn(cryptoService, 'clearCryptoKey');
+
+    await changePassword();
+
+    expect(derived).toHaveLength(2);
+    for (const key of derived) expect(released.mock.calls.map(([k]) => k)).toContain(key);
+  });
+
+  it('sends nothing when the account cannot be read first', async () => {
+    const key = useAuthStore.getState().vaultKey;
+    let reads = 0;
+    onProfile = (config) => {
+      reads += 1;
+      // The page's own read on opening is answered; the one before the change is not.
+      return reads === 1 ? profile(config) : refuse(503, 'Service Unavailable')(config);
+    };
+
+    expect(await changePassword()).toEqual(['Failed to change password']);
+
+    expect(count(CHANGE)).toBe(0);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, vaultKey: key });
+  });
+
+  it('says the session ended when it did while the account was read', async () => {
+    // What came back can be the next account's, whose key this tab never held.
+    const theirs = await newVaultKey(CURRENT);
+    let reads = 0;
+    onProfile = (config) => {
+      reads += 1;
+      if (reads > 1) {
+        stored.wrapper = theirs.wrapper;
+        advanceSessionEpoch();
+      }
+      return profile(config);
+    };
+
+    expect(await changePassword()).toEqual([SESSION_ENDED_MESSAGE]);
+
+    expect(count(CHANGE)).toBe(0);
+  });
+
+  it('sends the change when the key it holds is the account’s', async () => {
+    const key = useAuthStore.getState().vaultKey!;
+
+    expect(await changePassword()).toEqual([CHANGED]);
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ vaultKeyVersion: VERSION });
+    expect(await opensTo(changes[0]!, key)).toBe(true);
+  });
+
+  it.each([
+    ['sends the change when the key is current', false, CHANGED, 1],
+    ['sends nothing when a reset replaced the key', true, OLD_KEY, 0],
+  ])('on an account that has never rotated, %s', async (_what, reset, said, sent) => {
+    // Such an account stores no version, which stands for the 0 this tab holds.
+    useAuthStore.setState({ vaultKeyVersion: 0 });
+    if (reset) stored.wrapper = (await newVaultKey(CURRENT)).wrapper;
+    onProfile = async (config) => {
+      const response = await profile(config);
+      delete (response.data as { data: Record<string, unknown> }).data.vaultKeyVersion;
+      return response;
+    };
+
+    expect(await changePassword()).toEqual([said]);
+    expect(changes).toHaveLength(sent);
+  });
+
+  it('carries the interrupted rotation’s key as it is now, not as the page first read it', async () => {
+    // Elsewhere, the first interrupted rotation was given up for a second one, which was
+    // interrupted too. Its key is the one the change has to carry.
+    stored.pending = (await newVaultKey(CURRENT)).wrapper;
+    const second = await newVaultKey(CURRENT);
+    let reads = 0;
+    onProfile = (config) => {
+      reads += 1;
+      if (reads > 1) stored.pending = second.wrapper;
+      return profile(config);
+    };
+
+    expect(await changePassword()).toEqual([CHANGED]);
+
+    const [body] = changes;
+    const carried = {
+      newEncryptedVaultKey: body?.newPendingEncryptedVaultKey,
+      newVaultKeyIv: body?.newPendingVaultKeyIv,
+      newVaultKeyTag: body?.newPendingVaultKeyTag,
+    };
+    expect(await opensTo(carried, second.key)).toBe(true);
+  });
+
+  it('carries the interrupted rotation’s key after the password was changed elsewhere', async () => {
+    // Same vault key, newer master key: this tab's own no longer opens either wrapper.
+    const key = useAuthStore.getState().vaultKey!;
+    const pending = await newVaultKey(CURRENT);
+    stored.pending = pending.wrapper;
+    useAuthStore.setState({ mek: await digestKey('mek:TheMasterPasswordBefore1!') });
+
+    expect(await changePassword()).toEqual([CHANGED]);
+
+    const [body] = changes;
+    expect(await opensTo(body!, key)).toBe(true);
+    const carried = {
+      newEncryptedVaultKey: body?.newPendingEncryptedVaultKey,
+      newVaultKeyIv: body?.newPendingVaultKeyIv,
+      newVaultKeyTag: body?.newPendingVaultKeyTag,
+    };
+    expect(await opensTo(carried, pending.key)).toBe(true);
+  });
+
+  it('leaves a wrong current password to the server, which answers it once', async () => {
+    onChange = refuse(401, MASTER_PASSWORD_PROOF_REFUSED_MESSAGE);
+
+    expect(await changePassword('NotTheMasterPassword1!')).toEqual([
+      MASTER_PASSWORD_PROOF_REFUSED_MESSAGE,
+    ]);
+
+    expect(count(CHANGE)).toBe(1);
+    expect(count(REFRESH)).toBe(0);
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it('still recovers from a rotation, which does move the version', async () => {
+    const live = await newVaultKey(CURRENT);
+    stored = { wrapper: live.wrapper, vaultKeyVersion: VERSION + 1 };
+    onChange = (config) =>
+      changes.length === 1
+        ? Promise.reject(
+            new AxiosError('Request failed: 409', 'ERR_BAD_REQUEST', config, undefined, {
+              status: 409,
+              statusText: '',
+              data: {
+                success: false,
+                message: 'The vault key was rotated elsewhere.',
+                data: { vaultKeyVersion: VERSION + 1 },
+              },
+              headers: {},
+              config,
+            }),
+          )
+        : answer({ success: true, data: null })(config);
+
+    expect(await changePassword()).toEqual([CHANGED]);
+
+    expect(changes.map((body) => body.vaultKeyVersion)).toEqual([VERSION, VERSION + 1]);
+    expect(await opensTo(changes[1]!, live.key)).toBe(true);
+  });
+});
+
+describe('a password change the server refuses because the password moved elsewhere', () => {
+  it('says the session ended, never the refresh code, when it has', async () => {
+    onChange = refuse(401, CREDENTIAL_MOVED);
+    onRefresh = refuse(401, 'TOKEN_INVALID');
+
+    expect(await changePassword()).toEqual([SESSION_ENDED]);
+
+    expect(count(CHANGE)).toBe(1);
+    expect(count(REFRESH)).toBe(1);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, vaultKey: null });
+  });
+
+  it('says so too when the session had ended before the change was sent', async () => {
+    let reads = 0;
+    onProfile = (config) => {
+      reads += 1;
+      return reads === 1 ? profile(config) : refuse(401, 'Invalid or expired token')(config);
+    };
+    onRefresh = refuse(401, 'TOKEN_INVALID');
+
+    expect(await changePassword()).toEqual([SESSION_ENDED]);
+
+    expect(count(CHANGE)).toBe(0);
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+  });
+
+  it('shows the server’s own sentence when the session is still good', async () => {
+    // Signed in again in another tab: the refresh works, and the change is asked once more.
+    onChange = refuse(401, CREDENTIAL_MOVED);
+
+    expect(await changePassword()).toEqual([CREDENTIAL_MOVED]);
+
+    expect(count(CHANGE)).toBe(2);
+    expect(count(REFRESH)).toBe(1);
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it.each([
+    [
+      429,
+      'Too many requests, please try again later.',
+      'Too many requests, please try again later.',
+    ],
+    [503, 'Service Unavailable', 'Failed to change password'],
+  ])('keeps the session when the refresh only failed with a %i', async (status, message, said) => {
+    onChange = refuse(401, CREDENTIAL_MOVED);
+    onRefresh = refuse(status, message);
+
+    expect(await changePassword()).toEqual([said]);
+
+    expect(count(CHANGE)).toBe(1);
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+});
+
+describe('a vault key rotation from a tab the account has moved on from', () => {
+  it.each([
+    ['another vault key under the same password', CURRENT, CURRENT],
+    ['another vault key under a new password', NEXT, NEXT],
+  ])('sends nothing after a reset gave the account %s', async (_what, sealedBy, typed) => {
+    stored.wrapper = (await newVaultKey(sealedBy)).wrapper;
+
+    expect(await rotate('Rotate Key', 'Confirm Rotation', typed)).toEqual([STALE_TAB]);
+
+    expect(rotations).toHaveLength(0);
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true });
+  });
+
+  it('sends nothing after the password was changed elsewhere, though the vault key is the same', async () => {
+    // Every entry still opens here, so nothing else would stop it; but the new key would
+    // be sealed under the master key of the password that is gone.
+    const key = useAuthStore.getState().vaultKey!;
+    stored.wrapper = await cryptoService.encryptVaultKey(key, await digestKey(`mek:${NEXT}`));
+
+    expect(await rotate('Rotate Key', 'Confirm Rotation', NEXT)).toEqual([STALE_TAB]);
+
+    expect(rotations).toHaveLength(0);
+    expect(useAuthStore.getState().vaultKey).toBe(key);
+  });
+
+  it('does not abandon an interrupted rotation for a new key', async () => {
+    const mek = await digestKey(`mek:${NEXT}`);
+    stored.wrapper = await cryptoService.encryptVaultKey(useAuthStore.getState().vaultKey!, mek);
+    stored.pending = (await newVaultKey(NEXT)).wrapper;
+
+    expect(
+      await rotate(
+        'Rotate with a new key instead, abandoning the interrupted one',
+        'Confirm Rotation',
+        NEXT,
+      ),
+    ).toEqual([STALE_TAB]);
+
+    expect(rotations).toHaveLength(0);
+  });
+
+  it('leaves a rotation made elsewhere to the server, which refuses it by its version', async () => {
+    stored = { wrapper: (await newVaultKey(CURRENT)).wrapper, vaultKeyVersion: VERSION + 1 };
+
+    await rotate('Rotate Key', 'Confirm Rotation');
+
+    expect(rotations.map((body) => body.vaultKeyVersion)).toEqual([VERSION]);
+  });
+
+  it('does not finish an interrupted rotation, nor say its entries are lost', async () => {
+    const key = useAuthStore.getState().vaultKey!;
+    const mek = await digestKey(`mek:${NEXT}`);
+    stored.wrapper = await cryptoService.encryptVaultKey(key, mek);
+    stored.pending = (await newVaultKey(NEXT)).wrapper;
+
+    expect(await rotate('Finish Rotation', 'Confirm Rotation', NEXT)).toEqual([STALE_TAB]);
+
+    expect(rotations).toHaveLength(0);
+  });
+
+  it('sends nothing when the account cannot be read first', async () => {
+    let reads = 0;
+    onProfile = (config) => {
+      reads += 1;
+      return reads === 1 ? profile(config) : refuse(503, 'Service Unavailable')(config);
+    };
+
+    expect(await rotate('Rotate Key', 'Confirm Rotation')).toHaveLength(1);
+
+    expect(titles()).not.toContain(ROTATED);
+    expect(rotations).toHaveLength(0);
+  });
+
+  it('rotates when both keys are still the account’s', async () => {
+    expect(await rotate('Rotate Key', 'Confirm Rotation')).toContain(ROTATED);
+
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]).toMatchObject({ vaultKeyVersion: VERSION });
+  });
+
+  it('finishes an interrupted rotation when both keys are still the account’s', async () => {
+    stored.pending = (await newVaultKey(CURRENT)).wrapper;
+
+    expect(await rotate('Finish Rotation', 'Confirm Rotation')).toContain(FINISHED);
+
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]).toMatchObject({ newEncryptedVaultKey: stored.pending.encrypted });
+  });
+});

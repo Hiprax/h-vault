@@ -2011,7 +2011,9 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
     throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   }
 
-  const user = await User.findById(payload.userId).select('+authHash');
+  // From the primary: a lagging secondary could still show the credential another
+  // reset, or a password change, has already replaced.
+  const user = await User.findById(payload.userId).read('primary').select('+authHash');
   // An account being erased is answered as an unknown one, before anything is
   // written. It cannot be signed in to, refreshed or used with a session, so a new
   // password would restore nothing; completing the reset would only answer
@@ -2037,76 +2039,129 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
 
   const hashedAuth = await bcrypt.hash(newAuthHash, config.BCRYPT_ROUNDS);
 
-  // Revoke all existing sessions BEFORE saving the new password. If the save
-  // fails after revocation, the user just has to log in again with their new
-  // credentials once the reset finishes. The reverse ordering would leave
-  // stale refresh tokens valid after a password change, which is a security
-  // issue. For strong guarantees on replica sets, a transaction would be
-  // preferable, but sequential-delete-first is safe under any failure mode.
-  await RefreshToken.deleteMany({ userId: user._id });
+  // The link is good for the credential it names and nothing else, and hashing the
+  // new password takes long enough for another reset, or a password change, to
+  // replace that credential. So the write is conditioned on it: of any number of
+  // requests that proved one credential, exactly one replaces it. `authHash` alone
+  // decides that: bcrypt salts every hash afresh, so a change always moves it, even
+  // one back to the same password.
+  const provenCredential = {
+    _id: user._id,
+    authHash: user.authHash,
+    deletionPending: { $ne: true },
+  };
 
-  // A password reset invalidates every existing session; the second-factor trust
-  // that let devices skip 2FA must drop with them (§1.5 site 1), or a device
-  // trusted under the old password would still bypass 2FA after the reset. How
-  // many went is recorded on the audit row below (F-16).
-  const trustedDevicesRevoked = await revokeTrustedDevices(user._id);
-  // And every device proof: a reset changes the footing every one was granted on.
-  await revokeDeviceProofs(user._id);
-  // And every sign-in waiting for its second factor: each was granted by a proof
-  // of the password this reset replaces.
-  await revokeTwoFactorChallenges(user._id);
-  // And every third-party backup recipient: suspended, its mailed links dead, until
-  // the owner approves the list again with the new master password. Before the
-  // save, like the revocations: a failure after it leaves the account suspended
-  // rather than still mailing an address somebody who held it may have added. (The
-  // save below writes only the paths it changed, so it cannot put them back.)
-  let suspendedRecipients = await suspendThirdPartyRecipients(user._id);
+  /**
+   * Everything the old password granted, revoked BEFORE the new credential is
+   * stored: a failure in between costs the owner a sign-in, the reverse order would
+   * leave the old password's sessions valid. Each step takes the transaction's
+   * session where there is one.
+   */
+  const revokeOldFooting = async (session?: mongoose.ClientSession) => {
+    const scope = session ? { session } : {};
+    await RefreshToken.deleteMany({ userId: user._id }, scope);
+    // The second-factor trust that let devices skip 2FA drops with the sessions
+    // (§1.5 site 1), or a device trusted under the old password would still bypass
+    // 2FA after the reset. How many went is recorded on the audit row (F-16).
+    const trustedDevices = await revokeTrustedDevices(user._id, session);
+    // And every device proof: a reset changes the footing every one was granted on.
+    await revokeDeviceProofs(user._id, scope);
+    // And every sign-in waiting for its second factor: each was granted by a proof
+    // of the password this reset replaces.
+    await revokeTwoFactorChallenges(user._id, scope);
+    // And every third-party backup recipient: suspended, its mailed links dead, until
+    // the owner approves the list again with the new master password. A failure after
+    // it leaves the account suspended rather than still mailing an address somebody
+    // who held it may have added.
+    const recipients = await suspendThirdPartyRecipients(user._id, session);
+    return { trustedDevices, recipients };
+  };
 
-  user.authHash = hashedAuth;
-  user.encryptedVaultKey = newEncryptedVaultKey;
-  user.vaultKeyIv = newVaultKeyIv;
-  user.vaultKeyTag = newVaultKeyTag;
-  // An interrupted rotation's wrapper is dropped HERE, and this is the one place
-  // dropping it is correct rather than destructive.
-  //
-  // `changePassword` re-wraps that key under the new MEK because the key is still
-  // the only way to read the rows the crashed rotation had already re-sealed. A
-  // RESET cannot: it is reached without the old master password, so the old MEK
-  // does not exist anywhere and the client mints a brand-new vault key. No row in
-  // the account opens under that key (`ResetPasswordPage` says so before the user
-  // confirms), and the pending wrapper is sealed under the lost MEK, so it is not
-  // a key any more, just ciphertext nothing can open: the rows the crashed rotation
-  // had moved under it are lost with it. Rows still under the OLD live key are
-  // not necessarily lost: `settings.backup` keeps the copy of that key sealed
-  // under the backup wrapping key, which this reset deliberately leaves alone, and
-  // Settings recovers them with it (a re-seal under the new key).
-  //
-  // Keeping it is not neutral. `getProfile` derives `interruptedRotation` from
-  // its presence, so the Settings page would offer to finish a rotation that can
-  // never be finished, for ever; and `bulkReEncrypt`'s outstanding-rotation guard
-  // reads the same field, so every future rotation on the account would be
-  // refused until the user discarded a wrapper nothing had told them about.
-  user.pendingEncryptedVaultKey = undefined;
-  user.pendingVaultKeyIv = undefined;
-  user.pendingVaultKeyTag = undefined;
-  // Same reasoning for the write fence: a reset that lands while a rotation was
-  // still flagged would otherwise leave the account refusing its own writes until
-  // the next login lowered it, over a rotation whose subject no longer exists.
-  user.rotationInProgress = false;
-  clearLockoutStateOnDocument(user, 'password');
-  user.passwordChangedAt = new Date();
-  try {
-    await user.save();
-  } catch (error) {
-    // The row was erased between the read above and this write: a dead link.
-    if (error instanceof mongoose.Error.DocumentNotFoundError) {
+  /** The one write that replaces the credential, or the answer a dead link gets. */
+  const storeNewCredential = async (session?: mongoose.ClientSession): Promise<void> => {
+    // Built per attempt: the driver may run a transaction again, and a
+    // `passwordChangedAt` from the first attempt would let an access token issued
+    // in between outlive the password.
+    const lockoutCleared = lockoutClearUpdate('password');
+    const written = await User.updateOne(
+      provenCredential,
+      {
+        $set: {
+          ...lockoutCleared.$set,
+          authHash: hashedAuth,
+          encryptedVaultKey: newEncryptedVaultKey,
+          vaultKeyIv: newVaultKeyIv,
+          vaultKeyTag: newVaultKeyTag,
+          passwordChangedAt: new Date(),
+          // The write fence, for the same reason as the pending wrapper below: a
+          // reset that lands while a rotation was still flagged would otherwise leave
+          // the account refusing its own writes until the next login lowered it, over
+          // a rotation whose subject no longer exists.
+          rotationInProgress: false,
+        },
+        $unset: {
+          ...lockoutCleared.$unset,
+          // An interrupted rotation's wrapper is dropped HERE, and this is the one
+          // place dropping it is correct rather than destructive.
+          //
+          // `changePassword` re-wraps that key under the new MEK because the key is
+          // still the only way to read the rows the crashed rotation had already
+          // re-sealed. A RESET cannot: it is reached without the old master password,
+          // so the old MEK does not exist anywhere and the client mints a brand-new
+          // vault key. No row in the account opens under that key (`ResetPasswordPage`
+          // says so before the user confirms), and the pending wrapper is sealed under
+          // the lost MEK, so it is not a key any more, just ciphertext nothing can
+          // open: the rows the crashed rotation had moved under it are lost with it.
+          // Rows still under the OLD live key are not necessarily lost:
+          // `settings.backup` keeps the copy of that key sealed under the backup
+          // wrapping key, which this reset deliberately leaves alone, and Settings
+          // recovers them with it (a re-seal under the new key).
+          //
+          // Keeping it is not neutral. `getProfile` derives `interruptedRotation` from
+          // its presence, so the Settings page would offer to finish a rotation that
+          // can never be finished, for ever; and `bulkReEncrypt`'s outstanding-rotation
+          // guard reads the same field, so every future rotation on the account would
+          // be refused until the user discarded a wrapper nothing had told them about.
+          pendingEncryptedVaultKey: 1,
+          pendingVaultKeyIv: 1,
+          pendingVaultKeyTag: 1,
+        },
+      },
+      session ? { session } : {},
+    );
+    if (written.matchedCount === 0) {
       throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
     }
-    throw error;
+  };
+
+  const transactional = supportsTransactions(mongoose.connection);
+  let revoked = { trustedDevices: 0, recipients: 0 };
+  if (transactional) {
+    const session = await mongoose.startSession();
+    try {
+      // Assigned, never added to: the driver may run the callback again. A link that
+      // turns out to be dead throws, which takes every revocation back.
+      await session.withTransaction(async () => {
+        revoked = await revokeOldFooting(session);
+        await storeNewCredential(session);
+      });
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    // No transaction to take the revocations back, so the credential is looked at
+    // once more before the first of them. A loser that passes this look and then
+    // misses its write has still ended every session, the winner's new one included:
+    // the owner signs in again.
+    if (!(await User.exists(provenCredential).read('primary'))) {
+      throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
+    }
+    revoked = await revokeOldFooting();
+    await storeNewCredential();
   }
-  // And an erasure that CLAIMED the account in that same interval: the write above
-  // landed on a row that is being deleted, so nothing more is written for it (no
-  // opt-out change, no audit row, no notice) and the link is answered as dead.
+  // An erasure that claims the account right AFTER the write: nothing more is written
+  // for it (no opt-out change, no audit row, no notice) and the link is answered as
+  // dead.
   if (!(await User.exists({ _id: user._id, deletionPending: { $ne: true } }).read('primary'))) {
     throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   }
@@ -2114,8 +2169,8 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
   // email is turned back on (F-26): whoever held the old password could have turned
   // them off, and the recovered owner must hear about what happens next. The
   // optional ones are left as the owner chose them. Unconditional and AFTER the
-  // save: an opt-out written with a proof of the OLD password between this request's
-  // read and its save is cleared too (none can land after it, since that write is
+  // write: an opt-out written with a proof of the OLD password between this request's
+  // read and its write is cleared too (none can land after it, since that write is
   // conditioned on the credential it proved).
   await User.updateOne(
     { _id: user._id },
@@ -2130,15 +2185,17 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
   );
   // And once more AFTER the new credential is stored: a recipient-list update
   // carrying a proof of the OLD password could have landed between the first
-  // suspension and the save (its write is conditioned on the credential it proved,
-  // so none can land after this point).
-  suspendedRecipients += await suspendThirdPartyRecipients(user._id);
+  // suspension and the write (its write is conditioned on the credential it proved,
+  // so none can land after this point). Not after a transaction: the list update
+  // writes the same account row, so it cannot interleave with one.
+  const suspendedRecipients =
+    revoked.recipients + (transactional ? 0 : await suspendThirdPartyRecipients(user._id));
 
   const resetCtx = getRequestContext(req);
   await createAuditLog(
     user._id.toString(),
     'password_change',
-    { method: 'reset', trustedDevicesRevoked },
+    { method: 'reset', trustedDevicesRevoked: revoked.trustedDevices },
     resetCtx.ip,
     resetCtx.userAgent,
   );

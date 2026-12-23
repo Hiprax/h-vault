@@ -1167,8 +1167,9 @@ describe('SettingsPage', () => {
       },
     };
 
-    // First call: page load, second call: during rotation step 5
+    // Page load, then the read before the rotation, then the one in its step 5.
     mockGetProfileApi
+      .mockResolvedValueOnce({ data: { success: true, data: defaultProfile } })
       .mockResolvedValueOnce({ data: { success: true, data: defaultProfile } })
       .mockResolvedValueOnce({ data: backupProfile });
 
@@ -1233,8 +1234,8 @@ describe('SettingsPage', () => {
     };
 
     // The THIRD read is the one the rotation takes after it commits (the first is
-    // the page's, the second the one a typed backup password takes before any row
-    // is read, to open the backup's copy of a key), and it reports a generation
+    // the page's, the second the one before the rotation, which also serves a typed
+    // backup password to open the backup's copy of a key), and it reports a generation
     // that is neither the store's (2) nor absent. That makes
     // the send site below discriminable three ways: the profile's number is 3,
     // `useAuthStore.getState().vaultKeyVersion` is 2, and a deleted line sends
@@ -1327,20 +1328,23 @@ describe('SettingsPage', () => {
       },
     };
 
-    // The SECOND read is the one the rotation takes after it commits, and it
-    // reports a generation that is neither the store's (2) nor absent. That makes
+    // The page load, the read before the rotation, and then the THIRD read, which
+    // is the one the rotation takes after it commits, and it reports a generation that is neither the store's (2) nor absent. That makes
     // the send site below discriminable three ways: the profile's number is 3,
     // `useAuthStore.getState().vaultKeyVersion` is 2, and a deleted line sends
     // nothing at all. Without that spread this assertion would pass against the
     // wrong source — which matters, because the whole block is wrapped in a
     // `catch` that treats a failure as non-critical, so the server's 409 would be
     // swallowed and the stale BWK-wrapped vault key would simply never be updated.
-    mockGetProfileApi.mockResolvedValueOnce({ data: backupProfile }).mockResolvedValueOnce({
-      data: {
-        ...backupProfile,
-        data: { ...backupProfile.data, vaultKeyVersion: 3 },
-      },
-    });
+    mockGetProfileApi
+      .mockResolvedValueOnce({ data: backupProfile })
+      .mockResolvedValueOnce({ data: backupProfile })
+      .mockResolvedValueOnce({
+        data: {
+          ...backupProfile,
+          data: { ...backupProfile.data, vaultKeyVersion: 3 },
+        },
+      });
 
     answerConfigWithoutDocuments();
     mockApiPost.mockResolvedValue({ data: { success: true } });

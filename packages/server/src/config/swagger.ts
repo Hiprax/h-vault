@@ -3233,7 +3233,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Reset password with token',
         description:
-          'Resets the master password using a valid reset token. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients), and cancels every open two-factor challenge. An account whose deletion has begun is answered 400 `TOKEN_INVALID`, like a dead link, before anything is written (and, when the deletion begins between the read and the write, nothing further is written: no audit entry and no email). Rate limited: 20 req/IP per 15 min.',
+          'Resets the master password using a valid reset token. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients), and cancels every open two-factor challenge. An account whose deletion has begun is answered 400 `TOKEN_INVALID`, like a dead link, before anything is written (and, when the deletion begins between the read and the write, nothing further is written: no audit entry and no email). A link replaces only the password it was mailed for: of several requests carrying it at once, one is applied and the others are answered 400 `TOKEN_INVALID`. Rate limited: 20 req/IP per 15 min.',
         requestBody: jsonRequestBody('ResetPasswordRequest'),
         responses: {
           200: successResponse('Password reset successful'),
@@ -3781,7 +3781,9 @@ export const swaggerSpec: JsonObject = {
         requestBody: jsonRequestBody('ChangePasswordRequest'),
         responses: {
           200: successResponse('Password changed'),
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: errorResponse(
+            'Not signed in, a wrong current password, an account that is gone or being deleted, or a master password that a reset or another change replaced while this request was being handled. In every case the password and the wrapped vault key are left as they were. Only the wrong-password answer leaves the session known to be good.',
+          ),
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
             'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with all three of those fields.' +

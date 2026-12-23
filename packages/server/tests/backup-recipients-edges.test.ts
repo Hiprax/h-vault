@@ -69,6 +69,23 @@ vi.mock('../src/config/index.js', async (importOriginal) => {
   };
 });
 
+/** Every error line any module logged. */
+const errorLines = vi.hoisted(() => ({ list: [] as string[] }));
+vi.mock('../src/utils/logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/utils/logger.js')>();
+  return {
+    ...actual,
+    createModuleLogger: (module: string) => {
+      const log = actual.createModuleLogger(module);
+      vi.spyOn(log, 'error').mockImplementation((message: unknown) => {
+        errorLines.list.push(String(message));
+        return log;
+      });
+      return log;
+    },
+  };
+});
+
 const cronCallbacks = vi.hoisted(() => ({ list: [] as (() => Promise<void>)[] }));
 vi.mock('node-cron', () => ({
   default: {
@@ -309,6 +326,7 @@ describe('the scheduler at the edges', () => {
         String(doc.userId) === failing.id
           ? Promise.reject(new Error('backup log unavailable'))
           : (original as (d: unknown) => unknown)(doc)) as unknown as typeof BackupLog.create);
+    errorLines.list = [];
     try {
       await runScheduledBackup();
     } finally {
@@ -316,6 +334,10 @@ describe('the scheduler at the edges', () => {
     }
 
     expect(backupMailsTo()).toEqual(['fine@example.org']);
+    // The log is the only trace of it: whose backup, and why it went unrecorded.
+    const lines = errorLines.list.filter((line) => line.includes(failing.id));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('backup log unavailable');
   });
 
   it('skips the not-sent notice when the day budget is spent, and logs a notice the relay refuses', async () => {

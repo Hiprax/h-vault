@@ -62,17 +62,33 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import app from '../src/app.js';
 import { User } from '../src/models/User.js';
 import { RefreshToken } from '../src/models/RefreshToken.js';
 import { TrustedDevice } from '../src/models/TrustedDevice.js';
 import { AuditLog } from '../src/models/AuditLog.js';
+import { Challenge } from '../src/models/Challenge.js';
+import { DeviceProof } from '../src/models/DeviceProof.js';
+import { VaultItem } from '../src/models/VaultItem.js';
 import { hashToken } from '../src/utils/token.js';
 import { supportsTransactions } from '../src/utils/transactionSupport.js';
 import { vaultKeyVersionOf, vaultRotationLockName } from '../src/utils/controllerHelpers.js';
 import * as jobLock from '../src/utils/jobLock.js';
 import { JobLock } from '../src/models/JobLock.js';
-import { createTestUser, authHeader, getCsrf, type TestUser } from './helpers.js';
+import { SESSION_INVALID_MESSAGE } from '../src/constants/index.js';
+import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
+import {
+  createTestUser,
+  authHeader,
+  deriveTestPurposeKey,
+  generateStateHash,
+  getCsrf,
+  seedItem,
+  type TestUser,
+} from './helpers.js';
+import { seedConfirmedRecipients } from './support/backupRecipients.js';
+import { gate, untilParked } from './support/parking.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 import { useReplicaSetConnection } from './mongoHarness.js';
 
@@ -590,7 +606,7 @@ function defineChangePasswordGuardCases(expectTransactions: boolean): void {
     expect(res.body.data).toEqual({ vaultKeyVersion: 1 });
     // The number the refusal hands back is read from the primary, or a lagging
     // secondary would send the client back with the generation it already holds.
-    expectReadFromPrimary(reads, 'User', 'vaultKeyVersion');
+    expectReadFromPrimary(reads, 'User', 'authHash deletionPending vaultKeyVersion');
     const after = await User.findById(user.id).lean();
     // The wrapper the request carried was legitimate when it was built and is
     // stale by the time it arrives, so it must not be stored.
@@ -765,8 +781,334 @@ function defineChangePasswordGuardCases(expectTransactions: boolean): void {
       expect(await passwordStillWorks(user.rawPassword)).toBe(false);
       // The rotation left nothing wedged.
       expect(after?.rotationInProgress).toBe(false);
+      // Nor a wrapper sealed under the password it proved, which nobody has any more: it
+      // would refuse every later rotation and backup until the owner discarded it.
+      expect(after?.pendingEncryptedVaultKey).toBeUndefined();
+      expect(after?.pendingVaultKeyIv).toBeUndefined();
+      expect(after?.pendingVaultKeyTag).toBeUndefined();
       expect(await JobLock.countDocuments({ jobName: vaultRotationLockName(user.id) })).toBe(0);
     });
+  });
+
+  /**
+   * F12: the change commits only over the credential it proved, and says why not.
+   *
+   * The write was conditioned on the vault key's generation alone, and a password
+   * reset never moves that: a change still in flight when a reset committed put the
+   * old key's wrapper and its own password over the reset's.
+   */
+  describe('when the credential it proved is no longer the stored one', () => {
+    const MOVED_MESSAGE =
+      'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+      'this change was not applied. Sign in with the newer password.';
+
+    const WINNER = {
+      newAuthHash: 'winner-auth-hash',
+      newEncryptedVaultKey: 'winner-wrapper',
+      newVaultKeyIv: 'winner-iv',
+      newVaultKeyTag: 'winner-tag',
+    } as const;
+
+    /** Holds the change this file sends once it has proved its password, before its lock. */
+    function parkTheChange(): { parked: Promise<void>; release: () => void } {
+      const realHash = bcrypt.hash.bind(bcrypt) as (data: string, r: number) => Promise<string>;
+      const arrived = gate();
+      const held = gate();
+      vi.spyOn(bcrypt, 'hash').mockImplementation((async (data: string, rounds: number) => {
+        if (data === NEW_AUTH_HASH) {
+          arrived.open();
+          await held.opened;
+        }
+        return realHash(data, rounds);
+      }) as never);
+      return { parked: arrived.opened, release: held.open };
+    }
+
+    async function resetWithWinner(): Promise<request.Response> {
+      const stored = await User.findById(user.id).select('+authHash').lean();
+      const token = jwt.sign(
+        {
+          userId: user.id,
+          purpose: 'password_reset',
+          stateHash: generateStateHash(stored!.authHash),
+        },
+        deriveTestPurposeKey('password_reset'),
+        { algorithm: 'HS256', expiresIn: '1h' },
+      );
+      return send('post', '/api/v1/auth/reset-password', { token, email: user.email, ...WINNER });
+    }
+
+    /** Signs in with the winner's password: a session the loser must leave alone. */
+    async function signInAsWinner(): Promise<void> {
+      const res = await send('post', '/api/v1/auth/login', {
+        email: user.email,
+        authHash: WINNER.newAuthHash,
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    }
+
+    /** Moves account fields in the middle of the change's own write, once, outside its session. */
+    function moveDuringTheWrite(fields: Record<string, unknown>): { ran: () => boolean } {
+      const realUpdateOne = User.updateOne.bind(User) as (...args: unknown[]) => Promise<unknown>;
+      let ran = false;
+      vi.spyOn(User, 'updateOne').mockImplementation((async (
+        filter: unknown,
+        update: { $set?: Record<string, unknown> },
+        ...rest: unknown[]
+      ) => {
+        if (!ran && update.$set?.['authHash'] !== undefined) {
+          ran = true;
+          await User.collection.updateOne(
+            { _id: new mongoose.Types.ObjectId(user.id) },
+            { $set: fields },
+          );
+        }
+        return realUpdateOne(filter, update, ...rest);
+      }) as never);
+      return { ran: () => ran };
+    }
+
+    const refusal = (res: request.Response) => ({
+      status: res.status,
+      message: res.body.message as unknown,
+      data: res.body.data as unknown,
+    });
+
+    it('is refused when a reset completes while it is held, and leaves the reset alone', async () => {
+      const change = parkTheChange();
+      const held = changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+      await untilParked(change.parked, held, 'password change');
+
+      expect((await resetWithWinner()).status).toBe(200);
+      await signInAsWinner();
+      const before = await snapshot();
+      change.release();
+      const res = await held;
+
+      expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
+      // The client reads that sentence as "you typed the wrong password".
+      expect(res.body.message).not.toBe(MASTER_PASSWORD_PROOF_REFUSED_MESSAGE);
+      // The reset's wrapper opens under the reset's password: overwriting either loses the key.
+      expect(await snapshot()).toEqual(before);
+      expect(before.encryptedVaultKey).toBe(WINNER.newEncryptedVaultKey);
+      expect(before.refreshTokens).toBe(1);
+      expect(await passwordStillWorks(WINNER.newAuthHash)).toBe(true);
+      expect(await passwordStillWorks(NEW_AUTH_HASH)).toBe(false);
+      expect(await AuditLog.countDocuments({ userId: user.id, action: 'password_change' })).toBe(1);
+      expect(await JobLock.countDocuments({ jobName: vaultRotationLockName(user.id) })).toBe(0);
+    });
+
+    it('refuses the second of two changes that proved the same password', async () => {
+      const change = parkTheChange();
+      const held = changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+      await untilParked(change.parked, held, 'password change');
+
+      const winner = await changePassword({ vaultKeyVersion: 0, ...WINNER });
+      expect(winner.status, JSON.stringify(winner.body)).toBe(200);
+      await signInAsWinner();
+      const before = await snapshot();
+      change.release();
+      const res = await held;
+
+      expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
+      expect(await snapshot()).toEqual(before);
+      expect(before.encryptedVaultKey).toBe(WINNER.newEncryptedVaultKey);
+      expect(before.refreshTokens).toBe(1);
+      expect(await passwordStillWorks(WINNER.newAuthHash)).toBe(true);
+      expect(await passwordChangeAudits()).toBe(1);
+    });
+
+    it('names the credential, not the interrupted rotation, when a reset dropped both', async () => {
+      // The held request carries no pending wrapper. Judged in the other order it would be
+      // told to finish a rotation, over a password that is not the account's any more.
+      await seedConfirmedRecipients(user.id, ['third@example.org']);
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+      await DeviceProof.create({ userId: user.id, tokenHash: 'proof', expiresAt });
+      await Challenge.create({ userId: user.id, jti: 'jti', expiresAt });
+      const change = parkTheChange();
+      const held = changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+      await untilParked(change.parked, held, 'password change');
+      await User.updateOne(
+        { _id: user.id },
+        { $set: { authHash: 'moved', pendingEncryptedVaultKey: 'pending-under-the-newer-mek' } },
+      );
+      change.release();
+
+      expect(refusal(await held)).toEqual({
+        status: 401,
+        message: MOVED_MESSAGE,
+        data: undefined,
+      });
+      const after = await User.findById(user.id).lean();
+      expect(after?.pendingEncryptedVaultKey).toBe('pending-under-the-newer-mek');
+      // Refused before anything is revoked, on a deployment that could not take it back too.
+      const { refreshTokens, trustedDevices } = await snapshot();
+      expect({
+        refreshTokens,
+        trustedDevices,
+        proofs: await DeviceProof.countDocuments({ userId: user.id }),
+        challenges: await Challenge.countDocuments({ userId: user.id }),
+        recipient: after?.settings.backup?.backupRecipients?.[0]?.state,
+      }).toEqual({
+        refreshTokens: 1,
+        trustedDevices: 1,
+        proofs: 1,
+        challenges: 1,
+        recipient: 'confirmed',
+      });
+    });
+
+    it('is refused when the credential moves in the middle of its own write', async () => {
+      const race = moveDuringTheWrite({ authHash: 'moved-by-another-request' });
+      const reads = recordReads();
+
+      const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+      expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
+      expect(race.ran()).toBe(true);
+      // Both looks at the account, before anything is revoked and after the miss.
+      expectReadFromPrimary(reads, 'User', 'pendingEncryptedVaultKey');
+      expectReadFromPrimary(reads, 'User', 'authHash deletionPending vaultKeyVersion');
+      const after = await User.findById(user.id).select('+authHash').lean();
+      expect(after?.authHash).toBe('moved-by-another-request');
+      expect(after?.encryptedVaultKey).toBe('test-encrypted-vault-key');
+      expect(await passwordChangeAudits()).toBe(0);
+      // What each branch can undo, as in the rotation case below.
+      const kept = expectTransactions ? 1 : 0;
+      const { refreshTokens, trustedDevices } = await snapshot();
+      expect({ refreshTokens, trustedDevices }).toEqual({
+        refreshTokens: kept,
+        trustedDevices: kept,
+      });
+    });
+
+    it('names the credential when the credential and the vault key both moved', async () => {
+      moveDuringTheWrite({ authHash: 'moved-by-another-request', vaultKeyVersion: 1 });
+
+      const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+      // The stale-key 409 would send the browser round again with a dead password.
+      expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
+    });
+
+    it.each([
+      ['its erasure begins', { deletionPending: true }],
+      [
+        'its erasure begins and the credential moved too',
+        { deletionPending: true, authHash: 'moved' },
+      ],
+    ])('answers a dead session when, in the middle of its write, %s', async (_what, fields) => {
+      const claim = moveDuringTheWrite(fields);
+
+      const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+      expect(refusal(res)).toEqual({
+        status: 401,
+        message: SESSION_INVALID_MESSAGE,
+        data: undefined,
+      });
+      expect(claim.ran()).toBe(true);
+      expect((await User.findById(user.id).lean())?.encryptedVaultKey).toBe(
+        'test-encrypted-vault-key',
+      );
+      expect(await AuditLog.countDocuments({ userId: user.id })).toBe(0);
+    });
+
+    if (!expectTransactions) {
+      // Only here has the suspension already happened when the write misses.
+      it('still records the recipients it suspended when the credential moved', async () => {
+        await seedConfirmedRecipients(user.id, ['third@example.org']);
+        moveDuringTheWrite({ authHash: 'moved-by-another-request' });
+
+        const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+        expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
+        const rows = await AuditLog.find({ userId: user.id }).lean();
+        expect(rows.map((row) => [row.action, row.metadata as unknown])).toEqual([
+          ['backup_recipients_suspended', { count: 1, reason: 'password_change' }],
+        ]);
+      });
+
+      it('records nothing about them for an account being erased: the row would outlive it', async () => {
+        await seedConfirmedRecipients(user.id, ['third@example.org']);
+        moveDuringTheWrite({ deletionPending: true });
+
+        const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+        expect(refusal(res)).toEqual({
+          status: 401,
+          message: SESSION_INVALID_MESSAGE,
+          data: undefined,
+        });
+        expect(await AuditLog.countDocuments({ userId: user.id })).toBe(0);
+      });
+    }
+  });
+
+  it('a rotation that a reset overtakes before its first write leaves no wrapper and no row behind', async () => {
+    // A reset takes no rotation lock, so it can land with the rotation already holding it.
+    // The wrapper that rotation was about to store is sealed under the password the reset
+    // replaced: stored, nobody could open it, and it would refuse every later rotation.
+    const itemId = String((await seedItem(user.id))['_id']);
+    const before = await VaultItem.findById(itemId).lean();
+    const stored = await User.findById(user.id).select('+authHash').lean();
+    const token = jwt.sign(
+      {
+        userId: user.id,
+        purpose: 'password_reset',
+        stateHash: generateStateHash(stored!.authHash),
+      },
+      deriveTestPurposeKey('password_reset'),
+      { algorithm: 'HS256', expiresIn: '1h' },
+    );
+    const realUpdateOne = User.updateOne.bind(User) as (...args: unknown[]) => Promise<unknown>;
+    let reset: request.Response | undefined;
+    vi.spyOn(User, 'updateOne').mockImplementation((async (
+      filter: unknown,
+      update: { $set?: Record<string, unknown> },
+      ...rest: unknown[]
+    ) => {
+      if (reset === undefined && update.$set?.['rotationInProgress'] === true) {
+        reset = await send('post', '/api/v1/auth/reset-password', {
+          token,
+          email: user.email,
+          newAuthHash: NEW_AUTH_HASH,
+          ...LIVE_WRAPPER,
+        });
+      }
+      return realUpdateOne(filter, update, ...rest);
+    }) as never);
+
+    const rotation = await send('post', '/api/v1/vault/items/bulk-reencrypt', {
+      authHash: user.rawPassword,
+      items: [
+        {
+          id: itemId,
+          encryptedData: 'rotated-data',
+          dataIv: 'rotated-data-iv',
+          dataTag: 'rotated-data-tag',
+          encryptedName: 'rotated-name',
+          nameIv: 'rotated-name-iv',
+          nameTag: 'rotated-name-tag',
+        },
+      ],
+      folders: [],
+      documents: [],
+      newEncryptedVaultKey: ROTATED_VAULT_KEY,
+      newVaultKeyIv: 'rotated-vault-key-iv',
+      newVaultKeyTag: 'rotated-vault-key-tag',
+    });
+
+    expect(reset?.status, JSON.stringify(reset?.body)).toBe(200);
+    expect(rotation.status, JSON.stringify(rotation.body)).toBe(409);
+    expect(String(rotation.body.message)).toMatch(/master password/i);
+    const after = await User.findById(user.id).lean();
+    expect(after?.encryptedVaultKey).toBe(LIVE_WRAPPER.newEncryptedVaultKey);
+    expect(after?.pendingEncryptedVaultKey).toBeUndefined();
+    expect(after?.rotationInProgress).toBe(false);
+    // Not rewritten and rolled back: never rewritten.
+    expect(await VaultItem.findById(itemId).lean()).toEqual(before);
+    expect(await JobLock.countDocuments({ jobName: vaultRotationLockName(user.id) })).toBe(0);
   });
 
   it('accounts for the session revocation according to what its branch can undo', async () => {

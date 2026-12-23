@@ -1522,6 +1522,25 @@ being replaced. It mints a new one and keeps every entry, so everything sealed b
 stored but no longer opens: the vault hides those entries, and they still count against the
 storage quota.
 
+**A reset replaces only the password its link was mailed for.** The new password, the new wrapped
+vault key and the end of any unfinished rotation are one write, applied only while the stored
+password is still that one and the account is not being deleted. If the same link is submitted
+twice at once, or a password change finishes first, one of them is applied and the other is refused.
+A master-password change is held to the same condition, and a vault key rotation is applied only
+while the password it proved is still the stored one, so a request that proved the old password can
+put back neither that password nor a wrapped key. With transactions, a refused reset or change
+alters nothing. Without them (a standalone MongoDB), the check is repeated before anything
+is revoked, but one overtaken after that check has already ended every session, a new one included,
+forgotten every trusted device and recognised browser, and suspended the other backup recipients (a
+refused reset leaves no audit entry for that): the owner signs in again and approves the list again.
+
+That does not cover a tab left open since before a reset or a password change, in which the owner
+then types the new password: the vault key's version number has not moved, so the server cannot tell
+that the tab still holds the earlier keys. The browser checks that itself, against the wrapped key
+the account stores at that moment, and sends neither a master-password change nor a rotation that
+would store a wrapped key the account's password does not open, or one holding a vault key the
+account has replaced. A page from an earlier release does not check.
+
 **One copy of the earlier key usually survives.** Setting up backup encryption stores a copy of the
 vault key sealed under the backup wrapping key, which only the backup password opens, and a reset
 does not touch it. Unless a rotation made since then removed it, that copy is the key in use before

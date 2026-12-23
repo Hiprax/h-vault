@@ -196,6 +196,9 @@ describe('every other 401 still refreshes the session and retries', () => {
     `${MASTER_PASSWORD_PROOF_REFUSED_MESSAGE}.`,
     `Unauthorized: ${MASTER_PASSWORD_PROOF_REFUSED_MESSAGE}`,
     'Invalid or expired token',
+    // A password change that lost to a reset: the session may be gone, so it is asked.
+    'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+      'this change was not applied. Sign in with the newer password.',
   ]) {
     it(`a 401 saying "${message}" is refreshed and replayed once`, async () => {
       proofAnswer = (attempt, config) =>
