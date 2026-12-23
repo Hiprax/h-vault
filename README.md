@@ -504,6 +504,20 @@ inside the file only after your own key has disagreed. A file this account canno
 one carrying no signature, or one only the file's own copy of the key accepts, which is what a
 backup from another account looks like — is restored only after you confirm it explicitly.
 
+A download is signed only once the browser has checked that the file carries the vault key your
+session holds and was made under the backup password you entered; otherwise nothing is saved.
+
+**A restore tries every key it has on each entry.** A backup can hold entries sealed under two
+vault keys, for example after a password reset. Each entry and folder is opened with the first
+key that fits: the vault key sealed under your master key, then the copy sealed under the backup
+password, then the key your session holds. What was not already under your current key is sealed
+again under it before it is sent, and what no key opens is left out and counted. Entries
+from before a reset that are still in your account, unreadable, are left as they are by **Skip**
+(except one in the trash that the backup holds too: a restore brings it back). Recover them with
+**Unreadable Entries** in Settings, or restore with **Overwrite**, which puts every matching entry back to the
+backup's version, newer changes included. The documents of a full backup are opened with one key
+only, the first of those the file provides.
+
 **A copy of the vault key, and what it is for after a password reset.** Setting up backup
 encryption also stores a copy of the vault key sealed under the BWK. A master password reset
 replaces the vault key (the old one is sealed under a master key nobody can derive any more) and

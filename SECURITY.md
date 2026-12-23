@@ -373,7 +373,9 @@ security posture, not a disclaimer.
   offline (see _A weak master or backup password_): a backup file is as strong as the weaker of
   the two. A backup you
   **download from the browser** additionally carries an HMAC-SHA256 integrity signature,
-  computed under a key separated from the backup wrapping key by HKDF. A backup that
+  computed under a key separated from the backup wrapping key by HKDF, and only after the
+  browser has checked that the file carries the vault key the session holds and the backup
+  key block the entered password opened. A backup that
   **arrives by email** — the scheduled one, and the one the Back Up Now button sends — does
   not: it is assembled on the server, which has neither the backup password nor the key
   derived from it, so there is nothing there to sign with. That is why restoring an emailed
@@ -400,7 +402,11 @@ security posture, not a disclaimer.
   material the file itself carried — a backup from another account, or one taken before
   the backup password was changed — are both restored only after an **explicit
   confirmation** that names which of the two it is; until that is answered, nothing is
-  sent. A signature that no available key agrees with is refused outright, and the refusal
+  sent. None of this decides which key opens the rows: once the file is accepted, each row is
+  tried with the vault key from the file's master-key wrapper, then the one from its backup
+  copy, then the session's own, and AES-GCM refuses a wrong one. A key taken from a file only
+  ever opens that file's rows; it never becomes the account's.
+  A signature that no available key agrees with is refused outright, and the refusal
   deliberately does not claim tampering, because a file signed under a backup password
   other than the one entered fails in exactly the same way and nothing in the browser can
   tell those two apart. Two limits, stated rather than implied. The account's key anchors
@@ -1550,8 +1556,9 @@ entry with the counts, also when a later row fails after some were deleted. A st
 no key opens are listed, and deleted, on the Documents page as before.
 
 **What stays lost.** Entries sealed before the reset when no copy was stored, or when a later
-rotation had replaced it (a backup file made before the reset may still restore them, restored with
-Overwrite); and entries a crashed rotation had already re-sealed under the key it was moving to,
+rotation had replaced it (a backup file made before the reset, or after it while the copy was still stored,
+may still restore them, restored with Overwrite, which also puts every other matching entry back to
+the backup's version); and entries a crashed rotation had already re-sealed under the key it was moving to,
 because a reset discards that key.
 
 ### Deleting a document, and why it cannot be undone

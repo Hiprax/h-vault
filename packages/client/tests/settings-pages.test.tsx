@@ -3006,6 +3006,8 @@ describe('BackupSettingsPage', () => {
     URL.revokeObjectURL = vi.fn();
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 
+    const accountKey = { encryptedVaultKey: 'evk', vaultKeyIv: 'vki', vaultKeyTag: 'vkt' };
+    vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(new ArrayBuffer(32));
     // FULL backup-encryption metadata so handleDownload proceeds PAST the
     // "Backup encryption is not configured" guard and runs the real download +
     // BWK decrypt + HMAC-sign + blob path. Without bwkSalt/encryptedBWK/bwkIv/
@@ -3016,6 +3018,10 @@ describe('BackupSettingsPage', () => {
         success: true,
         data: {
           ...defaultProfile,
+          // The file is signed only when it carries the key this session holds, at the
+          // generation the account still reports.
+          ...accountKey,
+          vaultKeyVersion: useAuthStore.getState().vaultKeyVersion,
           settings: {
             ...defaultProfile.settings,
             backup: {
@@ -3044,7 +3050,19 @@ describe('BackupSettingsPage', () => {
           },
         });
       if (url === '/backup/download')
-        return Promise.resolve({ data: JSON.stringify({ items: [], folders: [] }) });
+        return Promise.resolve({
+          data: JSON.stringify({
+            items: [],
+            folders: [],
+            ...accountKey,
+            backupEncryption: {
+              bwkSalt: 'salt',
+              encryptedBWK: 'ebwk',
+              bwkIv: 'biv',
+              bwkTag: 'btag',
+            },
+          }),
+        });
       return Promise.resolve({ data: {} });
     });
 

@@ -4,13 +4,14 @@
  *
  * ## The order is the safety argument
  *
- * 1. **The vault first, then a key check.** The vault part carries the account's
- *    vault key wrapped under the master key; it is opened with the master key this
- *    session holds and compared with the vault key this session holds. Every
- *    document below is verified under that held key, so the check is what ties the
- *    documents in the file to the key the file carries. Without it, a rotation
- *    landing between the two reads would produce a file whose documents no key in
- *    it can open.
+ * 1. **The vault first, then a key check** (`backupFileKeys.ts`, shared with the vault
+ *    backup's own download). The vault part carries the account's vault key wrapped
+ *    under the master key; it is opened with the master key this session holds and
+ *    compared with the vault key this session holds. Every document below is verified
+ *    under that held key, so the check is what ties the documents in the file to the
+ *    key the file carries. Without it, a rotation landing between the two reads would
+ *    produce a file whose documents no key in it can open. The backup key it names must
+ *    also be the one the signer came from, or a restore would refuse the finished file.
  * 2. **Then the rows**, listed after the vault, and counted against the vault's own
  *    `documentSummary`: a list that comes back shorter than the server's count is a
  *    list that changed (or was emptied by a lock), and nothing is saved from it.
@@ -50,7 +51,7 @@ import { downloadBackupApi } from '../api/backupApi.js';
 import { api } from '../api/client.js';
 import { getProfileApi } from '../api/userApi.js';
 import { isSessionGone } from '../auth/sessionFailure.js';
-import { cryptoService } from '../crypto/cryptoService.js';
+import type { BwkWrapper } from '../crypto/backupKeyCopy.js';
 import type { DocumentBytes } from '../crypto/documentCryptoService.js';
 import type { ArchiveTarget } from '../documents/archiveTarget.js';
 import { UNOPENABLE_DOCUMENT_NAME } from '../documents/documentNames.js';
@@ -60,6 +61,7 @@ import {
   streamDocumentPlaintext,
 } from '../documents/download.js';
 import { isAuthenticationFailure } from '../vault/vaultRows.js';
+import { checkAccountKeys, checkFileKeys, type BackupKeyRefusal } from './backupFileKeys.js';
 import {
   FULL_BACKUP_FOOTER_BYTES,
   FULL_BACKUP_HEADER_BYTES,
@@ -132,15 +134,19 @@ export type FullBackupResult =
     }
   | {
       saved: false;
-      stop: JobStopKind | 'key-changed' | 'list-changed' | 'too-large' | 'save-failed';
+      stop: JobStopKind | BackupKeyRefusal['stop'] | 'list-changed' | 'too-large' | 'save-failed';
       message: string;
     };
 
 export interface CreateFullBackupOptions {
   /** Aborted by the page, with `'stopped'` or `'left'`. */
   signal: AbortSignal;
-  /** The manifest's signing key, derived from the backup password at Save. */
-  signingKey: CryptoKey;
+  /**
+   * What the manifest is signed with, derived from the backup password at Continue: the
+   * key, and the backup-key wrapper it came from. ONE object, because the file is
+   * signed only when it names that very wrapper.
+   */
+  signer: { key: CryptoKey; wrapper: BwkWrapper };
   onProgress?: (progress: FullBackupProgress) => void;
   /** A seam for tests; waits are abortable timers otherwise. */
   wait?: RetryContext['wait'];
@@ -180,33 +186,6 @@ function vaultCounts(vault: Record<string, unknown>): {
     folders: number(metadata?.folderCount) ?? 0,
     documents: number(summary?.count),
   };
-}
-
-/** Whether the vault part's wrapped key opens, under `mek`, to exactly `vaultKey`. */
-async function vaultPartHoldsKey(
-  vault: Record<string, unknown>,
-  mek: CryptoKey,
-  vaultKey: CryptoKey,
-): Promise<boolean> {
-  const { encryptedVaultKey, vaultKeyIv, vaultKeyTag } = vault;
-  if (
-    typeof encryptedVaultKey !== 'string' ||
-    typeof vaultKeyIv !== 'string' ||
-    typeof vaultKeyTag !== 'string'
-  ) {
-    return false;
-  }
-  let raw: ArrayBuffer;
-  try {
-    raw = await cryptoService.decryptVaultKey(encryptedVaultKey, vaultKeyIv, vaultKeyTag, mek);
-  } catch {
-    return false;
-  }
-  try {
-    return await cryptoService.vaultKeyEqualsRaw(vaultKey, raw);
-  } finally {
-    cryptoService.clearKey(raw);
-  }
 }
 
 /**
@@ -290,13 +269,8 @@ async function run(
         'Your vault is larger than a restore accepts, so a full backup of it could not be restored.',
     };
   }
-  if (!(await vaultPartHoldsKey(vault, mek, vaultKey))) {
-    return {
-      saved: false,
-      stop: 'key-changed',
-      message: 'Your vault key changed. Reload the page and start again.',
-    };
-  }
+  const fileRefusal = await checkFileKeys(vault, { mek, vaultKey }, options.signer.wrapper);
+  if (fileRefusal !== null) return { saved: false, ...fileRefusal };
 
   const counts = vaultCounts(vault);
   const rows = await listDocuments(retry, signal, interrupted, counts.documents);
@@ -389,17 +363,8 @@ async function run(
 
   options.onProgress({ phase: 'finishing' });
   const profile = (await sendWithRetries(() => getProfileApi(signal), retry)).data;
-  if (
-    !profile.success ||
-    profile.data.encryptedVaultKey !== vault.encryptedVaultKey ||
-    (profile.data.vaultKeyVersion ?? 0) !== vaultKeyVersion
-  ) {
-    return {
-      saved: false,
-      stop: 'key-changed',
-      message: 'Your vault key or master password changed during the backup.',
-    };
-  }
+  const accountRefusal = checkAccountKeys(profile, vault, vaultKeyVersion);
+  if (accountRefusal !== null) return { saved: false, ...accountRefusal };
 
   let written;
   try {
@@ -410,7 +375,7 @@ async function run(
         omitted,
         unlisted: invalid,
       },
-      options.signingKey,
+      options.signer.key,
     );
     // The last moment a lock could have landed before the file is handed over.
     if (isAborted(signal)) throw abortedStop(signal);
