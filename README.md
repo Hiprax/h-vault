@@ -516,7 +516,10 @@ from before a reset that are still in your account, unreadable, are left as they
 (except one in the trash that the backup holds too: a restore brings it back). Recover them with
 **Unreadable Entries** in Settings, or restore with **Overwrite**, which puts every matching entry back to the
 backup's version, newer changes included. The documents of a full backup are opened with one key
-only, the first of those the file provides.
+only, the first of those the file provides. After a password reset the copy under the backup password
+can still be the earlier key, and a full backup made then restores its documents only to the same
+account while its master password stays the same. Before you make one, recover the entries under
+**Unreadable Entries**, then use **Change Backup Password**.
 
 **A copy of the vault key, and what it is for after a password reset.** Setting up backup
 encryption also stores a copy of the vault key sealed under the BWK. A master password reset
@@ -536,8 +539,9 @@ key, and with your backup password the browser then saves a copy of the new one.
 or you gave no backup password, Settings says so: use **Change Backup Password** on the Backup page
 (the same password may be entered again). Until then your backups restore to this account only.
 
-**A backup is not delivered when its keys change while it is being made**: a download is cut off, a
-mailed backup is not sent, and the backup history shows it as failed. While a key rotation is
+**A backup is not delivered when its keys change while it is being made**: a download is refused, or
+cut off when it has already begun, and a mailed backup is not sent. The backup history shows a mailed
+backup or a cut-off download as failed. While a key rotation is
 running or was left unfinished, a backup is refused with what to do about it. Entries that were
 already unreadable are backed up as they are.
 
@@ -1858,7 +1862,7 @@ npm run test:e2e                # Playwright
 | Suite      | Files | What it covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Server** | 282   | Supertest against an in-memory MongoDB: auth, refresh reuse detection, vault and folder CRUD, cycle and depth guards, 2FA, backup/restore atomicity and cross-account restore, import/export, cross-user isolation, concurrent operations, rate limiters, background jobs, CSRF, config validation, and the Docker/pipeline invariants                                                                                                                                                                                                                                           |
-| **Client** | 261   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
+| **Client** | 264   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
 | **Shared** | 23    | Schemas, constants, utilities, barrel exports                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | **E2E**    | 32    | Playwright, Chromium over all of it plus a Firefox leg over the clipboard and auto-lock specs: full auth, vault, folder, 2FA, import/export, backup/restore, lock/unlock, a vault key changed in another browser, address-field and file-encryption journeys, plus the encrypted document store — upload, byte-exact download, the format-and-repair review, trash/restore/purge, a quota refusal — the full backup and its restore after a permanent delete, identity phone numbers, the isolated preview frame, and the app shell as the only scroller on every signed-in page |
 

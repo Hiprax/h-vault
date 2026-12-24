@@ -35,6 +35,7 @@ import {
   duringWalk,
   expectOpensWithItsOwnKeys,
   post,
+  resealRows,
   rotate,
   type BackupFile,
   type CryptoAccount,
@@ -277,6 +278,28 @@ describe('a backup opens with its own keys', () => {
     expect(walk.ran()).toBe(true);
     expect({ status, whole }).toEqual({ status: 200, whole: true });
     await expectOpensWithItsOwnKeys(account, JSON.parse(body) as BackupFile);
+  });
+
+  it('across a re-seal that finishes between the items and the folders: it refuses nothing', async () => {
+    const account = await createCryptoAccount({ items: ROWS, folders: 3 });
+    const sealedBefore = {
+      items: await VaultItem.find({ userId: account.user.id }).distinct('dataIv'),
+      folders: await Folder.find({ userId: account.user.id }).distinct('nameIv'),
+    };
+    const walk = duringWalk('folders', { walk: 2, row: 0 }, async () => {
+      expect((await resealRows(account)).status).toBe(200);
+    });
+
+    const { status, whole, body } = await download(account);
+
+    expect(walk.ran()).toBe(true);
+    expect({ status, whole }).toEqual({ status: 200, whole: true });
+    const file = JSON.parse(body) as BackupFile;
+    // The items are from before the re-seal and the folders from after it, under one key.
+    expect(file.items.map((row) => row.dataIv).sort()).toEqual(sealedBefore.items.sort());
+    expect(file.folders.filter((row) => sealedBefore.folders.includes(row.nameIv!))).toEqual([]);
+    await expectOpensWithItsOwnKeys(account, file);
+    expect((await history(account)).map((row) => row.status)).toEqual(['success']);
   });
 });
 

@@ -316,6 +316,9 @@ security posture, not a disclaimer.
   renewal in this tab or another is not answered within a few seconds, when the computer's clock
   is more than a minute behind, when the page can no longer tell which account it is signed in
   to, or when another tab of the account signs out at the same moment and is itself not heard.
+  A renewal already on its way is not called back, because its answer may carry the browser's only
+  valid cookie: when the server answers it after those five seconds, the session it renewed goes on
+  as a new one that nothing ended, valid just as long.
   To end such a session, sign in again and revoke it on the Sessions page. Signing in, signing
   out and renewing all change the one session cookie, so the tabs of a browser send these
   requests one at a time. The wait is limited (ten seconds; three for a sign-out that holds a
@@ -1334,8 +1337,12 @@ Two of those writes are worth naming separately, because their remedy differs fr
 
 Uploading a document is the first, because a document's own key is wrapped in the browser under
 the vault key the browser holds. A refused upload is retried after the browser fetches the
-current key and re-wraps the document's key — without re-sending the file. A document is never
-stored under a key the account no longer has.
+current key and re-wraps the document's key — without re-sending the file. The server checks the
+key and saves the entry under a lock that keeps a rotation out, so that a document is not stored under
+a key the account no longer has. Two rare cases escape it: a completion that takes longer than the
+five minutes the lock lasts, usually because the storage service is that slow to join a large file,
+and an entry the database saves late, after its answer was lost (see **An upload whose answer is lost**
+below).
 
 **Changing your master password is the second, and it is the one that could cost the whole
 vault.** That operation does not create a wrapper beside the existing one; it replaces it. It
@@ -1380,7 +1387,9 @@ keeps every byte it has already uploaded; retrying re-reads the staging ledger, 
 re-sends none of them. A document completion takes that lock a step earlier than its key check
 needs, before it measures the account's storage quota, so the quota's read and the insert it
 permits are one decision per account: uploads finishing together can no longer each see room
-for themselves and all be kept past the limit.
+for themselves and all be kept past the limit. The lock lasts five minutes. Only the document
+completion depends on another service for its length, and one that takes longer loses both
+protections: a rotation can then run beside it, and another upload can be counted without it.
 
 For every other write the remedy is deliberately blunter. The refusal carries the generation the
 account is on, but the application does not use it to fetch the current key and carry on: the
@@ -1436,7 +1445,9 @@ in between used to give a file whose own keys did not open its entries, mailed o
 success. Every backup (a download, a manual one, a scheduled one) now reads its keys once, from the
 primary database, refuses to start while a rotation is running or unfinished, and reads them again
 after the last entry: if the vault key, the master password or the backup password changed, a
-download is cut off before its end, a mailed one is not sent, and the backup history says why.
+download is refused, or cut off before its end when it has already begun, and a mailed one is not
+sent. The backup history says why for a backup that was to be mailed and for a download that was cut
+off; a download refused before it began leaves no entry there, only the message.
 
 A rotation also removes the stored copy of the key it replaces, in the write that stores the new
 one. Only the browser can make a copy of the new key, and only with the backup password; it used to
@@ -1575,7 +1586,7 @@ entry with the counts, also when a later row fails after some were deleted. A st
 no key opens are listed, and deleted, on the Documents page as before.
 
 **What stays lost.** Entries sealed before the reset when no copy was stored, or when a later
-rotation had replaced it (a backup file made before the reset, or after it while the copy was still stored,
+rotation had removed it (a backup file made before the reset, or after it while the copy was still stored,
 may still restore them, restored with Overwrite, which also puts every other matching entry back to
 the backup's version); and entries a crashed rotation had already re-sealed under the key it was moving to,
 because a reset discards that key.
@@ -1646,7 +1657,27 @@ reset link or a new verification link for such an account mails nothing and answ
 any address, so the answer reveals nothing either. A
 document upload that completes while its own account is being erased (the owner deleting the
 account in another tab) is taken back, its row and its stored file, rather than left behind (a file
-the storage service refuses to delete at that moment is left to the hourly storage clean-up).
+the storage service refuses to delete at that moment is left to the hourly storage clean-up). An
+entry the database saves late is the exception, described next.
+
+**An upload whose answer is lost.** When the database restarts, times out or cannot confirm its
+copies while an upload is being completed, the server cannot know whether the entry was saved. It
+deletes the file only when the entry was certainly not saved, because the file may be the only copy
+of a document that now exists. What follows depends on what the database did:
+
+- **The entry was never saved.** Nothing names the file, and the hourly clean-up removes it once it
+  can prove that, after about a day with the default settings.
+- **The entry was saved.** The browser's next attempt is answered with the document once the entry is
+  there; an attempt that comes before that ends the upload, and the document appears in the list later.
+  If the entry
+  landed only while a vault key rotation was running, or after it, that rotation may not have
+  carried it, and the document can be sealed under a key the account no longer has: it is listed and
+  does not open.
+- **The entry was saved after an erasure of the account had finished.** Nothing removes that entry
+  afterwards, nor its file when the file was stored after the erasure had swept the account's files,
+  because the clean-up never deletes a file an entry names. The contents stay encrypted: the entry
+  holds the document's key only sealed under the vault key, and the erasure deleted the server's
+  sealed copies of that vault key. They are still data the erasure did not remove.
 
 On the server neither deletion is recoverable, and restoring a vault backup undoes neither; a
 full backup saved before it brings back the documents it holds, as new uploads. The same fact
@@ -1788,6 +1819,15 @@ Residuals, stated so the feature is not trusted for more than it does:
 - **A server that answers with rate limits** can keep a visible job, and so the auto-lock pause,
   going for up to six waits of fifteen minutes per request. That server already serves the code
   this page runs, so it gains nothing it did not have.
+- **Its documents are opened with one key, not with every key the file holds:** the vault key sealed
+  under your master password when that opens, otherwise the copy sealed under the backup password,
+  and the key your session holds only when neither opens.
+  After a password reset that copy can still be the earlier key, and a full backup made then restores
+  its documents only to the same account, and only while its master password stays the same; on
+  another account, or after a password change, none of them opens, and each is reported as not
+  restored. Before making one after a reset, recover the entries listed under Unreadable Entries
+  in Settings, and then use Change Backup Password, in that order: the second step replaces the copy
+  the first one needs.
 - **A full backup made before a permanent delete or an account erasure still holds that
   document,** encrypted, for as long as the file is kept.
 
