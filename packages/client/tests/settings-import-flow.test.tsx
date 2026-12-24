@@ -1572,6 +1572,19 @@ describe('SettingsPage import flow', () => {
     });
   }
 
+  /**
+   * The list of cut fields, or the report, once the import has got as far as showing it.
+   *
+   * Two things have to happen first: the import reaches its question or its end, and the
+   * list, a lazily loaded chunk, is fetched and shown. They are waited for one after the
+   * other, so that a slow machine is not asked to do both in the time meant for a label.
+   * The limit is the shared hang guard, not an expectation about speed.
+   */
+  async function importRegion(name: string) {
+    await settleImportFlow();
+    return screen.findByRole('region', { name }, { timeout: WORK_END_LIMIT_MS });
+  }
+
   it('stops before anything is read or sent when the limit cannot be read', async () => {
     mockReadCustomFieldsLimitFresh.mockResolvedValue(null);
     mockListItemsApi.mockResolvedValue(itemsPage([]));
@@ -1676,9 +1689,7 @@ describe('SettingsPage import flow', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/name is replaced/)).not.toBeInTheDocument();
     // The list arrives with its own small chunk, fetched when an import runs.
-    const region = await screen.findByRole('region', {
-      name: 'Custom fields this import will move or leave out',
-    });
+    const region = await importRegion('Custom fields this import will move or leave out');
     expect(region).toHaveTextContent(
       'In 1 entry, some custom fields are moved or left out. The limit is 3 custom fields per entry.',
     );
@@ -1711,7 +1722,7 @@ describe('SettingsPage import flow', () => {
     // After: a warning that stays, and the report on the page.
     const summary = await importSummary();
     expect(summary).toMatchObject({ type: 'warning', duration: 15_000 });
-    const report = await screen.findByRole('region', { name: 'Import report' });
+    const report = await importRegion('Import report');
     expect(report).toHaveTextContent('hidden, not imported: Hidden A, Hidden B');
     expect(report.textContent).not.toContain('HIDDEN-SENTINEL');
 
@@ -1767,7 +1778,7 @@ describe('SettingsPage import flow', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Apply Changes'));
     });
-    await screen.findByRole('region', { name: 'Import report' });
+    await importRegion('Import report');
 
     // A second import that cannot even start (the limit cannot be read) still
     // takes the old report down first.
@@ -1804,9 +1815,7 @@ describe('SettingsPage import flow', () => {
 
     await clickImport();
 
-    const region = await screen.findByRole('region', {
-      name: 'Custom fields this import will move or leave out',
-    });
+    const region = await importRegion('Custom fields this import will move or leave out');
     expect(region).toHaveTextContent(
       'Work GitHub became identical to Work GitHub once its extra fields were cut, so it is imported once',
     );
@@ -1862,9 +1871,7 @@ describe('SettingsPage import flow', () => {
     expect(screen.getByText(/will modify 1 existing item\b/)).toBeInTheDocument();
     expect(screen.getByText(/name is replaced/)).toBeInTheDocument();
     expect(
-      await screen.findByRole('region', {
-        name: 'Custom fields this import will move or leave out',
-      }),
+      await importRegion('Custom fields this import will move or leave out'),
     ).toHaveTextContent('moved to its notes: Two');
   });
 });
