@@ -5,7 +5,11 @@ import { useBeforeUnloadWarning } from '../../hooks/useBeforeUnloadWarning';
 import { getApiErrorMessage } from '../../lib/utils';
 import { getDocumentUsageApi } from '../../services/api/documentsApi';
 import { getProfileApi } from '../../services/api/userApi';
-import type { FullBackupProgress, FullBackupResult } from '../../services/backup/createFullBackup';
+import type {
+  CreateFullBackupOptions,
+  FullBackupProgress,
+  FullBackupResult,
+} from '../../services/backup/createFullBackup';
 import { loadFullBackupJob } from '../../services/backup/loadFullBackupJob';
 import { completeBwkWrapper, unwrapBwk } from '../../services/crypto/backupKeyCopy';
 import { cryptoService } from '../../services/crypto/cryptoService';
@@ -93,7 +97,9 @@ export function FullBackupPanel({
   const checkingRef = useRef(false);
   const [confirmingStop, setConfirmingStop] = useState(false);
   const jobRef = useRef<FullBackupJob | null>(null);
-  const signingKeyRef = useRef<CryptoKey | null>(null);
+  // The signing key WITH the backup-key wrapper it was derived from: one value, so the
+  // run can tell a file that names another backup key.
+  const signerRef = useRef<CreateFullBackupOptions['signer'] | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   // Set from the Save click until the run has settled, so a double press cannot
   // start a second run.
@@ -106,7 +112,7 @@ export function FullBackupPanel({
       mountedRef.current = false;
       // Leaving the page ends the run, and the run then saves nothing.
       controllerRef.current?.abort('left');
-      signingKeyRef.current = null;
+      signerRef.current = null;
     };
   }, []);
 
@@ -133,7 +139,7 @@ export function FullBackupPanel({
         toast({ title: 'Incorrect backup password', type: 'error' });
         return;
       }
-      signingKeyRef.current = await job.deriveFullBackupSigningKey(bwk);
+      signerRef.current = { key: await job.deriveFullBackupSigningKey(bwk), wrapper };
       // Zeroed at once, before the estimate's request below can keep it waiting.
       cryptoService.clearKey(bwk);
       bwk = null;
@@ -171,8 +177,8 @@ export function FullBackupPanel({
   /** Start the run. Synchronous up to `openFullBackupTarget`, for the save dialog. */
   const handleSave = useCallback(() => {
     const job = jobRef.current;
-    const signingKey = signingKeyRef.current;
-    if (busyRef.current || job === null || signingKey === null) return;
+    const signer = signerRef.current;
+    if (busyRef.current || job === null || signer === null) return;
     busyRef.current = true;
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -180,7 +186,7 @@ export function FullBackupPanel({
     const settle = (result: FullBackupResult): void => {
       busyRef.current = false;
       // One run per password: a second run asks for it again.
-      signingKeyRef.current = null;
+      signerRef.current = null;
       onRunningChange(false);
       onFinished();
       if (!mountedRef.current) return;
@@ -209,7 +215,7 @@ export function FullBackupPanel({
         settle(
           await job.createFullBackup(target, {
             signal: controller.signal,
-            signingKey,
+            signer,
             onProgress: (progress) => {
               setState((current) =>
                 current.kind === 'running' ? { kind: 'running', progress } : current,

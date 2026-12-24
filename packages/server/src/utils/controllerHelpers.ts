@@ -226,7 +226,7 @@ export async function assertVaultNotRotating(userId: string): Promise<void> {
  * back. (An upload start that outlasts one leaves only a staging row and an engine
  * upload, which their expiry and the hourly storage clean-up remove.)
  */
-function assertTenantRowLive<T extends { deletionPending?: boolean | undefined }>(
+export function assertTenantRowLive<T extends { deletionPending?: boolean | undefined }>(
   user: T | null,
 ): asserts user is T {
   if (user === null || user.deletionPending === true) {

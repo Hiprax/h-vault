@@ -1,4 +1,4 @@
-import { rowsToRecords, toLowerKeyed, pick } from '../csv';
+import { rowsToRecords, toLowerKeyed, pick, pickCredential } from '../csv';
 import { buildLogin } from '../itemBuilders';
 import type { ParsedImportItem } from '../types';
 
@@ -23,8 +23,8 @@ export function parseKeepass(text: string): ParsedImportItem[] {
     const lc = toLowerKeyed(rec);
     const group = pick(lc, 'group');
     const name = pick(lc, 'title', 'name');
-    const username = pick(lc, 'username', 'user name');
-    const password = pick(lc, 'password');
+    const username = pickCredential(lc, 'username', 'user name');
+    const password = pickCredential(lc, 'password');
     const url = pick(lc, 'url');
     const notes = pick(lc, 'notes');
     const totp = pick(lc, 'totp', 'otp');

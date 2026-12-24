@@ -108,21 +108,30 @@ async function storedCredential(userId: string): Promise<string | undefined> {
 }
 
 /**
- * Makes the NEXT `User.findById(...).select(...)` read the account as it is, and
- * then marks it pending: the erasure's claim landing between the handler's read
- * and its write.
+ * Makes the NEXT `User.findById(...)` read the account as it is, and then runs
+ * `next`: what lands between the handler's read and its write. The reset asks for the
+ * primary first (`.read(...).select(...)`), the unlock does not.
  */
-function claimAfterTheRead(userId: string): void {
+function afterTheRead(next: () => Promise<unknown>): void {
   const realFindById = User.findById.bind(User) as (id: unknown) => {
     select: (fields: string) => Promise<unknown>;
   };
-  vi.spyOn(User, 'findById').mockImplementationOnce(((id: unknown) => ({
-    select: async (fields: string) => {
-      const doc = await realFindById(id).select(fields);
-      await markPending(userId);
-      return doc;
-    },
-  })) as never);
+  vi.spyOn(User, 'findById').mockImplementationOnce(((id: unknown) => {
+    const query = {
+      read: () => query,
+      select: async (fields: string) => {
+        const doc = await realFindById(id).select(fields);
+        await next();
+        return doc;
+      },
+    };
+    return query;
+  }) as never);
+}
+
+/** The erasure's claim, landing between the handler's read and its write. */
+function claimAfterTheRead(userId: string): void {
+  afterTheRead(() => markPending(userId));
 }
 
 describe('a password reset for an account being erased', () => {
@@ -145,28 +154,22 @@ describe('a password reset for an account being erased', () => {
   it('is refused, and records nothing, when the claim lands between its read and its write', async () => {
     const user = await createTestUser({ emailVerified: true });
     const token = await resetLink(user);
+    const before = await storedCredential(user.id);
     claimAfterTheRead(user.id);
 
     const res = await post('/auth/reset-password', resetBody(user, token));
 
     expect(res.status).toBe(400);
     expect(res.body.message).toBe('TOKEN_INVALID');
+    expect(await storedCredential(user.id)).toBe(before);
+    expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(1);
     expect(await AuditLog.countDocuments({ userId: user.id })).toBe(0);
   });
 
   it('is refused, not a 500, when the account row is already gone at the write', async () => {
     const user = await createTestUser({ emailVerified: true });
     const token = await resetLink(user);
-    const realFindById = User.findById.bind(User) as (id: unknown) => {
-      select: (fields: string) => Promise<unknown>;
-    };
-    vi.spyOn(User, 'findById').mockImplementationOnce(((id: unknown) => ({
-      select: async (fields: string) => {
-        const doc = await realFindById(id).select(fields);
-        await User.collection.deleteOne({ _id: new mongoose.Types.ObjectId(user.id) });
-        return doc;
-      },
-    })) as never);
+    afterTheRead(() => User.collection.deleteOne({ _id: new mongoose.Types.ObjectId(user.id) }));
 
     const res = await post('/auth/reset-password', resetBody(user, token));
 
@@ -178,7 +181,7 @@ describe('a password reset for an account being erased', () => {
   it('a failure of the write other than a vanished row is still a server error', async () => {
     const user = await createTestUser({ emailVerified: true });
     const token = await resetLink(user);
-    vi.spyOn(User.prototype, 'save').mockRejectedValueOnce(new Error('write concern timeout'));
+    vi.spyOn(User, 'updateOne').mockRejectedValueOnce(new Error('write concern timeout'));
 
     const res = await post('/auth/reset-password', resetBody(user, token));
 

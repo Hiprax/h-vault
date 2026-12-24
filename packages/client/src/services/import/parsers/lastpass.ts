@@ -1,4 +1,4 @@
-import { rowsToRecords, toLowerKeyed, pick } from '../csv';
+import { rowsToRecords, toLowerKeyed, pick, pickCredential } from '../csv';
 import { buildLogin, buildNote } from '../itemBuilders';
 import type { ParsedImportItem } from '../types';
 
@@ -21,8 +21,8 @@ export function parseLastpass(text: string): ParsedImportItem[] {
   for (const rec of records) {
     const lc = toLowerKeyed(rec);
     const url = pick(lc, 'url');
-    const username = pick(lc, 'username');
-    const password = pick(lc, 'password');
+    const username = pickCredential(lc, 'username');
+    const password = pickCredential(lc, 'password');
     const totp = pick(lc, 'totp');
     const extra = pick(lc, 'extra');
     const name = pick(lc, 'name');

@@ -38,6 +38,7 @@ import {
   ACCOUNT_LOCKED_MESSAGE,
   describeTransientFailure,
   isAccountLocked,
+  isSessionGone,
 } from '../services/auth/sessionFailure';
 import { downloadText } from '../lib/download';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../components/ui/Card';
@@ -54,7 +55,7 @@ import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey, useUIStore } from '../stores/uiStore';
 import { beginOwnRotation, endOwnRotation } from '../stores/heldVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
-import { holdsAccountVaultKey } from '../services/crypto/accountVaultKey';
+import { holdsAccountVaultKey, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
 import { api } from '../services/api/client';
 import {
   getProfileApi,
@@ -115,8 +116,14 @@ import {
   unwrapDekUnderAnyKey,
   type RotationLeg,
 } from '../services/vault/vaultRows';
-import { proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
-import { useDocumentsStore } from '../stores/documentsStore';
+import { judgeHeldKey, proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
+import {
+  SESSION_ENDED_MESSAGE,
+  SessionOwnershipError,
+  isSessionOwnershipError,
+} from '../lib/sessionOwnership';
+import { sessionEpoch } from '../lib/sessionEpoch';
+import { documentsMutationGeneration, useDocumentsStore } from '../stores/documentsStore';
 import { clearSettingsCache } from '../hooks/useUserSettings';
 import { copySecretToClipboard } from '../services/clipboard/clipboardService';
 import { InviteCard } from '../components/settings/InviteCard';
@@ -455,8 +462,8 @@ interface ImportConfirmSummary {
 const LIMIT_SUMMARY_MAX_ENTRIES = 20;
 const LIMIT_SUMMARY_MAX_NAMES = 10;
 
-/** How long the result toast stays when the limit cut something (the report stays). */
-const LIMIT_CUT_TOAST_MS = 15_000;
+/** How long an import's result stays when there is more in it than a count to read. */
+const LONG_IMPORT_TOAST_MS = 15_000;
 
 /** What an export says when the code that builds its file did not load. */
 const EXPORT_BUILDER_UNAVAILABLE_MESSAGE =
@@ -535,11 +542,48 @@ const BACKUP_COPY_REFUSALS: Record<
     'Nothing to recover: the backup copy is the vault key you already use, so it opens nothing more.',
 };
 
+/** A password change refused here, because this tab's vault key predates a reset. */
+const KEY_FROM_BEFORE_RESET_MESSAGE =
+  'This tab still holds the vault key from before a password reset, so nothing was changed. Sign out, sign in again, then change your master password.';
+
+/** A password change that found its session ended, usually by a newer password. */
+const CHANGE_REFUSED_SESSION_ENDED_MESSAGE =
+  'This session has ended, so this change was not applied. Sign in with your newest master password.';
+
+/** What a rotation or a re-seal says when this tab's keys are not the account's. */
+const STALE_KEY_ABORT =
+  'this page holds a vault key that is no longer the account’s. Reload the app and try again.';
+
+/** Whether `err` is the server refusing to renew the session, not the request itself. */
+function isRefusedRefresh(err: unknown): boolean {
+  return isAxiosError(err) && err.config?.url === '/auth/refresh' && isSessionGone(err);
+}
+
 /** The three fields a master-password change sends to carry a pending wrapper across. */
 interface RewrappedPendingVaultKey {
   newPendingEncryptedVaultKey: string;
   newPendingVaultKeyIv: string;
   newPendingVaultKeyTag: string;
+}
+
+/**
+ * What became of the backup's copy of the vault key after a rotation: written again
+ * for the new key; not made, because no backup password was given; not written though
+ * it should have been; or nothing to write, on an account without backup encryption.
+ */
+type BackupCopyOutcome = 'updated' | 'cleared' | 'failed' | 'none';
+
+/**
+ * Whether `account`, as just read, stores exactly `wrapper`. The server stores the very
+ * bytes a rotation sends, so of the wrapper this page sent it says two things: that
+ * rotation committed, and no later one has replaced its key.
+ */
+function storesWrapper(account: IUserProfile, wrapper: WrappedVaultKey): boolean {
+  return (
+    account.encryptedVaultKey === wrapper.encrypted &&
+    account.vaultKeyIv === wrapper.iv &&
+    account.vaultKeyTag === wrapper.tag
+  );
 }
 
 /**
@@ -641,9 +685,11 @@ const strengthColors: Record<number, string> = {
  * limit, a lost connection or an unavailable server says so (with the wait the
  * server named), because blaming the password made a person who typed it right
  * try again and spend more of the very budget they were waiting on. Anything
- * else keeps the form's own wording.
+ * else keeps the form's own wording, except a session that ended meanwhile, which
+ * says nothing about the password either.
  */
 function reauthFailureTitle(error: unknown, otherwise: string): string {
+  if (isSessionOwnershipError(error)) return SESSION_ENDED_MESSAGE;
   return describeTransientFailure(error) ?? otherwise;
 }
 
@@ -968,6 +1014,8 @@ export default function SettingsPage() {
       toast({ title: 'Passwords do not match', type: 'error' });
       return;
     }
+    const epoch = sessionEpoch();
+    const { user: startedBy } = useAuthStore.getState();
     const zxcvbnLoaded = await getZxcvbn();
     const strengthResult = zxcvbnLoaded(newPassword);
     if (strengthResult.score < 3) {
@@ -982,14 +1030,19 @@ export default function SettingsPage() {
       return;
     }
     setChangingPassword(true);
+    let provenMek: CryptoKey | undefined;
     let newMek: CryptoKey | undefined;
     let recoveredVaultKey: CryptoKey | undefined;
+    // Asked before every request, and before the store is read again after one: whoever
+    // is signed in by then has a vault key of their own there.
+    const assertSameSession = (): void => {
+      if (sessionEpoch() !== epoch) throw new SessionOwnershipError('stale');
+    };
     try {
       // Derive old keys
-      const { authKey: currentAuthKey } = await cryptoService.deriveKeys(
-        currentPassword,
-        user.email,
-      );
+      const { masterEncryptionKey: openedByCurrent, authKey: currentAuthKey } =
+        await cryptoService.deriveKeys(currentPassword, user.email);
+      provenMek = openedByCurrent;
       const currentAuthHash = cryptoService.getAuthHash(currentAuthKey);
       cryptoService.clearKey(currentAuthKey);
 
@@ -1002,6 +1055,7 @@ export default function SettingsPage() {
       const newAuthHash = cryptoService.getAuthHash(newAuthKey);
       cryptoService.clearKey(newAuthKey);
 
+      assertSameSession();
       // Key, generation and MEK from ONE read. The generation names the key the
       // wrapper below is built from, and a pair taken from two snapshots could
       // name a combination that never existed at the same instant — which on THIS
@@ -1018,11 +1072,33 @@ export default function SettingsPage() {
         toast({ title: 'Vault is locked', type: 'error' });
         return;
       }
+
+      // The one superseded key the generation cannot name: a password reset gives the
+      // account a new vault key and leaves its version alone. Unreadable, the account
+      // is not changed, because a wrapper of the old key would lock everything saved
+      // since the reset.
+      const { data: live } = await getProfileApi();
+      if (!live.success) throw new Error('The account could not be read');
+      assertSameSession();
+      // `unopened` is a wrong current password, which is the server's to answer.
+      const held = await judgeHeldKey(vaultKey, heldVaultKeyVersion, live.data, provenMek);
+      if (held === 'replaced') {
+        toast({ title: KEY_FROM_BEFORE_RESET_MESSAGE, type: 'error' });
+        return;
+      }
+
       const newEncrypted = await cryptoService.encryptVaultKey(vaultKey, newMek);
 
       // The OTHER key a password change can destroy. See `rewrapPendingVaultKey`.
-      const rewrappedPending = await rewrapPendingVaultKey(profile, currentMek, newMek);
+      // Opened with the typed password's key once that has opened the account's own
+      // wrapper: this session's is older when the password was changed elsewhere.
+      const rewrappedPending = await rewrapPendingVaultKey(
+        live.data,
+        held === 'current' ? provenMek : currentMek,
+        newMek,
+      );
 
+      assertSameSession();
       try {
         await changePasswordApi({
           currentAuthHash,
@@ -1049,6 +1125,7 @@ export default function SettingsPage() {
         // one retry on a request that cannot yet succeed.
         const refusedVersion = staleVaultKeyVersion(err);
         if (refusedVersion === null) throw err;
+        assertSameSession();
 
         // The live wrapper, from the server rather than from this session's own
         // record: `encryptedVaultKeyData` in the store moves WITH the key this
@@ -1057,6 +1134,7 @@ export default function SettingsPage() {
         const profileRes = await getProfileApi();
         const profile = profileRes.data;
         if (!profile.success) throw err;
+        assertSameSession();
 
         // The SAME MEK opens it: a rotation re-wraps the new vault key under the
         // account's existing MEK, and the master password has not changed (this
@@ -1086,6 +1164,7 @@ export default function SettingsPage() {
         // page's own copy wrong in the one direction that costs entries.
         const retryPending = await rewrapPendingVaultKey(profile.data, mek, newMek);
 
+        assertSameSession();
         await changePasswordApi({
           currentAuthHash,
           newAuthHash,
@@ -1110,10 +1189,18 @@ export default function SettingsPage() {
       // and if the user locks then unlocks, the old MEK can't decrypt the new
       // encrypted vault key. The toast persists across the route change because
       // the toast provider lives above the router.
+      //
+      // Unless this session ended while the request was out: then there is nothing left
+      // to sign out, and a sign-in begun here since, or still at its second step, is not
+      // this one's to end. It is still said, unless someone else is signed in.
+      const ended = sessionEpoch() !== epoch;
+      const { user: holder, isAuthenticated } = useAuthStore.getState();
+      if (ended && isAuthenticated && holder !== startedBy) return;
       toast({
         title: 'Password changed. Please log in again with your new password.',
         type: 'success',
       });
+      if (ended) return;
       await logout();
       void navigate('/login', { replace: true });
     } catch (err) {
@@ -1133,12 +1220,20 @@ export default function SettingsPage() {
       // and not shown.
       noteStaleVaultKey(err);
       const status = isAxiosError(err) ? err.response?.status : undefined;
-      const title =
-        status !== undefined && status >= 400 && status < 500
-          ? getApiErrorMessage(err, 'Failed to change password')
-          : 'Failed to change password';
+      let title = 'Failed to change password';
+      if (isRefusedRefresh(err)) {
+        // The interceptor reports the refresh that was refused, not the request that
+        // led to it, and its message is a code (`TOKEN_INVALID`).
+        title = CHANGE_REFUSED_SESSION_ENDED_MESSAGE;
+      } else if (
+        isSessionOwnershipError(err) ||
+        (status !== undefined && status >= 400 && status < 500)
+      ) {
+        title = getApiErrorMessage(err, title);
+      }
       toast({ title, type: 'error' });
     } finally {
+      if (provenMek) await cryptoService.clearCryptoKey(provenMek);
       if (newMek) await cryptoService.clearCryptoKey(newMek);
       // The live vault key recovered for the retry is plaintext-capable material
       // this handler minted, so it is zeroed on every path — including the
@@ -1147,16 +1242,7 @@ export default function SettingsPage() {
       if (recoveredVaultKey) await cryptoService.clearCryptoKey(recoveredVaultKey);
       setChangingPassword(false);
     }
-  }, [
-    currentPassword,
-    newPassword,
-    confirmPassword,
-    profile,
-    user?.email,
-    toast,
-    logout,
-    navigate,
-  ]);
+  }, [currentPassword, newPassword, confirmPassword, user?.email, toast, logout, navigate]);
 
   // 2FA setup — prompt for password first, then call API
   const handleSetup2faPrompt = useCallback(() => {
@@ -1209,8 +1295,11 @@ export default function SettingsPage() {
       const res = await getProfileApi();
       const verifyProfileResult = res.data;
       if (verifyProfileResult.success) setProfile(verifyProfileResult.data);
-    } catch {
-      toast({ title: 'Invalid code', type: 'error' });
+    } catch (err) {
+      toast({
+        title: isSessionOwnershipError(err) ? SESSION_ENDED_MESSAGE : 'Invalid code',
+        type: 'error',
+      });
     } finally {
       setVerifying2fa(false);
     }
@@ -1423,6 +1512,22 @@ export default function SettingsPage() {
       toast({ title: 'Unlock your vault before importing', type: 'error' });
       return;
     }
+
+    // Who this import belongs to. The documents generation is the FIRST thing a
+    // sign-out moves, before the request it waits for; the key and the user go only
+    // after it. A key this tab replaced itself does not end the session.
+    const documentsGeneration = documentsMutationGeneration();
+    const sessionEnded = () =>
+      documentsMutationGeneration() !== documentsGeneration ||
+      useAuthStore.getState().user?.userId !== importUserId;
+    // Asked with nothing awaited between the answer and the send. A request carries
+    // whatever session the store holds when it leaves, so rows sealed for one account
+    // would otherwise be stored in another, where they open for nobody.
+    const assertOwned = () => {
+      if (sessionEnded() || useAuthStore.getState().vaultKey !== vaultKey || !mountedRef.current) {
+        throw new SessionOwnershipError('stale');
+      }
+    };
 
     // Generic CSV needs at least one identifying column mapped; name is derived
     // from URL/username when unmapped, so any of the three suffices.
@@ -1667,8 +1772,26 @@ export default function SettingsPage() {
       let updated = 0;
       let sentBatches = 0;
 
+      // What a session that is over is told: the counts and nothing from the file, and
+      // only on the signed-out page or to the same account, never to another one.
+      const reportEndedImport = () => {
+        const viewer = useAuthStore.getState().user;
+        if (sentBatches === 0 || (viewer !== null && viewer.userId !== importUserId)) return;
+        const rerunAdvice =
+          conflictStrategy === 'keep_both'
+            ? 'It did not finish. Importing the same file again with "keep both" would add those items a second time; use "skip" to add only what is left.'
+            : 'It did not finish. Import the same file again to finish it.';
+        toast({
+          title: `Your session ended during the import. It added ${String(inserted)} and updated ${String(updated)} items.`,
+          ...(sentBatches < batches.length ? { description: rerunAdvice } : {}),
+          type: 'info',
+          duration: LONG_IMPORT_TOAST_MS,
+        });
+      };
+
       try {
         for (const [index, batch] of batches.entries()) {
+          assertOwned();
           setImportProgress({ current: index + 1, total: batches.length });
           const res = await importVaultApi({
             format: importFormat,
@@ -1690,6 +1813,19 @@ export default function SettingsPage() {
           sentBatches++;
         }
       } catch (batchErr) {
+        // Whatever failed, it failed for a session that is over: the one on screen now
+        // gets no error, no replaced-key notice and no re-read on its account.
+        if (sessionEnded()) {
+          reportEndedImport();
+          return;
+        }
+        // Still this session, so this import stopped ITSELF: the page was left, or this
+        // tab replaced the key its rows are sealed under.
+        const stopped = isSessionOwnershipError(batchErr);
+        if (stopped && sentBatches === 0) {
+          toast({ title: 'Import cancelled. Nothing was changed.', type: 'info' });
+          return;
+        }
         // A vault-key rotation committed elsewhere mid-import. Raise the app-wide
         // notice, then fall through to the ordinary partial-result reporting
         // below: the batches that landed DID land, and saying so is what lets the
@@ -1705,7 +1841,12 @@ export default function SettingsPage() {
         // `keep_both` it is NOT — that strategy never matches anything (see
         // `services/import/resolve.ts`), so a re-run would insert the committed
         // rows a second time. Say so rather than advising a duplicate.
-        const msg = getApiErrorMessage(batchErr, 'Failed to import some items');
+        const stopReason = mountedRef.current
+          ? 'Your vault key was replaced.'
+          : 'You left Settings.';
+        const msg = stopped
+          ? stopReason
+          : getApiErrorMessage(batchErr, 'Failed to import some items');
         const retryAdvice =
           conflictStrategy === 'keep_both'
             ? 'Nothing else was changed. Re-running with "keep both" would add the rows that already landed a second time — re-run with "skip" to import only what is left.'
@@ -1716,9 +1857,16 @@ export default function SettingsPage() {
               ? `Imported ${String(inserted)} and updated ${String(updated)} items, then stopped: ${msg}`
               : msg,
           ...(sentBatches > 0 ? { description: retryAdvice } : {}),
-          type: 'error',
+          type: stopped ? 'warning' : 'error',
         });
         if (inserted > 0 || updated > 0) refreshInBackground(useVaultStore.getState().fetchItems());
+        return;
+      }
+
+      // Every batch landed, but the session it was for ended before the last answer. A
+      // page merely left is NOT that: its import finished, and is reported as finished.
+      if (sessionEnded()) {
+        reportEndedImport();
         return;
       }
 
@@ -1753,7 +1901,7 @@ export default function SettingsPage() {
         // Name the entries that were dropped and why, rather than only counting them.
         ...(description !== '' ? { description } : {}),
         type: skippedInvalid > 0 || limitCuts !== null ? 'warning' : 'success',
-        ...(limitCuts !== null ? { duration: LIMIT_CUT_TOAST_MS } : {}),
+        ...(limitCuts !== null ? { duration: LONG_IMPORT_TOAST_MS } : {}),
       });
       if (inserted > 0 || updated > 0) refreshInBackground(useVaultStore.getState().fetchItems());
       // In the same batch as closing the panel, and only when something was cut.
@@ -1765,6 +1913,8 @@ export default function SettingsPage() {
       // Importing label is the import's last one, whatever the format.
       clearCsvParse();
     } catch (err) {
+      // Nothing was sent from here, and the session it would be reported to is over.
+      if (sessionEnded()) return;
       const msg =
         err instanceof ImportParseError
           ? err.message
@@ -1914,26 +2064,36 @@ export default function SettingsPage() {
     };
 
     /**
-     * Step 5: the backup's copy of the vault key, re-wrapped under the key just
-     * committed (or dropped, without a backup password), read off `current` — the
-     * profile as it stands AFTER the commit, whose generation names that key.
-     * Non-critical: a failure leaves backups working, just without the copy.
-     * Resolves to whether the copy now holds `newVaultKey`.
+     * Step 5: a new copy of the vault key for the backup, under the backup key. Made
+     * from `newVaultKey` and read off `current` — the profile as it stands AFTER the
+     * commit, whose generation names that key — or from `null` when it could not be
+     * read, or names another key by now, which writes nothing.
+     *
+     * The commit itself dropped the copy of the key it replaced, so until this has
+     * written a new one the account's backups carry none: they restore to this
+     * account, and nowhere else. That is why the outcome is returned, and why a
+     * rotation reports anything but `updated` or `none` (`warnAboutBackupCopy`).
      */
     const rewrapBackupAfterRotation = async (
-      current: IUserProfile,
+      current: IUserProfile | null,
       newVaultKey: CryptoKey,
-    ): Promise<boolean> => {
+    ): Promise<BackupCopyOutcome> => {
+      // Without the profile after the commit, the last one read says whether this
+      // account has a backup copy to lose at all.
+      const backup = (current ?? freshProfile ?? profile)?.settings.backup;
+      const bwkWrapper = backup?.isConfigured ? completeBwkWrapper(backup) : null;
+      if (bwkWrapper === null) return 'none';
+      // What not writing the copy amounts to: without the backup password none could
+      // be made, with it one should have been.
+      const notWritten = rotationBackupPassword ? 'failed' : 'cleared';
+      if (current === null) return notWritten;
       try {
         // An account with no stored generation has never rotated, so `0`.
         const rotatedVaultKeyVersion = current.vaultKeyVersion ?? 0;
-        const backup = current.settings.backup;
-        const bwkWrapper = backup.isConfigured ? completeBwkWrapper(backup) : null;
-        if (bwkWrapper === null) return false;
         if (rotationBackupPassword) {
           // User provided backup password — decrypt BWK and re-encrypt new vault key
           const rawBwk = await unwrapBwk(bwkWrapper, rotationBackupPassword);
-          if (rawBwk === null) return false;
+          if (rawBwk === null) return 'failed';
           let bwkVaultKeyData: { encrypted: string; iv: string; tag: string };
           try {
             bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(newVaultKey, rawBwk);
@@ -1952,27 +2112,42 @@ export default function SettingsPage() {
             // account's own.
             vaultKeyVersion: rotatedVaultKeyVersion,
           });
-          return true;
+          return 'updated';
         }
-        // No backup password — clear stale bwkEncryptedVaultKey
+        // No backup password: no copy can be made. The commit has dropped the old
+        // one already, and this says the same again.
         await api.post('/backup/setup', {
           authHash,
           ...bwkWrapper,
-          // Named on the CLEARING branch too: this call is how a client
-          // legitimately drops a wrapper the rotation just made stale, and
-          // the endpoint is guarded as a whole rather than by which fields
-          // a body happens to carry.
+          // Named on the CLEARING branch too: the endpoint is guarded as a whole
+          // rather than by which fields a body happens to carry.
           vaultKeyVersion: rotatedVaultKeyVersion,
         });
+      } catch {
+        // The rotation stands; what is missing is the copy, and the outcome says so.
+      }
+      return notWritten;
+    };
+
+    /**
+     * Tells the owner that their backups hold no copy of the key a rotation just
+     * committed, and how to put one there. Not for a recovery: that is a re-seal,
+     * which keeps the key and the copy, and it reports the copy itself.
+     */
+    const warnAboutBackupCopy = (outcome: BackupCopyOutcome): void => {
+      if (outcome === 'cleared') {
         toast({
           title:
             'Vault key rotated. To restore backups on a different account, please update your backup password.',
           type: 'warning',
         });
-        return false;
-      } catch {
-        // Non-critical — backup will still work, just without BWK-encrypted vault key
-        return false;
+      } else if (outcome === 'failed') {
+        toast({
+          title: 'Your backups do not hold a copy of the new vault key',
+          description:
+            'Saving it failed, or could not be confirmed. Use Change Backup Password on the Backup page to save it; you can enter the same password again. Until then, backups still restore to this account with your current master password, but not to another one, and cannot recover your entries after a master password reset.',
+          type: 'warning',
+        });
       }
     };
 
@@ -2051,6 +2226,18 @@ export default function SettingsPage() {
         cryptoService.clearKey(authKey);
       }
 
+      // Neither key this session holds may be one the account has replaced: the new
+      // vault key is sealed under `mek`, and rows only the account's own key opens would
+      // be carried across unread. (A re-seal proves the same below, on its own read.)
+      if (!resealing) {
+        freshProfile = await readFreshProfile();
+        const held = await judgeHeldKey(oldVaultKey, heldVaultKeyVersion, freshProfile, mek);
+        if (held === 'replaced' || held === 'unopened') {
+          toast({ title: `${abortedLabel}: ${STALE_KEY_ABORT}`, type: 'error' });
+          return;
+        }
+      }
+
       // Step 1: the key this rotation moves TO.
       //
       // Finishing an interrupted rotation does NOT mint one. A crash in the
@@ -2090,7 +2277,7 @@ export default function SettingsPage() {
         const holdsStoredKey = await holdsAccountVaultKey(oldVaultKey, storedWrapper, mek);
         if (!holdsStoredKey) {
           toast({
-            title: `${abortedLabel}: this page holds a vault key that is no longer the account’s. Reload the app and try again.`,
+            title: `${abortedLabel}: ${STALE_KEY_ABORT}`,
             type: 'error',
           });
           return;
@@ -2138,17 +2325,14 @@ export default function SettingsPage() {
         // An account with no stored generation has never rotated, so `0`.
         resealVaultKeyVersion = stored.vaultKeyVersion ?? 0;
       } else if (finishing) {
-        const pendingRes = await getProfileApi();
-        const pendingBody = pendingRes.data;
-        if (!pendingBody.success) throw new Error('Failed to read the interrupted rotation');
-        setProfile(pendingBody.data);
-        freshProfile = pendingBody.data;
+        const atFinish = await readFreshProfile();
+        freshProfile = atFinish;
         const {
           interruptedRotation,
           pendingEncryptedVaultKey,
           pendingVaultKeyIv,
           pendingVaultKeyTag,
-        } = pendingBody.data;
+        } = atFinish;
         if (
           interruptedRotation !== true ||
           pendingEncryptedVaultKey === undefined ||
@@ -2160,9 +2344,8 @@ export default function SettingsPage() {
           // return, and both matter. Left open it still reads "Finish Interrupted
           // Rotation" over a Confirm button whose only remaining behaviour is to
           // repeat this same toast, and the profile it was offering has just been
-          // shown to say otherwise. The fresh profile is adopted for the same
-          // reason: it is what retires the offer from the page behind the dialog.
-          setProfile(pendingBody.data);
+          // shown to say otherwise. (The fresh profile, adopted when it was read, has
+          // retired the offer from the page behind the dialog.)
           setShowRotateConfirm(false);
           setRotationPassword('');
           setRotationBackupPassword('');
@@ -2209,7 +2392,7 @@ export default function SettingsPage() {
       }
 
       // A rotation given the backup password opens the backup's copy of a vault
-      // key BEFORE any row is read. The copy is replaced once this rotation
+      // key BEFORE any row is read. The copy is dropped when this rotation
       // commits, so whatever only it opens is carried across now, under the new
       // key, rather than lost with it; and a wrong backup password stops here,
       // with nothing read, instead of silently failing the re-wrap afterwards.
@@ -2463,20 +2646,22 @@ export default function SettingsPage() {
         }
       }
 
-      // Protecting the way back. A rotation (never a re-seal) replaces the backup's
-      // copy of the vault key once it commits, re-wrapped with the backup password
-      // or dropped without it, and after a master password reset that copy may be
-      // the only key left that opens the rows this one cannot. So when rows stay
-      // unopened, the account stores a copy and no backup password was typed (which
-      // would have tried the copy above), this stops before sending anything until
-      // the user either types it or confirms the rotation anyway.
+      // Protecting the way back. A rotation (never a re-seal) drops the backup's copy
+      // of the vault key when it commits (the server does, in the same write), and a
+      // new one is made only with the backup password; after a master password reset
+      // that copy may be the only key left that opens the rows this one cannot. So when
+      // rows stay unopened, the account stores a copy and no backup password was typed
+      // (which would have tried the copy above), this stops before sending anything
+      // until the user either types it or confirms the rotation anyway.
       if (
         !resealing &&
         undecryptable.length > 0 &&
         !rotationBackupPassword &&
         !rotateAnywayConfirmed
       ) {
-        freshProfile ??= await readFreshProfile();
+        // Read again: reading the rows takes a while, and a copy may have been stored
+        // elsewhere since the check at the start.
+        freshProfile = await readFreshProfile();
         if (hasBackupKeyCopy(freshProfile.settings.backup)) {
           await cryptoService.clearCryptoKey(newVaultKey);
           setRotationNeedsCopyDecision(true);
@@ -2603,7 +2788,9 @@ export default function SettingsPage() {
               },
               mek,
             );
-            if (stillLive) copyUpdated = await rewrapBackupAfterRotation(current, oldVaultKey);
+            if (stillLive) {
+              copyUpdated = (await rewrapBackupAfterRotation(current, oldVaultKey)) === 'updated';
+            }
           } catch {
             // The recovery is saved; only the copy's update is left undone.
           }
@@ -2638,21 +2825,23 @@ export default function SettingsPage() {
 
         // Step 5: the backup copy. Not after a re-seal: the key did not change, so
         // the backup's copy of it is still right.
+        let committedProfile: IUserProfile | null = null;
         try {
-          const profileRes = await getProfileApi();
-          const profileData = profileRes.data;
-          if (profileData.success) {
-            // The committed rotation clears the pending wrapper, so this re-read is
-            // also what retires the "finish the interrupted rotation" offer. A
-            // failure here leaves it showing, and the finish path re-reads the
-            // profile before acting, so the stale offer answers "nothing left to
-            // finish" rather than re-committing a superseded key.
-            setProfile(profileData.data);
-            await rewrapBackupAfterRotation(profileData.data, newVaultKey);
-          }
+          // The committed rotation clears the pending wrapper, so this re-read is
+          // also what retires the "finish the interrupted rotation" offer. A
+          // failure here leaves it showing, and the finish path re-reads the
+          // profile before acting, so the stale offer answers "nothing left to
+          // finish" rather than re-committing a superseded key.
+          const current = await readFreshProfile();
+          // Another browser can have rotated since the commit. The generation just read
+          // is then its key's: a copy of this one's would be stored under it, stale from
+          // the start, and clearing the copy would remove the other rotation's own.
+          if (storesWrapper(current, { encrypted, iv, tag })) committedProfile = current;
         } catch {
-          // Non-critical — backup will still work, just without BWK-encrypted vault key
+          // The rotation stands. The copy cannot be written without this read, which
+          // the warning below says.
         }
+        warnAboutBackupCopy(await rewrapBackupAfterRotation(committedProfile, newVaultKey));
       }
 
       announceRotation(false);
@@ -2691,9 +2880,7 @@ export default function SettingsPage() {
       if (
         sentForCommit !== null &&
         refreshed !== null &&
-        refreshed.encryptedVaultKey === sentForCommit.wrapper.encrypted &&
-        refreshed.vaultKeyIv === sentForCommit.wrapper.iv &&
-        refreshed.vaultKeyTag === sentForCommit.wrapper.tag
+        storesWrapper(refreshed, sentForCommit.wrapper)
       ) {
         // It committed. The account's own generation, from the same answer as the
         // wrapper it names, rather than a +1 floor.
@@ -2702,7 +2889,7 @@ export default function SettingsPage() {
           sentForCommit.wrapper,
           refreshed.vaultKeyVersion ?? 0,
         );
-        await rewrapBackupAfterRotation(refreshed, sentForCommit.newVaultKey);
+        warnAboutBackupCopy(await rewrapBackupAfterRotation(refreshed, sentForCommit.newVaultKey));
         announceRotation(true);
         return;
       }
@@ -2764,7 +2951,14 @@ export default function SettingsPage() {
       setRotatingVaultKey(false);
       setRotationProgress(0);
     }
-  }, [rotationMode, rotationPassword, rotationBackupPassword, rotateAnywayConfirmed, toast]);
+  }, [
+    profile,
+    rotationMode,
+    rotationPassword,
+    rotationBackupPassword,
+    rotateAnywayConfirmed,
+    toast,
+  ]);
 
   /**
    * Is a crashed rotation still outstanding on this account?

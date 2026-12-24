@@ -102,6 +102,7 @@ import {
   type DecryptedDocument,
 } from '../../src/stores/documentsStore';
 import { useVaultStore } from '../../src/stores/vaultStore';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
 import { DocumentDetail } from '../../src/components/documents/DocumentDetail';
 import DocumentPage from '../../src/pages/DocumentPage';
 import type { DocumentsConfig } from '../../src/services/api/configApi';
@@ -757,6 +758,24 @@ describe('DocumentDetail — editing name, tags and note', () => {
     );
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
+
+  it('claims neither a save nor a refusal when the vault closed before the details were sent', async () => {
+    const updateDocumentMeta = vi.fn().mockRejectedValue(new SessionOwnershipError('stale'));
+    useDocumentsStore.setState({ updateDocumentMeta });
+    renderDetail(makeDocument());
+
+    openEditor();
+    const save = screen.getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(updateDocumentMeta).toHaveBeenCalledTimes(1);
+    expect(save).toBeDisabled();
+    await waitFor(() => expect(save).toBeEnabled());
+
+    expect(harness.toast).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('document-edit-refusal')).not.toBeInTheDocument();
+    // Nothing was saved, so what was typed is still there.
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
 });
 
 /* ========================================================================== */
@@ -943,6 +962,26 @@ describe('DocumentDetail — a document in the trash', () => {
     expect(restoreDocument).toHaveBeenCalledWith(DOC_ID);
   });
 
+  it('restores the document it shows now, not the one it showed first', async () => {
+    const restoreDocument = vi.fn().mockResolvedValue(undefined);
+    useDocumentsStore.setState({ restoreDocument });
+    const other = '66c0f1a2b3c4d5e6f7a8b9c9';
+    const view = (id: string) => (
+      <MemoryRouter>
+        <DocumentDetail document={makeDocument({ id })} isTrashed />
+      </MemoryRouter>
+    );
+    const { rerender } = render(view(DOC_ID));
+    rerender(view(other));
+
+    fireEvent.click(screen.getByRole('button', { name: /restore/i }));
+
+    await waitFor(() => {
+      expect(harness.toast).toHaveBeenCalledWith({ title: 'Document restored', type: 'success' });
+    });
+    expect(restoreDocument.mock.calls).toEqual([[other]]);
+  });
+
   it('destroys the document permanently, and says the key goes with it', async () => {
     const purgeDocument = vi.fn().mockResolvedValue(undefined);
     const deleteDocument = vi.fn().mockResolvedValue(undefined);
@@ -1067,13 +1106,33 @@ describe('DocumentPage — the feature flag decides before anything is fetched',
 
   it('says the feature is unavailable, and asks for nothing, on a server without storage', async () => {
     const fetchDocuments = vi.fn().mockResolvedValue(undefined);
+    const fetchFolders = vi.fn().mockResolvedValue(undefined);
     useDocumentsStore.setState({ fetchDocuments });
+    useVaultStore.setState({ fetchFolders });
     harness.getDocumentsConfig.mockResolvedValue({ enabled: false });
 
     renderPage();
 
     expect(await screen.findByTestId('documents-unavailable')).toBeInTheDocument();
     expect(fetchDocuments).not.toHaveBeenCalled();
+    expect(fetchFolders).not.toHaveBeenCalled();
+  });
+
+  it('reads the folder names once the server has said it stores documents', async () => {
+    const answer = Promise.withResolvers<DocumentsConfig>();
+    const fetchFolders = vi.fn().mockResolvedValue(undefined);
+    useDocumentsStore.setState({ documents: [makeDocument()] });
+    useVaultStore.setState({ fetchFolders });
+    harness.getDocumentsConfig.mockReturnValue(answer.promise);
+
+    renderPage();
+    expect(fetchFolders).not.toHaveBeenCalled();
+
+    // Inside `act`, so the page's effects have run by the time it returns: the heading is
+    // on screen before the effect that reads the folders.
+    await act(async () => answer.resolve(ENABLED_CONFIG));
+    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
+    expect(fetchFolders).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1094,9 +1153,8 @@ describe('DocumentPage — finding the document', () => {
     // The route that mounts this page always supplies an `:id`, so this guards a
     // future caller rather than a reachable URL — but a guard that rendered
     // nothing would be a blank page, so what it does is pinned. And it reads
-    // nothing: an effect runs whatever the render returned, so without the same
-    // check in the effect a mount with no id would decrypt both whole lists on
-    // its way to the redirect.
+    // nothing: the read belongs to the view of one document, which a mount with
+    // no id never renders, so no list is decrypted on the way to the redirect.
     await waitFor(() => {
       expect(screen.getByTestId('documents-list-route')).toBeInTheDocument();
     });

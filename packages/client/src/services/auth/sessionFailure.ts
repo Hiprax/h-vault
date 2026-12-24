@@ -33,7 +33,8 @@
  *   - **Everything else — transient.** 429 (a rate limit we will be under again
  *     shortly), any 5xx, a network error with no `response` at all (offline, DNS,
  *     a restarting container), a timeout, or a non-Axios throw from our own code.
- *     KEEP the session and surface a retryable error.
+ *     KEEP the session and surface a retryable error. (A `SessionOwnershipError` is the
+ *     one throw of ours to keep quiet about: see {@link isSessionGone}.)
  *
  * Note the asymmetry is deliberate and safe in both directions: mistaking a dead
  * session for a transient one costs the user one extra failed request before the
@@ -128,6 +129,10 @@ export function isMasterPasswordRefusal(error: unknown): boolean {
  * sign in again.
  *
  * Returns `false` for anything it cannot prove — that default is the point.
+ *
+ * That includes our own `SessionOwnershipError` (`lib/sessionOwnership.ts`), work
+ * cancelled because the session it was prepared under is gone: the session on screen
+ * by then is a different, valid one, and signing it out would be the harm.
  *
  * **A CSRF 403 is explicitly excluded**, and that exclusion is load-bearing. A
  * CSRF token is bound to `hashToken(refreshToken)` and every refresh rotates that

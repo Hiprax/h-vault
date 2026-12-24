@@ -6,6 +6,7 @@ import {
   VaultItemDataInvalidError,
   type DecryptedVaultItem,
 } from '../src/stores/vaultStore';
+import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { computeItemIdentity } from '../src/services/import/identity';
 import { MAX_TAGS_PER_ITEM, MAX_URI_LENGTH, URI_TOO_LONG_MESSAGE } from '@hvault/shared';
 
@@ -1661,6 +1662,21 @@ describe('VaultItemForm — update and error handling', () => {
       });
     });
     expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('says nothing, and claims nothing, when the save was dropped because its session ended', async () => {
+    mockCreateItem.mockRejectedValueOnce(new SessionOwnershipError('stale'));
+    renderForm();
+
+    typeIn('Item name', 'Unsent');
+    submit();
+
+    await waitFor(() => expect(mockCreateItem).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).not.toBeDisabled());
+    expect(mockToast).not.toHaveBeenCalled();
+    // Not saved, so the editor is not closed as if it had been, and the text stays.
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(screen.getByPlaceholderText('Item name')).toHaveValue('Unsent');
   });
 
   it('disables the submit button while a save is in flight', async () => {

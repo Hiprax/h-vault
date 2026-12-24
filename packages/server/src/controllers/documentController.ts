@@ -23,9 +23,10 @@ import type {
 } from '@hvault/shared';
 import { config } from '../config/index.js';
 import { SESSION_INVALID_MESSAGE } from '../constants/index.js';
-import { createModuleLogger } from '../utils/logger.js';
+import { createModuleLogger, errorMessage } from '../utils/logger.js';
 import { Document, type IDocument } from '../models/Document.js';
 import { DocumentUpload, type IDocumentUpload } from '../models/DocumentUpload.js';
+import { DocumentUploadAbort } from '../models/DocumentUploadAbort.js';
 import { Folder } from '../models/Folder.js';
 import { User } from '../models/User.js';
 import { createAuditLog } from '../services/auditService.js';
@@ -34,6 +35,7 @@ import type { StoragePart, StorageRangeRead } from '../services/storage/types.js
 import { buildObjectKey, expectedPartSize, segmentRange } from '../utils/documentObjects.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { createStorageBreaker } from '../utils/storageBreaker.js';
+import { isDefiniteWriteFailure } from '../utils/vaultQuota.js';
 import {
   acquireVaultRotationLock,
   assertFolderOwned,
@@ -468,24 +470,42 @@ function deriveFraming(engine: readonly { partNumber: number; bytes: number }[])
 }
 
 /**
- * Releases everything a transfer is holding: the engine-side parts (or the stored
- * object, for a single-segment transfer) and the staging row.
+ * Releases everything a transfer is holding: the staging row and the engine-side
+ * parts (or the stored object, once there is one).
  *
- * Used by the one refusal at completion that can never become a success by being
- * retried with the same bytes — the quota. The received bytes ARE the bytes the
- * account cannot hold, so keeping them would bill the operator for storage that is
- * over budget until the staging TTL fired, and the reservation the transfer made
- * at init would keep the rest of the user's budget locked with it.
+ * Used by the two refusals at completion that can never become a success by being
+ * retried with the same bytes, the size cap and the quota. The received bytes ARE the
+ * bytes the account cannot hold, so keeping them would bill the operator for storage
+ * that is over budget until the staging TTL fired, and the reservation the transfer
+ * made at init would keep the rest of the user's budget locked with it.
  *
- * Best-effort on the engine side, and deliberately so: the staging row is what
- * names these objects, so the row must go even if the engine call fails. What is
- * left behind then is an orphan the collector's sweep reclaims, which is the case
- * that sweep exists for.
+ * Claim, THEN delete, for the reason `abortUpload` gives: the object key is the key a
+ * completion commits. A completion that outlived its lock can have committed this very
+ * document while the caller was still measuring the transfer, and the caller's quota
+ * total then counts the document's own bytes against it. Every completion deletes the
+ * staging row before it inserts, so a row that is still here is no document's, and one
+ * that is gone means the bytes may be: nothing is deleted, and the caller is told to
+ * retry, which answers with the document (or with a 404 when a cancel, the TTL or
+ * another refusal took the row). What this cannot see is a completion of several parts
+ * that has assembled its object and not deleted its row yet: the quota's caller is kept
+ * apart from it by the rotation lock, and the size cap refuses both alike.
+ *
+ * Best-effort on the engine side, and deliberately so: the row goes even if the engine
+ * call fails. What is left behind then is an orphan the collector's sweep reclaims,
+ * which is the case that sweep exists for.
  */
 async function releaseTransfer(
   upload: Pick<IDocumentUpload, '_id' | 'userId' | 'objectKey'>,
   engine: EngineLedger,
 ): Promise<void> {
+  const claimed = await DocumentUpload.findOneAndDelete({
+    _id: upload._id,
+    userId: upload.userId,
+  }).lean();
+  if (!claimed) {
+    throw transferChanged();
+  }
+
   try {
     if (engine.mode === 'object') {
       await getStorage().deleteObject(upload.objectKey);
@@ -499,8 +519,16 @@ async function releaseTransfer(
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
 
-  await DocumentUpload.deleteOne({ _id: upload._id, userId: upload.userId });
+/**
+ * The answer to a completion whose transfer another request took meanwhile. It carries
+ * no vault key version, so the browser simply asks again.
+ */
+function transferChanged(): Error {
+  return httpErrors.conflict(
+    'This transfer changed while it was being completed. Please retry the completion.',
+  );
 }
 
 /**
@@ -910,10 +938,17 @@ export const getUpload = catchAsync(async (req: Request, res: Response): Promise
  * orphan for the collector, which is the case its sweep exists for. The one window
  * the claim cannot close is closed by the PART instead: an upload already past its
  * own row lookup and inside its storage write when the claim lands stores the object
- * again after this delete, its ledger update then finds no row, and it deletes what
- * it wrote unless a completion holds the upload's lock or a document names the key
- * (`reclaimUnownedPartObject`). Serialising every part against a cancel would have
- * closed it too, at the cost of a lock round trip on every part.
+ * again after this delete, and its ledger update then finds no row. That alone does
+ * not tell the part whose bytes they are, since a completion removes the row too, so
+ * this handler leaves it PROOF (`DocumentUploadAbort`), and only a part that finds
+ * one deletes what it wrote (`reclaimUnownedPartObject`). The proof goes in between
+ * the claim and the delete: before the claim it could be false, and after the delete
+ * it would leave a gap in which a part stores its object and finds nothing. Written
+ * where it is, a part that misses it had stored its bytes before the delete, which
+ * removes them. It is best-effort too: without it those bytes wait for the sweep.
+ * Serialising every part against a cancel would have closed the window as well, at
+ * the cost of a lock round trip on every part. The multipart branch writes none: it
+ * claims nothing, and its engine refuses a late part by itself.
  *
  * An engine that answers 404 has ALREADY done what this request asked, and the row
  * is deleted anyway. S3's abort is idempotent by contract, and the alternative is
@@ -946,11 +981,12 @@ export const abortUpload = catchAsync(async (req: Request, res: Response): Promi
     // (`s3UploadId` is written once, at init); whether this request still owns the
     // transfer is decided here, atomically, against a completion's own claim.
     const claimed = await DocumentUpload.findOneAndDelete({ _id: id, userId })
-      .select('objectKey')
+      .select('objectKey expiresAt')
       .lean();
     if (!claimed) {
       throw httpErrors.notFound('Upload not found');
     }
+    await recordCancelledTransfer(userId, id, claimed);
     try {
       await getStorage().deleteObject(claimed.objectKey);
     } catch (error) {
@@ -1030,8 +1066,8 @@ export const abortUpload = catchAsync(async (req: Request, res: Response): Promi
  * holder of that lock shares and the reason its TTL is generous.
  *
  * A single-segment part whose staging row vanished while it was being stored
- * (a cancel claimed it, or its TTL fired) deletes the object it just wrote unless a
- * document owns it: see `reclaimUnownedPartObject`.
+ * deletes the object it just wrote only when the owner's cancel is on record: see
+ * `reclaimUnownedPartObject`.
  */
 export const uploadPart = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
@@ -1269,8 +1305,52 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
 });
 
 /**
+ * Leaves the proof that the owner cancelled a single-segment transfer. Only for a
+ * caller whose own `findOneAndDelete` took `claimed`: anybody else's would be a lie
+ * a late part acts on. Never throws, because the cancel is already decided and its
+ * own clean-up does not depend on this row.
+ */
+async function recordCancelledTransfer(
+  userId: string,
+  uploadId: string,
+  claimed: Pick<IDocumentUpload, 'objectKey' | 'expiresAt'>,
+): Promise<void> {
+  try {
+    await DocumentUploadAbort.create({
+      _id: uploadId,
+      userId,
+      objectKey: claimed.objectKey,
+      expiresAt: claimed.expiresAt,
+    });
+  } catch (error) {
+    logger.warn('Failed to record a cancelled single-segment transfer', {
+      userId,
+      uploadId,
+      error: errorMessage(error),
+    });
+  }
+}
+
+/**
+ * Whether the owner's cancel of exactly this transfer is on record, read from the
+ * primary because it may be milliseconds old. The TTL monitor runs once a minute, so
+ * an expired row can still be there and is judged here.
+ */
+async function isCancelOnRecord(
+  userId: string,
+  uploadId: string,
+  objectKey: string,
+): Promise<boolean> {
+  const proof = await DocumentUploadAbort.findOne({ _id: uploadId, userId, objectKey })
+    .read('primary')
+    .select('expiresAt')
+    .lean();
+  return proof !== null && proof.expiresAt.getTime() > Date.now();
+}
+
+/**
  * Deletes the object a single-segment part stored after its staging row had gone,
- * unless a document owns it.
+ * when the owner is known to have cancelled the transfer.
  *
  * One segment is written straight to the FINAL key, so when the ledger update finds
  * no row the bytes may belong to nobody. A cancel claims the row and deletes the
@@ -1280,21 +1360,36 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
  * storage nothing counted. The same bytes may also belong to a DOCUMENT: a
  * completion claims the row the same way and then commits a row naming this key.
  *
- * So the object is deleted only when both of these hold, and neither is a guess:
+ * No absence can tell the two apart. A completion whose insert is still running, or
+ * whose reply was lost, shows no staging row, no document and, once it has given up,
+ * no lock either, and deleting its bytes would leave a document that never opens. So
+ * the object is deleted only when all three of these hold:
  *
+ *   * an unexpired `DocumentUploadAbort` names this upload, this owner and this key.
+ *     A cancel writes one only after its own atomic claim took the staging row, and a
+ *     completion needs that same claim, so its presence means no completion ever
+ *     took the transfer or ever will. It is asked for FIRST, and without it this
+ *     returns before touching the lock, so a part that has nothing to decide never
+ *     answers a completion's retry with a conflict. Whatever else removed the row
+ *     (its TTL, a completion, a cancel whose record failed) leaves the object to the
+ *     collector.
  *   * this request holds the upload's COMPLETION lock (`documentCompleteLockName`),
- *     taken NON-BLOCKING. Every completion holds it from its claim to its insert,
- *     so holding it means no completion is between the two. A lock somebody else
- *     holds means one may be, and the object is left: that completion either
- *     commits it or deletes it itself when its insert fails. The guarantee lasts
- *     as long as the lock does: a completion still running when
- *     `COMPLETE_LOCK_TTL_MS` lapses (a storage call retried to its limit can take
- *     minutes) has lost the exclusion, and a part landing in that gap could delete
- *     bytes it is about to commit. That is the one way this delete can be wrong,
- *     and it needs a completion to outlive its own lock first.
+ *     taken NON-BLOCKING. Every completion holds it from its claim until its
+ *     insert has answered, so holding it means no completion is waiting for one. A
+ *     lock somebody else holds means a completion is being decided, and the object is
+ *     left. A lock lapses, so it could never decide this alone: a completion that
+ *     outlives `COMPLETE_LOCK_TTL_MS` has lost the exclusion, and what protects its
+ *     bytes then is the missing proof.
  *   * no `documents` row names the key, IN ANY STATE (a trashed or purge-pending
  *     document still owns its object), read from the PRIMARY so a lagging
  *     secondary cannot hide a completion that has just committed.
+ *
+ * The proof alone rules a document out, so the last two are second guards: the delete
+ * cannot be undone, and they cost a few round trips on a path only a cancelled
+ * transfer reaches. The document check should never refuse. The lock can: a
+ * completion that lost its claim to the cancel, or arrived after it, still holds the
+ * lock until it has answered. It commits nothing and deletes nothing, so an object
+ * stored in that moment waits for the orphan sweep.
  *
  * Best-effort, like every delete that follows a vanished row: a failure is logged
  * and the part is still answered 404, because nothing is left to retry against and
@@ -1309,6 +1404,13 @@ async function reclaimUnownedPartObject(
   const lockName = documentCompleteLockName(userId, uploadId);
   let lockId: string | null = null;
   try {
+    if (!(await isCancelOnRecord(userId, uploadId, objectKey))) {
+      logger.info('Left the object of a vanished transfer: no cancel is on record', {
+        userId,
+        uploadId,
+      });
+      return;
+    }
     lockId = await acquireJobLock(lockName, COMPLETE_LOCK_TTL_MS);
     if (lockId === null) {
       logger.info('Left the object of a vanished transfer: a completion holds its lock', {
@@ -1460,8 +1562,9 @@ export const completeUpload = catchAsync(async (req: Request, res: Response): Pr
   if (lockId === null) {
     // Another completion of this upload holds the lock. It may already have
     // committed the row and simply not released yet, in which case this request's
-    // work is done and the honest answer is that document — not a conflict.
-    const committed = await Document.findOne({ _id: id, userId });
+    // work is done and the honest answer is that document — not a conflict. From
+    // the PRIMARY: a lagging secondary would deny a row that has just committed.
+    const committed = await Document.findOne({ _id: id, userId }).read('primary');
     if (committed !== null) {
       sendDocument(res, committed);
       return;
@@ -1529,8 +1632,10 @@ async function completeUnderLock(
   // are not the same check. Without this one a completed upload can answer 404: a
   // second request that found no row, then waited for the lock while the first
   // inserted the document and deleted the staging row, arrives here with nothing
-  // left to find.
-  const committed = await Document.findOne({ _id: id, userId });
+  // left to find. It is also what answers the retry of a completion whose insert
+  // landed behind a lost reply (see the create below), so it reads the PRIMARY: a
+  // secondary that has not caught up would turn that retry into a 404.
+  const committed = await Document.findOne({ _id: id, userId }).read('primary');
   if (committed !== null) {
     return { kind: 'document', document: committed };
   }
@@ -1773,14 +1878,26 @@ async function completeUnderLock(
       // framing already derived. A part re-sent in the meantime either carries a new
       // number this call does not name, or replaces one it does and the engine refuses
       // the whole completion.
-      await getStorage().completeMultipartUpload(
-        upload.objectKey,
-        engine.s3UploadId,
-        // From the ENGINE's ledger, never from the staging row: these etags are the
-        // engine's own receipts and the staging copy is a record of them, not a
-        // source.
-        engine.parts.map((part) => ({ partNumber: part.partNumber, etag: part.etag })),
-      );
+      try {
+        await getStorage().completeMultipartUpload(
+          upload.objectKey,
+          engine.s3UploadId,
+          // From the ENGINE's ledger, never from the staging row: these etags are the
+          // engine's own receipts and the staging copy is a record of them, not a
+          // source.
+          engine.parts.map((part) => ({ partNumber: part.partNumber, etag: part.etag })),
+        );
+      } catch (error) {
+        // The engine listed this upload's parts a moment ago and no longer knows it. The
+        // parts have been joined, by a completion that outlived its lock or by an earlier
+        // attempt of this very call whose answer was lost, or a cancel or a refusal has
+        // dropped them.
+        // A 404 would make the browser give up a file that may be stored; asked again,
+        // this handler finds the document, or measures the joined object
+        // (`readAssembledLedger`), or answers a 404 of its own when there is neither.
+        if (isStorageNotFound(error)) throw transferChanged();
+        throw error;
+      }
     }
 
     // Claim the transfer, atomically, and the two modes claim it differently because
@@ -1807,9 +1924,7 @@ async function completeUnderLock(
         receivedBytes: ciphertextBytes,
       }).lean();
       if (!claimed) {
-        throw httpErrors.conflict(
-          'This transfer changed while it was being completed. Please retry the completion.',
-        );
+        throw transferChanged();
       }
     } else {
       await DocumentUpload.deleteOne({ _id: id, userId });
@@ -1843,25 +1958,41 @@ async function completeUnderLock(
     } catch (error) {
       // A repeat completion that got past both existence checks lands here on the
       // unique `_id`, and it is a success: the row the other attempt committed is the
-      // answer.
+      // answer, read from the primary because it may be milliseconds old. A duplicate
+      // whose row this caller cannot be given keeps the bytes: SOME row holds the id,
+      // so whose they are is not known.
       const duplicate =
         typeof error === 'object' && error !== null && 'code' in error && error.code === 11000;
       if (duplicate) {
-        const existing = await Document.findOne({ _id: id, userId });
+        const existing = await Document.findOne({ _id: id, userId }).read('primary');
         if (existing !== null) {
           return { kind: 'document', document: existing };
         }
       }
 
-      // Anything else and the object is now stored with no row naming it. Delete it
-      // here rather than leaving the collector to find it an hour later: until it
-      // does, the user is charged bucket space for a document that does not exist and
-      // cannot be seen, let alone removed.
-      await discardUnnamedObject(
-        upload.objectKey,
-        { userId, uploadId: id },
-        'Failed to delete the object of a document row that was not written',
-      );
+      if (!duplicate && isDefiniteWriteFailure(error)) {
+        // The row was certainly not written, so the object is stored with nothing
+        // naming it. Deleted here rather than left to the collector: until that found
+        // it, a day later at the defaults, the bytes would belong to a document that does not exist
+        // and cannot be seen, let alone removed.
+        await discardUnnamedObject(
+          upload.objectKey,
+          { userId, uploadId: id },
+          'Failed to delete the object of a document row that was not written',
+        );
+      } else {
+        // The outcome is UNKNOWN, and the object is kept. A reply lost to a timeout, a
+        // restart or a failed retry says nothing about the insert, and a write-concern
+        // error says it DID apply; the row would then hold the only wrapped key of
+        // bytes that exist nowhere else. The client's retry finds that row at the top
+        // of this function. If nothing landed, the collector's orphan sweep removes
+        // the object once it can prove no row names it.
+        logger.warn('Kept the object of a completion whose document row may exist', {
+          userId,
+          uploadId: id,
+          error: errorMessage(error),
+        });
+      }
       throw error;
     }
 

@@ -113,7 +113,9 @@ stack that publishes exactly one loopback port, and a test suite that gates ever
   and generic CSV (whose column mapping includes a 2FA recovery-codes target), with
   skip / overwrite / keep-both conflict strategies. Duplicates are decided
   by an item's **content**, not its name: a login is identified by its site and username, so ten
-  accounts on one site stay ten items and re-importing the same file changes nothing. `skip` (the
+  accounts on one site stay ten items and re-importing the same file changes nothing. That
+  site-and-username match ignores case and how an accented letter is encoded; every other
+  comparison is exact. A username or password made only of spaces is imported as it is. `skip` (the
   default) never modifies anything; `overwrite` updates a matched item in place — replacing its
   name and content, keeping the previous password in that item's history — and always asks for
   confirmation first; `keep both` never matches, so it always adds. Matching runs once over the
@@ -342,7 +344,9 @@ uploaded again under the same conflict choice (a document still in the trash is 
 A restored document shows the restore as the day it was added, and keeps its original capture time.
 Running the same restore again with **Skip** adds nothing, and finishes one that stopped. While a
 full backup or a full restore runs in a visible tab, the idle auto-lock waits for it; locking the
-vault or leaving the page stops it, and a full backup that was stopped saves nothing. A browser
+vault or leaving the page stops it, and a full backup that was stopped saves nothing. A restore of
+either kind also belongs to the session that started it: lock, sign out or leave the page while it
+is still being prepared, and it is cancelled with nothing changed. A browser
 without a save dialog builds the file in memory, up to 512 MB; desktop Chrome and Edge save
 straight to disk.
 
@@ -384,9 +388,10 @@ no user of a shared deployment is stuck inside it.
   opt-in setting with its own delay — off by default, because the timeout you configured should be
   the one that governs.
 - **Clipboard hygiene** — a single shared deadline erases copied secrets from the OS clipboard, on
-  that deadline and on lock. Switching tabs or minimising deliberately does **not** erase it: that is
-  how you go somewhere to paste. If the browser refuses the erase while the window is in the
-  background, it is retried the moment the window can write again rather than being abandoned.
+  that deadline, on lock and on sign-out. Switching tabs or minimising deliberately does **not**
+  erase it: that is how you go somewhere to paste. If the browser refuses the erase while the
+  window is in the background, it is retried the moment the window can write again rather than
+  being abandoned.
 - **Degrades honestly** — one corrupt item never breaks the list. It is flagged, a banner offers
   a re-sync, and the item stays deletable instead of crashing the page.
 
@@ -499,6 +504,23 @@ inside the file only after your own key has disagreed. A file this account canno
 one carrying no signature, or one only the file's own copy of the key accepts, which is what a
 backup from another account looks like — is restored only after you confirm it explicitly.
 
+A download is signed only once the browser has checked that the file carries the vault key your
+session holds and was made under the backup password you entered; otherwise nothing is saved.
+
+**A restore tries every key it has on each entry.** A backup can hold entries sealed under two
+vault keys, for example after a password reset. Each entry and folder is opened with the first
+key that fits: the vault key sealed under your master key, then the copy sealed under the backup
+password, then the key your session holds. What was not already under your current key is sealed
+again under it before it is sent, and what no key opens is left out and counted. Entries
+from before a reset that are still in your account, unreadable, are left as they are by **Skip**
+(except one in the trash that the backup holds too: a restore brings it back). Recover them with
+**Unreadable Entries** in Settings, or restore with **Overwrite**, which puts every matching entry back to the
+backup's version, newer changes included. The documents of a full backup are opened with one key
+only, the first of those the file provides. After a password reset the copy under the backup password
+can still be the earlier key, and a full backup made then restores its documents only to the same
+account while its master password stays the same. Before you make one, recover the entries under
+**Unreadable Entries**, then use **Change Backup Password**.
+
 **A copy of the vault key, and what it is for after a password reset.** Setting up backup
 encryption also stores a copy of the vault key sealed under the BWK. A master password reset
 replaces the vault key (the old one is sealed under a master key nobody can derive any more) and
@@ -509,8 +531,19 @@ holds is the account's, judges every entry in the browser, and then either **rec
 your backup password (it opens the copy, re-seals under your current key only what that copy
 opens, and leaves every other entry exactly as it is) or **deletes** them for good once you enter
 your master password. A key rotation given the backup password recovers what the copy opens as
-well; one without it stops and asks before it replaces the copy. The server cannot forge that copy
-(it never has the backup password), only hand back an older one.
+well; one without it stops and asks first. The server cannot forge that copy (it never has the
+backup password), only hand back an older one.
+
+**A key rotation removes the copy of the key it replaces**, in the same write that stores the new
+key, and with your backup password the browser then saves a copy of the new one. If it could not,
+or you gave no backup password, Settings says so: use **Change Backup Password** on the Backup page
+(the same password may be entered again). Until then your backups restore to this account only.
+
+**A backup is not delivered when its keys change while it is being made**: a download is refused, or
+cut off when it has already begun, and a mailed backup is not sent. The backup history shows a mailed
+backup or a cut-off download as failed. While a key rotation is
+running or was left unfinished, a backup is refused with what to do about it. Entries that were
+already unreadable are backed up as they are.
 
 ### Document encryption
 
@@ -1368,6 +1401,21 @@ start** rather than run misconfigured.
 > docker compose exec hvault-app node packages/server/dist/cli/seedBreaches.js
 > ```
 >
+> Ctrl-C (SIGINT) or SIGTERM stops a run cleanly: downloads in flight finish, what was fetched is
+> stored, and the seed's lock is released. Running the same command again continues where it
+> stopped, because ranges already stored are skipped. After an interrupted `--force` (or
+> `--stale-days=0`), continue with `--stale-days=1` instead, which fetches every range stored more
+> than a day ago: the same command would start over, and a plain run would leave the older copies as
+> they are. A second Ctrl-C, more than a second after the first, exits at once without cleaning up,
+> and the next run can then be refused for up to 24 hours. Send a SIGTERM to the `node` process: sent
+> to `npm`, it can end `npm` alone and leave the seed running.
+>
+> | Exit status    | Meaning                                                                                                                                                |
+> | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+> | `0`            | Every range asked for is stored                                                                                                                        |
+> | `1`            | Something went wrong: a bad flag, another run holding the lock, an error, or ranges that failed after their retries (the output says how to fill them) |
+> | `130` or `143` | Interrupted by SIGINT or SIGTERM before it was complete. This comes before `1`, so read the output for errors reported along the way                   |
+>
 > A scheduled refresh of missing/stale ranges is available through `BREACH_SEED_REFRESH_CRON`
 > and `BREACH_SEED_AUTO` (see the table above).
 
@@ -1739,9 +1787,10 @@ h-vault/
 │   │   │   ├── middleware/      #   JWT auth, validation, CSRF, rate limiting (+ its Mongo store),
 │   │   │   │                    #   body sanitising, upload and 30 MB request admission
 │   │   │   ├── models/          #   User, VaultItem, Folder, Document, DocumentUpload,
-│   │   │   │                    #   RefreshToken, TrustedDevice, AuditLog, BackupLog,
-│   │   │   │                    #   JobLock, Migration, PwnedRangeCache, UpdateCheckState,
-│   │   │   │                    #   Invitation, Challenge, DeviceProof
+│   │   │   │                    #   DocumentUploadAbort, RefreshToken, TrustedDevice,
+│   │   │   │                    #   AuditLog, BackupLog, JobLock, Migration,
+│   │   │   │                    #   PwnedRangeCache, UpdateCheckState, Invitation,
+│   │   │   │                    #   Challenge, DeviceProof
 │   │   │   ├── routes/          #   Express routers
 │   │   │   ├── services/        #   auditService
 │   │   │   ├── jobs/            #   backup scheduler, token cleanup, trash purge, document GC, release check,
@@ -1761,7 +1810,7 @@ h-vault/
 │       │   │   ├── releases/    #   VersionBadge, WhatsNewDialog, ReleaseHistory, UpdateStatusCard
 │       │   │   ├── layout/      #   AppLayout, RailLayout, ProtectedRoute,
 │       │   │   │                #   PublicOnlyRoute, ErrorBoundary, OnboardingGuide,
-│       │   │   │                #   ReloadPrompt
+│       │   │   │                #   OnboardingGuideDialog, ReloadPrompt
 │       │   │   ├── vault/       #   VaultList, VaultItemForm, VaultItemDetail,
 │       │   │   │                #   SearchBar, SavedAddressPicker, PasswordGenerator
 │       │   │   ├── tools/       #   FileEncryptPanel, FileDecryptPanel
@@ -1812,14 +1861,14 @@ npm run test:e2e                # Playwright
 
 | Suite      | Files | What it covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Server** | 271   | Supertest against an in-memory MongoDB: auth, refresh reuse detection, vault and folder CRUD, cycle and depth guards, 2FA, backup/restore atomicity and cross-account restore, import/export, cross-user isolation, concurrent operations, rate limiters, background jobs, CSRF, config validation, and the Docker/pipeline invariants                                                                                                                                                                                                                                           |
-| **Client** | 251   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
+| **Server** | 282   | Supertest against an in-memory MongoDB: auth, refresh reuse detection, vault and folder CRUD, cycle and depth guards, 2FA, backup/restore atomicity and cross-account restore, import/export, cross-user isolation, concurrent operations, rate limiters, background jobs, CSRF, config validation, and the Docker/pipeline invariants                                                                                                                                                                                                                                           |
+| **Client** | 264   | jsdom: crypto round-trips (IV uniqueness, tamper detection), stores, hooks, Axios interceptors, offline cache, accessibility, entropy metering, the import parsers + identity/conflict resolution + client-side import encryption, and the file-encryption tool against the **real** crypto library                                                                                                                                                                                                                                                                              |
 | **Shared** | 23    | Schemas, constants, utilities, barrel exports                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| **E2E**    | 31    | Playwright, Chromium over all of it plus a Firefox leg over the clipboard and auto-lock specs: full auth, vault, folder, 2FA, import/export, backup/restore, lock/unlock, a vault key changed in another browser, address-field and file-encryption journeys, plus the encrypted document store — upload, byte-exact download, the format-and-repair review, trash/restore/purge, a quota refusal — the full backup and its restore after a permanent delete, identity phone numbers, the isolated preview frame, and the app shell as the only scroller on every signed-in page |
+| **E2E**    | 32    | Playwright, Chromium over all of it plus a Firefox leg over the clipboard and auto-lock specs: full auth, vault, folder, 2FA, import/export, backup/restore, lock/unlock, a vault key changed in another browser, address-field and file-encryption journeys, plus the encrypted document store — upload, byte-exact download, the format-and-repair review, trash/restore/purge, a quota refusal — the full backup and its restore after a permanent delete, identity phone numbers, the isolated preview frame, and the app shell as the only scroller on every signed-in page |
 
 **Files** counts every test file each suite owns on disk, which is not the same as the number the
 command above runs: the server's default Vitest config excludes `tests/resource/**` and
-`tests/storage/**`, so `npm run test -w packages/server` collects fewer than the 271 on disk and
+`tests/storage/**`, so `npm run test -w packages/server` collects fewer than the 282 on disk and
 those two directories run under their own gates (`test:resource`, `test:storage`). The number of
 test _cases_ is a third figure again, and it is ratcheted rather than written down here —
 `.testfortress/baseline.json`'s `tests.count` is a floor fed from the JUnit reports, and it only
@@ -2480,8 +2529,10 @@ look at it before a run and empty it when it has grown.
 
 **Then give the run a `TMPDIR` on a real disk, and check it rather than assuming.** Two
 more large things go to `os.tmpdir()` instead: the clean room's worktree with its
-~600 MB of `node_modules`, and the data path of every `mongod` the test harness spawns,
-at roughly 200 MB each. On many hosts `/tmp` is a **tmpfs sized at half of RAM**, so
+~600 MB of `node_modules`, and the data path of every `mongod` a gate spawns. The server
+suite starts one per worker, about 10 MB each while empty (570 MB for the whole suite at
+its peak with 47 workers); the browser and smoke gates start one each, at roughly 200 MB.
+On many hosts `/tmp` is a **tmpfs sized at half of RAM**, so
 that is a RAM budget wearing a disk's clothes, and it fails late and in disguise: the
 datastore suites die at their first index build, which the runner reports as ordinary
 test failures rather than as a machine that ran out of room.
@@ -3089,7 +3140,8 @@ a timeout lifted to win a race stops being a deadline.
 **Scratch space is full, or the datastore gates die for no stated reason.** A killed run
 strands its `mongod` data paths: `mongodb-memory-server` deliberately keeps them "for
 investigation" when a start fails, and after a `SIGKILL` nothing is left that can reach
-them. Each is roughly 200 MB, and on a tmpfs each is 200 MB of RAM. They live under
+them. Each is about 10 MB when the server suite left it and roughly 200 MB when a browser
+or smoke gate did, and on a tmpfs all of it is RAM. They live under
 `os.tmpdir()`, so they follow the `TMPDIR` the launcher exported — look there, not
 reflexively in `/tmp`:
 

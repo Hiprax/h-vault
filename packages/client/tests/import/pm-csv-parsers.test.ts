@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseImportData, detectCsvFormat } from '../../src/services/import';
 import { computeItemIdentity } from '../../src/services/import/identity';
+import { describeExactCredentialCells, FIXTURE_URL } from './credentialCells';
 
 describe('LastPass CSV', () => {
   const csv =
@@ -200,5 +201,126 @@ describe('generic CSV backup-codes mapping', () => {
     const { items } = parseImportData('csv', csv, { Site: 'name' });
     expect(items).toHaveLength(1);
     expect('backupCodes' in (items[0]?.data ?? {})).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Credential cells: imported exactly, white space included
+// ---------------------------------------------------------------------------
+
+describeExactCredentialCells({
+  format: 'lastpass',
+  headers: ['url', 'username', 'password', 'totp', 'extra', 'name', 'grouping', 'fav'],
+  username: 'username',
+  password: 'password',
+  cells: { url: FIXTURE_URL, name: 'Example', totp: '   ', fav: '0' },
+  nameFor: () => 'Example',
+});
+
+describeExactCredentialCells({
+  format: 'keepass',
+  headers: ['Group', 'Title', 'Username', 'Password', 'URL', 'Notes', 'TOTP'],
+  username: 'Username',
+  password: 'Password',
+  cells: { URL: FIXTURE_URL, Title: 'Example', TOTP: '   ' },
+  nameFor: () => 'Example',
+});
+
+// The other spelling of the username column.
+describeExactCredentialCells({
+  format: 'keepass',
+  headers: ['Title', 'User Name', 'Password', 'URL'],
+  username: 'User Name',
+  password: 'Password',
+  cells: { URL: FIXTURE_URL, Title: 'Example' },
+  nameFor: () => 'Example',
+});
+
+describeExactCredentialCells({
+  format: 'onepassword',
+  headers: ['title', 'website', 'username', 'password', 'otpauth', 'notes', 'tags'],
+  username: 'username',
+  password: 'password',
+  cells: { website: FIXTURE_URL, title: 'Example', otpauth: '   ' },
+  nameFor: () => 'Example',
+});
+
+describe('KeePass CSV: two username columns', () => {
+  const usernameOf = (first: string) =>
+    parseImportData(
+      'keepass',
+      `Title,Username,User Name,Password\nExample,"${first}",bob,pw`,
+    ).items.map((item) => item.data.username);
+
+  it('takes a white-space cell in the first over the second, and an empty one never', () => {
+    expect(usernameOf('   ')).toEqual(['   ']);
+    expect(usernameOf('')).toEqual(['bob']);
+  });
+});
+
+describe('Generic CSV: credential targets are exact, the others skip blank cells', () => {
+  const parseMapped = (csv: string, mapping: Record<string, string>) =>
+    parseImportData('csv', csv, mapping).items;
+
+  it.each(['username', 'password'])(
+    'takes the first %s column that is not empty, white space included',
+    (target) => {
+      const mapping = { Site: 'name', One: target, Two: target };
+      const csv = 'Site,One,Two\nA,"   ",later\nB,,later\nC,"\t",\nD," pad ",later';
+
+      const items = parseMapped(csv, mapping);
+      expect(items.map((item) => item.data[target])).toEqual(['   ', 'later', '\t', ' pad ']);
+      // The other credential was not mapped, and nothing reached the notes.
+      const other = target === 'username' ? 'password' : 'username';
+      expect(items.map((item) => item.data[other])).toEqual(['', '', '', '']);
+      expect(items.every((item) => !('notes' in item.data))).toBe(true);
+    },
+  );
+
+  it('still falls past a blank cell for every target that is not a credential', () => {
+    const mapping = {
+      N1: 'name',
+      N2: 'name',
+      C1: 'notes',
+      C2: 'notes',
+      T1: 'totp',
+      T2: 'totp',
+      F1: 'folder',
+      F2: 'folder',
+      U1: 'url',
+    };
+    const csv =
+      'N1,N2,C1,C2,T1,T2,F1,F2,U1\n"  ",Real,"  ",note,"  ",JBSWY3DPEHPK3PXP,"  ",Work,"  "';
+
+    const items = parseMapped(csv, mapping);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.name).toBe('Real');
+    expect(items[0]?.tags).toEqual(['Work']);
+    expect(items[0]?.data).toEqual({
+      username: '',
+      password: '',
+      uris: [],
+      totp: 'JBSWY3DPEHPK3PXP',
+      notes: 'note',
+    });
+  });
+
+  it('imports a row whose only content is a white-space password, and skips a blank one', () => {
+    const csv = 'Site,Secret\n,"   "\n"   ",\n,';
+    const items = parseMapped(csv, { Site: 'name', Secret: 'password' });
+    expect(items.map((item) => item.data.password)).toEqual(['   ']);
+    expect(items[0]?.name).toBe('Untitled login');
+  });
+
+  it('ignores a __proto__ column mapped to a credential', () => {
+    // It resolves to Object.prototype, which is not an empty string either.
+    const mapping = JSON.parse('{"__proto__":"password","User":"username"}') as Record<
+      string,
+      string
+    >;
+    const items = parseMapped('__proto__,User\nignored,alice', mapping);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.data.password).toBe('');
+    expect(items[0]?.data.username).toBe('alice');
   });
 });

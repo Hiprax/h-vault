@@ -12,16 +12,22 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { encryptedStorage } from './encryptedStorage.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import { registerApi, loginApi, login2faApi, logoutApi, lockApi } from '../services/api/authApi.js';
-import { clearCsrfToken } from '../services/api/client.js';
-import { offlineCache } from '../services/offlineCache.js';
-import { clearHealthResults } from '../services/health/healthResultsStore.js';
+import { clearCsrfToken, performTokenRefresh } from '../services/api/client.js';
+import { deriveUserHash, offlineCache } from '../services/offlineCache.js';
+import { clearHealthResults } from '../services/health/healthResultsDb.js';
 import { clearSettingsCache } from '../hooks/useUserSettings.js';
 import { eraseCopiedSecretNow } from '../services/clipboard/clipboardService.js';
-import { endScanSession } from '../services/totpImport/scanSession.js';
+import { endScanSession } from '../services/totpImport/heldSecrets.js';
 import { logger } from '../lib/logger.js';
-import { decodeJwtPayload } from '../lib/accessToken.js';
+import {
+  ACCESS_TOKEN_FRESHNESS_MARGIN_MS,
+  decodeJwtPayload,
+  isAccessTokenUsable,
+} from '../lib/accessToken.js';
+import { beforeAbort } from '../lib/beforeAbort.js';
+import { advanceSessionEpoch, sessionEpoch } from '../lib/sessionEpoch.js';
 import { useVaultStore } from './vaultStore.js';
-import { useUIStore } from './uiStore.js';
+import { useUIStore, type SignedOutReason } from './uiStore.js';
 import { useDocumentsStore } from './documentsStore.js';
 import { resetHeldVaultKeyChecks } from './heldVaultKey.js';
 import { isAxiosError } from 'axios';
@@ -35,13 +41,20 @@ import {
 import { getDeviceFingerprint } from '../utils/deviceFingerprint.js';
 
 /**
- * Bounded per-call timeout (ms) for the best-effort lock/logout network calls.
+ * How long the best-effort lock/logout network calls may take (ms): the one request of a
+ * lock, and everything a sign-out asks the server together.
  * These requests must never block local session teardown indefinitely on a
- * stalled/black-holed connection. A per-call timeout is used deliberately
+ * stalled/black-holed connection. A per-call bound is used deliberately
  * instead of a global Axios timeout, which would risk aborting the
  * legitimately-long backup-restore / vault-key-rotation requests.
  */
 const LOCK_LOGOUT_TIMEOUT_MS = 5000;
+
+/**
+ * How far into a sign-out (ms) it still waits for something better than what it holds. The
+ * rest of {@link LOCK_LOGOUT_TIMEOUT_MS} is for the request that ends the session.
+ */
+const LOGOUT_PATIENCE_MS = 3000;
 
 /**
  * localStorage key for the cold-start "remember me" hint. It is a bare marker
@@ -159,7 +172,19 @@ interface AuthState {
     liveVaultKey?: VerifyUnlockResult,
   ) => Promise<void>;
   lock: (reason?: LockReason) => Promise<void>;
-  logout: () => Promise<void>;
+  /**
+   * The person, or a dead session, ends it: tells the server and this account's tabs.
+   * `sessionGone`: the server has just refused to refresh it, so it is not asked again.
+   */
+  logout: (options?: { sessionGone?: boolean }) => Promise<void>;
+  /**
+   * End the session in THIS tab, and nothing else: no sign-out request, no word of it to
+   * the other tabs, and the remember-me marker left alone. For a session that is over already or
+   * was never this tab's to end: the shared sign-in now belongs to another account, or
+   * another tab has signed this one out. The state is cleared before the call returns;
+   * the promise is for the clean-up of browser storage.
+   */
+  endLocalSession: (reason: SignedOutReason) => Promise<void>;
   setAccessToken: (token: string | null) => void;
 }
 
@@ -213,13 +238,239 @@ function parseAccessTokenUserId(accessToken: string): string {
   throw new Error('Authentication error');
 }
 
+/**
+ * Whose session this is, or `null`. The token answers for a session whose stored account
+ * has not been read back; a two-factor sign-in has an empty id and no token yet.
+ */
+function sessionOwner({ user, accessToken }: AuthState): string | null {
+  if (user?.userId) return user.userId;
+  const subject = accessToken === null ? null : decodeJwtPayload(accessToken)?.sub;
+  return typeof subject === 'string' ? subject : null;
+}
+
+// ---------------------------------------------------------------------------
+// Ending a session
+// ---------------------------------------------------------------------------
+
+/**
+ * What a session has running or holds outside the auth store: a secret on the OS
+ * clipboard, document transfers with their keys, and the keys of an authenticator
+ * import. All synchronous, or started and not waited for.
+ */
+function stopSessionWork(): void {
+  eraseCopiedSecretNow();
+  // Aborts every transfer and zeroes every document key held in memory.
+  useDocumentsStore.getState().clearStore();
+  // The plainest secret this application ever has in memory: unwrapped, unencrypted,
+  // and useless to nobody.
+  endScanSession();
+}
+
+/**
+ * The local end of a session, for every way one ends. It tells neither the server nor the
+ * other tabs that the session is over; `signOut()` does both around it.
+ *
+ * Everything up to the first `await` runs in the caller's turn, so by the time this
+ * returns its promise no reader finds the session in any store.
+ */
+async function tearDownSession(): Promise<void> {
+  // Read NOW, not when a sign-out began: its request takes seconds, and an unlock can
+  // have put keys here since.
+  const { vaultKey, mek, user, _2faTimeoutId } = useAuthStore.getState();
+  const epoch = advanceSessionEpoch();
+  // Again for a sign-out that already did it before its request: the app stays usable
+  // while that is out, and an upload begun then would carry on into the next session.
+  stopSessionWork();
+  if (_2faTimeoutId) clearTimeout(_2faTimeoutId);
+
+  // Clear the state before zeroing the keys, so concurrent readers see `null` and bail
+  // out rather than decrypt with a zeroed buffer (the same order as lock()).
+  useAuthStore.setState(SIGNED_OUT_STATE);
+  useVaultStore.getState().clearStore();
+
+  // The superseded-vault-key notice is DERIVED from the number reset above and cannot
+  // clear itself across an account switch: it compares the generation the server last
+  // refused a write with against `vaultKeyVersion`, so an undismissable "reload to
+  // continue" would sit over a session in which every save works. lock() deliberately
+  // does NOT do this: its key is still the superseded one until the unlock that follows.
+  useUIStore.getState().setStaleVaultKeyVersion(null);
+  // And everything the superseded-key check remembers about this session — its answers,
+  // its loop guard, the notices it raised — so the next one starts from nothing.
+  useUIStore.getState().setInterruptedRotationNotice(false);
+  useUIStore.getState().setUnreadableEntriesNotice(false);
+  resetHeldVaultKeyChecks();
+  // After the state above: its listeners refetch when the store still looks signed in.
+  clearSettingsCache();
+  // The CSRF token is bound to the session's refresh cookie.
+  clearCsrfToken();
+
+  // Started here because it reads which account's database to clear as it starts, and a
+  // sign-in can change that during any `await` below.
+  const cacheCleared = clearOfflineCache('logout');
+
+  if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
+  if (mek) await cryptoService.clearCryptoKey(mek);
+
+  await cacheCleared;
+  // Reset the scope whether or not that clear worked (another tab holding the database
+  // on a different version is a realistic refusal), or whatever ran next would use the
+  // signed-out account's database. Unless a sign-in has set its own since.
+  if (sessionEpoch() === epoch) await offlineCache.setUser(null);
+
+  // Clear the per-user encrypted Vault Health snapshot (breach + strength). When a
+  // session ends ONLY — NOT on a lock: it is encrypted at rest under the vault key, so
+  // keeping it across a lock is exactly as safe as the already-persisted wrapped vault
+  // key, and is required for results to survive a refresh / auto-lock.
+  // clearHealthResults never throws; the try/catch is defense-in-depth.
+  if (user?.userId) {
+    try {
+      await clearHealthResults(user.userId);
+    } catch (err) {
+      logger.warn('Failed to clear health results during logout', err);
+    }
+  }
+}
+
+/** Clear the cached vault rows. A refusal never blocks what the caller does next. */
+async function clearOfflineCache(during: 'lock' | 'logout'): Promise<void> {
+  try {
+    await offlineCache.clear();
+  } catch (err) {
+    logger.warn(`Failed to clear offline cache during ${during}`, err);
+  }
+}
+
+const LOGOUT_EVENT_KEY = '__hv_logout_event';
+
+/**
+ * Tell the other tabs that the account `tag` stands for has signed out. A hash, never
+ * the id: what this app stores about the account is encrypted for a reason.
+ */
+function announceSignOut(tag: string): void {
+  try {
+    localStorage.setItem(LOGOUT_EVENT_KEY, `${tag}:${String(Date.now())}`);
+  } catch {
+    // localStorage may be unavailable in some contexts (e.g., private browsing)
+  }
+}
+
+/** A sign-out under way, and the session it ends; see `logout()`. */
+interface SignOut {
+  user: AuthUser | null;
+  /** Another tab signed the same session out meanwhile, and has told every tab. */
+  announced: boolean;
+  done: Promise<void>;
+}
+
+let signingOut: SignOut | null = null;
+
+/**
+ * Have the server end the session. Never throws, and settles within
+ * {@link LOCK_LOGOUT_TIMEOUT_MS}: the person asked to be signed out, and is.
+ *
+ * The request needs an access token, which is never stored and lasts minutes, so after a
+ * reload or a pause there is none to send, and the session would outlive the sign-out by
+ * days. A new one is asked for first. A session with no known account is not refreshed:
+ * the token could be anyone's, and it would be that person who is signed out.
+ */
+async function revokeSession(epoch: number, sessionGone: boolean): Promise<void> {
+  const deadline = new AbortController();
+  const patience = new AbortController();
+  const timers = [
+    setTimeout(() => {
+      deadline.abort();
+    }, LOCK_LOGOUT_TIMEOUT_MS),
+    setTimeout(() => {
+      patience.abort();
+    }, LOGOUT_PATIENCE_MS),
+  ];
+
+  const ask = async (): Promise<void> => {
+    const { accessToken, user } = useAuthStore.getState();
+    if (user?.userId && !sessionGone && !isAccessTokenUsable(accessToken)) {
+      // One that outlasts this sign-out is still worth sending, so its renewal waits for
+      // its turn only while there is time for that. Once SENT it is waited for in any
+      // case: the server ends the session of the cookie it is sent, and until the answer
+      // that is the spent one.
+      const outlasts = isAccessTokenUsable(
+        accessToken,
+        Date.now() + LOCK_LOGOUT_TIMEOUT_MS - ACCESS_TOKEN_FRESHNESS_MARGIN_MS,
+      );
+      try {
+        await performTokenRefresh({ signal: outlasts ? patience.signal : deadline.signal });
+      } catch (err) {
+        logger.warn('Failed to renew the access token for a sign-out', err);
+      }
+    }
+    // Another tab can hold the lock for longer than there is time. Then this goes without
+    // it: a sign-out that was never sent would leave the session open.
+    if (useAuthStore.getState().accessToken) {
+      await logoutApi({ epoch, signal: deadline.signal, lockBy: patience.signal });
+    }
+  };
+
+  try {
+    await beforeAbort(deadline.signal, ask);
+  } catch (err) {
+    logger.warn('Failed to call logout API', err);
+  } finally {
+    timers.forEach(clearTimeout);
+  }
+}
+
+/** End the session everywhere it is known: this tab, the server, this account's tabs. */
+async function signOut(ending: SignOut, sessionGone: boolean): Promise<void> {
+  const state = useAuthStore.getState();
+  const { accessToken, user, isAuthenticated } = state;
+  const ownerId = sessionOwner(state);
+  // The session ends when the person says so, not when the server answers: work
+  // of this session that finishes during the request below must find it over.
+  const epoch = advanceSessionEpoch();
+  // Before the request, although the rest of the teardown waits for it. This runs
+  // inside the click that asked for the sign-out, which is the activation Firefox
+  // and Safari require for a clipboard write, and a stalled connection must not
+  // keep a copied secret, a document key or a running transfer for its whole
+  // timeout on the one path where the user has asked to end the session.
+  stopSessionWork();
+  const tag = ownerId === null ? null : deriveUserHash(ownerId);
+
+  // Call the server BEFORE clearing state so the Axios interceptor can still
+  // read the access token from the store and send a valid Bearer header. This
+  // ensures the refresh token is revoked server-side.
+  await revokeSession(epoch, sessionGone);
+
+  // Still the session this sign-out began for? It can have been cleared during the
+  // request (another tab signed out), and someone can have signed in since. Every
+  // session puts its own object here, so this tells even the same account's next
+  // session apart.
+  const { user: holder } = useAuthStore.getState();
+  if (holder !== user) {
+    // This tab was cleared because the browser's sign-in is another account's. The rest
+    // of this account's tabs still have to hear of a sign-out that was asked for: unless
+    // the tab that ended this session has told them (it can be signed in to the account again
+    // since, and would be signed out), or someone has signed in here.
+    if (holder === null && !ending.announced) await tag?.then(announceSignOut);
+    return;
+  }
+
+  const cleared = tearDownSession();
+  // Remove the cold-start remember hint: a full logout ends the remembered
+  // session, so the next boot must land on the login screen. lock() must NOT do
+  // this — a lock keeps the session and its remembered status — and neither must
+  // a tab that had no session left to end, whose hint may be another account's.
+  if (isAuthenticated || accessToken) writeRememberHint(false);
+  // Tell the other tabs at once rather than after the storage clean-up, which
+  // another tab can hold up for seconds.
+  await Promise.all([cleared, tag?.then(announceSignOut)]);
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
 
 /**
  * The state of a store holding no session: what it starts as, and what
- * `logout()` returns it to. One definition, so a field added to the session
+ * `tearDownSession()` returns it to. One definition, so a field added to the session
  * cannot be reset in one place and forgotten in the other.
  */
 const SIGNED_OUT_STATE = {
@@ -375,6 +626,9 @@ export const useAuthStore = create<AuthState>()(
 
           const userId = parseAccessTokenUserId(loginData.accessToken);
 
+          // The new session begins here, before its cache is scoped: what an earlier
+          // one is still cleaning up must not reset that scope afterwards.
+          advanceSessionEpoch();
           // Scope the offline cache to the new user and clear any stale data
           // to prevent cross-user data leakage in IndexedDB
           try {
@@ -459,6 +713,8 @@ export const useAuthStore = create<AuthState>()(
           const userId = parseAccessTokenUserId(loginData.accessToken);
           const email = user?.email ?? '';
 
+          // The new session begins here; see login().
+          advanceSessionEpoch();
           // Scope the offline cache to the new user and clear any stale data
           // to prevent cross-user data leakage in IndexedDB
           try {
@@ -558,6 +814,7 @@ export const useAuthStore = create<AuthState>()(
         liveVaultKey?: VerifyUnlockResult,
       ): Promise<void> => {
         const { user, encryptedVaultKeyData: cachedVaultKeyData } = get();
+        const epoch = sessionEpoch();
         if (!user?.email) {
           throw new Error('Cannot unlock: user email is not available');
         }
@@ -599,11 +856,16 @@ export const useAuthStore = create<AuthState>()(
           throw error;
         }
 
-        // Still the session this unlock began for? Another tab's sign-out clears
-        // this store while the key is being opened, and writing now would leave a
-        // vault key resident (and a wrapper persisted) in a signed-out browser.
+        // Still the session this unlock began for? A sign-out, here or in another tab,
+        // can land while the key is being opened, and writing now would leave a vault
+        // key resident (and a wrapper persisted) in a signed-out browser.
         const now = get();
-        if (now.user?.userId !== user.userId || !now.isAuthenticated || !now.isLocked) {
+        if (
+          sessionEpoch() !== epoch ||
+          now.user?.userId !== user.userId ||
+          !now.isAuthenticated ||
+          !now.isLocked
+        ) {
           await cryptoService.clearCryptoKey(vaultKey);
           await cryptoService.clearCryptoKey(masterEncryptionKey);
           throw new UnlockSessionChangedError();
@@ -690,145 +952,36 @@ export const useAuthStore = create<AuthState>()(
         if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
         if (mek) await cryptoService.clearCryptoKey(mek);
         // Clear offline cache to prevent cross-user data leakage
-        try {
-          await offlineCache.clear();
-        } catch (err) {
-          logger.warn('Failed to clear offline cache during lock', err);
-        }
+        await clearOfflineCache('lock');
       },
 
       // -------------------------------------------------------------------
       // Logout (full cleanup)
       // -------------------------------------------------------------------
-      logout: async (): Promise<void> => {
-        const { vaultKey, mek, accessToken, user } = get();
+      logout: ({ sessionGone = false } = {}): Promise<void> => {
+        // Asked twice (a second click, a dead session noticed by two requests), it is one
+        // sign-out. Each ends the session in this tab, which withdraws every request still
+        // waiting to leave: two would withdraw each other's, and the server hear neither.
+        const { user } = get();
+        if (signingOut?.user === user) return signingOut.done;
+        const ending: SignOut = { user, announced: false, done: Promise.resolve() };
+        signingOut = ending;
+        ending.done = signOut(ending, sessionGone).finally(() => {
+          if (signingOut === ending) signingOut = null;
+        });
+        return ending.done;
+      },
 
-        // Call server logout BEFORE clearing state so the Axios interceptor
-        // can still read the access token from the store and send a valid
-        // Bearer header. This ensures the refresh token is revoked server-side.
-        // A bounded per-call timeout keeps a stalled/black-holed connection
-        // from blocking local state teardown indefinitely (the failure is
-        // caught and the teardown proceeds regardless).
-        // Erase the clipboard BEFORE the network call, matching lock()'s
-        // secure-local-state-first ordering. Waiting until after the await left a
-        // copied secret on the OS clipboard for up to LOCK_LOGOUT_TIMEOUT_MS on a
-        // stalled connection. This is a synchronous kick-off, so it does not delay
-        // the request, and it runs inside the click that triggered logout, which is
-        // the activation Firefox and Safari require for a clipboard write.
-        eraseCopiedSecretNow();
-        // The document teardown belongs HERE, beside the clipboard erase and
-        // BEFORE the awaited request — not down with the other `clearStore()`
-        // call, which runs after it. `logout()` inverts `lock()`'s ordering on
-        // purpose, so that the Axios interceptor can still attach the Bearer
-        // token; the cost of that inversion is that everything after the await is
-        // hostage to the connection. Left below it, a stalled logout would keep
-        // every document key resident and every transfer running for the whole
-        // five-second timeout — on the one path where the user has explicitly
-        // asked to end the session.
-        useDocumentsStore.getState().clearStore();
-        // Zero any TOTP keys an authenticator import is still holding, for the
-        // same reason and in the same breath. They are the plainest secret this
-        // application ever has in memory: unwrapped, unencrypted, and useless to
-        // nobody. Scanning is not activity either, so a lock part way through an
-        // import is expected rather than exceptional.
-        endScanSession();
-
-        if (accessToken) {
-          try {
-            await logoutApi(LOCK_LOGOUT_TIMEOUT_MS);
-          } catch (err) {
-            logger.warn('Failed to call logout API', err);
-          }
+      // -------------------------------------------------------------------
+      // End the session in this tab only
+      // -------------------------------------------------------------------
+      endLocalSession: async (reason: SignedOutReason): Promise<void> => {
+        // First, so the sign-in page that replaces this one already has it.
+        useUIStore.getState().setSignedOutReason(reason);
+        if (reason === 'signed-out-elsewhere' && signingOut?.user === get().user) {
+          signingOut.announced = true;
         }
-
-        // Clear all state FIRST to prevent concurrent readers from seeing
-        // zeroed-but-non-null keys (same pattern as lock()). This ensures
-        // any in-flight vault operations see vaultKey === null and bail out
-        // cleanly, rather than attempting decryption with a zeroed buffer.
-        // Cancel any pending 2FA cleanup timer
-        const { _2faTimeoutId } = get();
-        if (_2faTimeoutId) clearTimeout(_2faTimeoutId);
-
-        set(SIGNED_OUT_STATE);
-
-        // Remove the cold-start remember hint: a full logout ends the remembered
-        // session, so the next boot must land on the login screen. lock() must
-        // NOT do this — a lock keeps the session and its remembered status.
-        writeRememberHint(false);
-
-        // Clear decrypted vault data from the vault store
-        useVaultStore.getState().clearStore();
-
-        // And the superseded-vault-key notice, which is DERIVED from the number
-        // above and cannot clear itself across an account switch. It compares the
-        // generation the server last refused a write with against
-        // `vaultKeyVersion`, and that self-clears on a re-login to the SAME
-        // account — the two land on the same number. A logout followed by a
-        // sign-in to a DIFFERENT account does not: the reset above puts this at
-        // generation 0 while the recorded number is whatever the previous account
-        // was on, so an undismissable "reload to continue" would sit over a
-        // session in which every save works. `lock()` deliberately does NOT do
-        // this: a lock keeps the session, and its key is still the superseded one
-        // until the unlock that follows loads the live wrapper, which clears it.
-        useUIStore.getState().setStaleVaultKeyVersion(null);
-        // And everything the superseded-key check remembers about this session —
-        // its answers, its loop guard, the interrupted-rotation notice it raised —
-        // so the next session, on this account or another, starts from nothing.
-        useUIStore.getState().setInterruptedRotationNotice(false);
-        useUIStore.getState().setUnreadableEntriesNotice(false);
-        resetHeldVaultKeyChecks();
-
-        // Then zero the actual key material using the captured references
-        if (vaultKey) {
-          await cryptoService.clearCryptoKey(vaultKey);
-        }
-        if (mek) {
-          await cryptoService.clearCryptoKey(mek);
-        }
-
-        // Clear offline IndexedDB cache so no encrypted data persists
-        // across different user sessions on the same browser, then
-        // reset user scope so the next login starts fresh.
-        try {
-          await offlineCache.clear();
-        } catch (err) {
-          logger.warn('Failed to clear offline cache during logout', err);
-        }
-        // Reset the scope whether or not that clear worked. It used to sit in the
-        // same `try`, so a clear the engine refused (a realistic outcome: another
-        // tab on a different version holding the database is refused as a
-        // `version_conflict`) left the module pointing at the signed-out
-        // account's database for whatever ran next. `setUser(null)` touches no
-        // storage and cannot fail.
-        await offlineCache.setUser(null);
-
-        // Clear the per-user encrypted Vault Health snapshot (breach + strength).
-        // Logout ONLY — NOT lock: the snapshot is encrypted at rest under the
-        // vault key, so keeping it across a lock is exactly as safe as the
-        // already-persisted wrapped vault key, and is required for results to
-        // survive a refresh / auto-lock. clearHealthResults never throws; the
-        // try/catch is defense-in-depth so logout teardown always completes.
-        if (user?.userId) {
-          try {
-            await clearHealthResults(user.userId);
-          } catch (err) {
-            logger.warn('Failed to clear health results during logout', err);
-          }
-        }
-
-        // Clear cached user settings so the next session fetches fresh data.
-        clearSettingsCache();
-
-        // The CSRF token is tied to the session (refresh token cookie).
-        // Clear it so the next login fetches a fresh one.
-        clearCsrfToken();
-
-        // Broadcast logout to other tabs so they also clear sensitive state.
-        try {
-          localStorage.setItem('__hv_logout_event', Date.now().toString());
-        } catch {
-          // localStorage may be unavailable in some contexts (e.g., private browsing)
-        }
+        await tearDownSession();
       },
 
       // -------------------------------------------------------------------
@@ -884,16 +1037,29 @@ export const useAuthStore = create<AuthState>()(
 // ---------------------------------------------------------------------------
 // Cross-tab logout synchronization
 // ---------------------------------------------------------------------------
-// When one tab logs out, it writes a timestamp to localStorage. Other tabs
-// detect this via the `storage` event and trigger their own logout to ensure
-// sensitive state is cleared everywhere.
+// When one tab signs out, it writes `<tag>:<time>` to localStorage, the tag being a hash
+// of its account. A tab of the same account clears its own state: the session is over for
+// both, and telling the server and everyone else was up to the tab that ended it, so this
+// one tells nobody. A tab of ANOTHER account, whose sign-in replaced the shared cookie, is
+// untouched. A tab still running an older version writes the time alone, naming nobody,
+// and that signs every tab out, as it always did.
+
+async function followSignOut(value: string): Promise<void> {
+  const { isAuthenticated, isLocked, user, endLocalSession } = useAuthStore.getState();
+  if (!isAuthenticated && !isLocked) return;
+
+  const separator = value.indexOf(':');
+  // A tab that does not know its own account cannot rule itself out, and signs out.
+  if (separator !== -1 && user?.userId) {
+    const epoch = sessionEpoch();
+    const own = await deriveUserHash(user.userId);
+    if (own !== value.slice(0, separator) || sessionEpoch() !== epoch) return;
+  }
+  await endLocalSession('signed-out-elsewhere');
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event: StorageEvent) => {
-    if (event.key === '__hv_logout_event' && event.newValue) {
-      const { isAuthenticated, isLocked } = useAuthStore.getState();
-      if (isAuthenticated || isLocked) {
-        void useAuthStore.getState().logout();
-      }
-    }
+    if (event.key === LOGOUT_EVENT_KEY && event.newValue) void followSignOut(event.newValue);
   });
 }

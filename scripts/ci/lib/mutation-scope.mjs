@@ -123,8 +123,8 @@ export const MUTATION_LEGS = [
       // schedules the cron jobs as a side effect of import.
       '!packages/server/src/server.ts',
       // The same class: connects, takes a job lock and runs the import as a
-      // side effect of import. Its testable half is `cli/seedBreachesArgs.ts`,
-      // which stays in scope.
+      // side effect of import. Its testable halves are `cli/seedBreachesArgs.ts`
+      // and `cli/seedBreachesCli.ts`, which stay in scope.
       '!packages/server/src/cli/seedBreaches.ts',
     ],
     // TWO runner processes, not three, and the number is a measurement rather

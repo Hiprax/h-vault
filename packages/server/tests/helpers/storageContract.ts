@@ -207,6 +207,21 @@ export function runStorageContract(
       await expect(provider.listMultipartUploads(key)).resolves.toEqual([]);
     });
 
+    it('answers 404 when a finished upload is completed again, and keeps the object', async () => {
+      const key = newKey();
+      const body = pattern('P', 24);
+      const uploadId = await provider.createMultipartUpload(key);
+      const { partNumber, etag } = await provider.uploadPart(key, uploadId, 1, body);
+      await provider.completeMultipartUpload(key, uploadId, [{ partNumber, etag }]);
+
+      // What a repeated completion reads as "the parts have been joined": any other
+      // error would be reported as an engine failure, for a file that is stored.
+      await expect(
+        provider.completeMultipartUpload(key, uploadId, [{ partNumber, etag }]),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      expect(await collect(await provider.getObjectRange(key, 0, 23))).toEqual(body);
+    });
+
     it('orders the stored object by PART NUMBER, not by the order the parts arrived', async () => {
       const key = newKey();
       const first = pattern('N', 12);

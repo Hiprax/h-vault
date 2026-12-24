@@ -10,6 +10,7 @@ import { useAuthStore } from '../../src/stores/authStore';
 import { api, performTokenRefresh } from '../../src/services/api/client';
 import { cryptoService } from '../../src/services/crypto/cryptoService';
 import { logger } from '../../src/lib/logger';
+import { advanceSessionEpoch, sessionEpoch } from '../../src/lib/sessionEpoch';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
@@ -49,9 +50,6 @@ vi.mock('../../src/services/api/client', () => ({
   // has become — `api.post` here only ever sees `/auth/verify-unlock`.
   performTokenRefresh: vi.fn(),
   clearCsrfToken: vi.fn(),
-  // Matches the real fallback: with no Web Locks API (jsdom) the refresh runs
-  // directly. Cross-tab serialization is covered by `refresh-multitab.test.ts`.
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../../src/services/crypto/cryptoService', () => ({
@@ -1262,7 +1260,7 @@ describe('UnlockScreen', () => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
         { authHash: 'mock-auth-hash' },
-        { _skipAuthRefresh: true },
+        { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
 
@@ -1286,7 +1284,7 @@ describe('UnlockScreen', () => {
     // token: `performTokenRefresh` owns the envelope check AND `setAccessToken`.
     // Four hand-rolled copies of that is exactly how the envelope validation and
     // the CSRF invalidation drifted apart between call sites.
-    expect(api.post).not.toHaveBeenCalledWith('/auth/refresh');
+    expect(vi.mocked(api.post).mock.calls.map(([url]) => url)).not.toContain('/auth/refresh');
     expect(mockSetAccessToken).not.toHaveBeenCalled();
 
     await waitFor(() => {
@@ -1315,7 +1313,7 @@ describe('UnlockScreen', () => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
         { authHash: 'mock-auth-hash' },
-        { _skipAuthRefresh: true },
+        { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
 
@@ -1444,6 +1442,23 @@ describe('UnlockScreen', () => {
     fireEvent.change(screen.getByLabelText('Master Password'), { target: { value: password } });
     fireEvent.click(screen.getByRole('button', { name: /unlock vault/i }));
   }
+
+  it('reads no profile once the session it verified has ended', async () => {
+    // An older server's answer carries no wrapper; the profile is the next session's now.
+    vi.mocked(api.post).mockImplementation(() => {
+      advanceSessionEpoch();
+      return Promise.resolve({ data: { success: true, message: 'Unlock verified' } });
+    });
+
+    renderWithRouter(<UnlockScreen />);
+    await submitUnlock();
+
+    await waitFor(() => {
+      expect(cryptoService.clearCryptoKey).toHaveBeenCalledWith(fakeMek);
+    });
+    expect(mockGetProfileApi).not.toHaveBeenCalled();
+    expect(mockUnlock).not.toHaveBeenCalled();
+  });
 
   it('reads the profile for the live wrapper when verify-unlock answers without one', async () => {
     // An older instance (a rolling restart) answers 200 with no `data`. Falling

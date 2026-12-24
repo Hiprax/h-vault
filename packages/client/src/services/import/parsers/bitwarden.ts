@@ -1,6 +1,6 @@
 import { identityDataSchema } from '@hvault/shared';
 import { DELIVERY_NOTES_FIELD_NAME } from '../../export/portableItem';
-import { rowsToRecords, toLowerKeyed, pick } from '../csv';
+import { rowsToRecords, toLowerKeyed, pick, pickCredential } from '../csv';
 import { buildLogin, buildNote, makeItem, normalizeCustomFieldType } from '../itemBuilders';
 import type { ParsedImportItem } from '../types';
 
@@ -271,8 +271,8 @@ function parseBitwardenCsv(text: string): ParsedImportItem[] {
           .map((u) => u.trim())
           .filter(Boolean)
       : [];
-    const username = pick(lc, 'login_username');
-    const password = pick(lc, 'login_password');
+    const username = pickCredential(lc, 'login_username');
+    const password = pickCredential(lc, 'login_password');
     const totp = pick(lc, 'login_totp');
     if (!name && !username && !password && urls.length === 0 && !combinedNotes) continue;
     items.push({

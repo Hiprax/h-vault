@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { act, render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { AxiosError, AxiosHeaders } from 'axios';
 import React from 'react';
@@ -284,6 +284,7 @@ import { FolderRail } from '../src/components/folders/FolderRail';
 import { useVaultFolderScope } from '../src/hooks/useVaultFolderScope';
 import { VaultItemDetail } from '../src/components/vault/VaultItemDetail';
 import { VaultList } from '../src/components/vault/VaultList';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 /**
  * The shared rail, bound to the VAULT scope — which is what every case below is
@@ -299,6 +300,9 @@ function VaultRail(props: { className?: string; onClose?: () => void }) {
 // Import OnboardingGuide from the REAL module (unmock for its own tests)
 // We use a dynamic import trick: import the actual component for standalone tests
 // and define a helper that renders the real implementation.
+
+// The guide's dialog is fetched on demand, so its code is ready before the first test.
+loadBeforeTests(() => import('../src/components/layout/OnboardingGuideDialog'));
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -675,29 +679,33 @@ describe('OnboardingGuide', () => {
     OnboardingGuideReal = mod.OnboardingGuide;
   });
 
-  it('shows the first step on first visit (no localStorage flag)', () => {
+  it('shows the first step on first visit (no localStorage flag)', async () => {
     render(<OnboardingGuideReal />);
-    expect(screen.getByText('Welcome to H-Vault')).toBeInTheDocument();
+    expect(await screen.findByText('Welcome to H-Vault')).toBeInTheDocument();
   });
 
-  it('does not show when localStorage flag is already set', () => {
+  it('does not show when localStorage flag is already set', async () => {
     localStorage.setItem('hvault_onboarding_completed', 'true');
     render(<OnboardingGuideReal />);
+    // A guide on its way would be on screen after this.
+    await act(async () => {
+      await import('../src/components/layout/OnboardingGuideDialog');
+    });
     expect(screen.queryByText('Welcome to H-Vault')).not.toBeInTheDocument();
   });
 
-  it('navigates to the next step when Next is clicked', () => {
+  it('navigates to the next step when Next is clicked', async () => {
     render(<OnboardingGuideReal />);
-    expect(screen.getByText('Welcome to H-Vault')).toBeInTheDocument();
+    expect(await screen.findByText('Welcome to H-Vault')).toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Next'));
     expect(screen.getByText('Zero-Knowledge Architecture')).toBeInTheDocument();
   });
 
-  it('navigates back when Back is clicked', () => {
+  it('navigates back when Back is clicked', async () => {
     render(<OnboardingGuideReal />);
     // Go forward
-    fireEvent.click(screen.getByText('Next'));
+    fireEvent.click(await screen.findByText('Next'));
     expect(screen.getByText('Zero-Knowledge Architecture')).toBeInTheDocument();
 
     // Go back
@@ -705,9 +713,9 @@ describe('OnboardingGuide', () => {
     expect(screen.getByText('Welcome to H-Vault')).toBeInTheDocument();
   });
 
-  it('closes and sets localStorage flag when Close is clicked', () => {
+  it('closes and sets localStorage flag when Close is clicked', async () => {
     render(<OnboardingGuideReal />);
-    expect(screen.getByText('Welcome to H-Vault')).toBeInTheDocument();
+    expect(await screen.findByText('Welcome to H-Vault')).toBeInTheDocument();
 
     const closeButton = screen.getByLabelText('Close onboarding');
     fireEvent.click(closeButton);
@@ -716,8 +724,48 @@ describe('OnboardingGuide', () => {
     expect(localStorage.getItem('hvault_onboarding_completed')).toBe('true');
   });
 
-  it('shows "Get Started" on the last step and closes on click', () => {
+  it('walks through its five steps, with no way back from the first', async () => {
     render(<OnboardingGuideReal />);
+    const title = () => screen.getByRole('heading', { level: 2 }).textContent;
+
+    expect(await screen.findByText('Welcome to H-Vault')).toBeInTheDocument();
+    expect(screen.getByText('Back')).toBeDisabled();
+    const seen = [title()];
+    for (let i = 0; i < 4; i++) {
+      fireEvent.click(screen.getByText('Next'));
+      seen.push(title());
+      expect(screen.getByText('Back')).toBeEnabled();
+    }
+
+    expect(seen).toEqual([
+      'Welcome to H-Vault',
+      'Zero-Knowledge Architecture',
+      'Your Master Password',
+      'Auto-Lock Protection',
+      "You're All Set!",
+    ]);
+    expect(screen.queryByText('Next')).not.toBeInTheDocument();
+    expect(localStorage.getItem('hvault_onboarding_completed')).toBeNull();
+  });
+
+  it('closes on a click beside it, not on a click inside it', async () => {
+    render(<OnboardingGuideReal />);
+    const dialog = await screen.findByRole('dialog', { name: 'Welcome to H-Vault' });
+
+    fireEvent.click(dialog);
+    expect(dialog).toBeInTheDocument();
+    expect(localStorage.getItem('hvault_onboarding_completed')).toBeNull();
+
+    const backdrop = dialog.parentElement;
+    if (!backdrop) throw new Error('the guide has no backdrop');
+    fireEvent.click(backdrop);
+    expect(dialog).not.toBeInTheDocument();
+    expect(localStorage.getItem('hvault_onboarding_completed')).toBe('true');
+  });
+
+  it('shows "Get Started" on the last step and closes on click', async () => {
+    render(<OnboardingGuideReal />);
+    expect(await screen.findByText('Welcome to H-Vault')).toBeInTheDocument();
     // Navigate to the last step (5 steps total: indices 0-4)
     for (let i = 0; i < 4; i++) {
       fireEvent.click(screen.getByText(i < 3 ? 'Next' : 'Next'));

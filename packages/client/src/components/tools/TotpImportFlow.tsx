@@ -11,6 +11,7 @@ import { useVaultStore } from '../../stores/vaultStore';
 import { UploadCancelledError, useDocumentsStore } from '../../stores/documentsStore';
 import { readDocumentsConfigFresh } from '../../services/api/configApi';
 import { getApiErrorMessage } from '../../lib/utils';
+import { isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { describeTransientFailure } from '../../services/auth/sessionFailure';
 import { isMigrationUri, parseMigrationUri } from '../../services/totpImport/migrationUri';
 import { MigrationParseError } from '../../services/totpImport/migrationReader';
@@ -22,8 +23,8 @@ import {
   isComplete,
   type BatchState,
 } from '../../services/totpImport/batch';
+import { endScanSession } from '../../services/totpImport/heldSecrets';
 import {
-  endScanSession,
   holdEntries,
   otpauthUriFor,
   type ScannedEntry,
@@ -201,6 +202,8 @@ export function TotpImportFlow({ onStartOver }: TotpImportFlowProps) {
         setAttachedTo((current) => new Map(current).set(entry.id, name));
         toast({ title: `Created "${name}"`, type: 'success' });
       } catch (error) {
+        // The vault closed, or its key was replaced, before the send: nothing was refused.
+        if (isSessionOwnershipError(error)) return;
         toast({ title: getApiErrorMessage(error, 'Could not create that login'), type: 'error' });
       }
     },

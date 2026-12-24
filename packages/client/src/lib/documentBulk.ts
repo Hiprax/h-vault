@@ -28,6 +28,7 @@ import {
 } from '../stores/vaultStore';
 import { documentsMutationGeneration, useDocumentsStore } from '../stores/documentsStore';
 import { documentMetaRefusal } from './documentDetails';
+import { isSessionOwnershipError } from './sessionOwnership';
 import { getApiErrorMessage } from './utils';
 
 /** What one row came to: changed, or already as asked (nothing was sent). */
@@ -120,7 +121,11 @@ export async function runDocumentBulk(
     const reason: unknown = result.reason;
     if (reason instanceof NotSentError) {
       notSent.push(id);
-    } else if (reason instanceof Error && reason.message === BULK_ABANDONED_MESSAGE) {
+    } else if (
+      isSessionOwnershipError(reason) ||
+      (reason instanceof Error && reason.message === BULK_ABANDONED_MESSAGE)
+    ) {
+      // The vault closed, while the row waited its turn or while its tag was sealed.
       stopReason ??= BULK_ABANDONED_MESSAGE;
       notSent.push(id);
     } else {

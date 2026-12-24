@@ -1,4 +1,4 @@
-import { rowsToRecords, toLowerKeyed, pick } from '../csv';
+import { rowsToRecords, toLowerKeyed, pick, pickCredential } from '../csv';
 import { buildLogin } from '../itemBuilders';
 import type { ParsedImportItem } from '../types';
 
@@ -25,8 +25,8 @@ export function parseFirefox(text: string): ParsedImportItem[] {
   for (const rec of records) {
     const lc = toLowerKeyed(rec);
     const url = pick(lc, 'url');
-    const username = pick(lc, 'username');
-    const password = pick(lc, 'password');
+    const username = pickCredential(lc, 'username');
+    const password = pickCredential(lc, 'password');
     if (!url && !username && !password) continue;
     const httpRealm = pick(lc, 'httprealm');
     const notes = httpRealm ? `HTTP realm: ${httpRealm}` : '';

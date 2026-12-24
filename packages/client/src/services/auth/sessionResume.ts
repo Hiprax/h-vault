@@ -31,6 +31,7 @@ import { useAuthStore, REMEMBER_HINT_KEY } from '../../stores/authStore.js';
 import { refreshTokenApi } from '../api/authApi.js';
 import { getProfileApi } from '../api/userApi.js';
 import { isSessionGone } from './sessionFailure.js';
+import { advanceSessionEpoch, sessionEpoch } from '../../lib/sessionEpoch.js';
 
 /**
  * Whether the remember-me cold-start resume hint is present. Best-effort:
@@ -58,9 +59,21 @@ function clearRememberHint(): void {
 }
 
 /**
+ * Give up the token a resume obtained but could put no account beside.
+ *
+ * The stored account is read back asynchronously, so it can arrive after the refresh
+ * and be another one than the token's. The unlock screen would then prove THAT account's
+ * password with this token and be told it is wrong. Without a token it refreshes first,
+ * which checks the owner.
+ */
+function abandonToken(epoch: number): void {
+  if (sessionEpoch() === epoch) useAuthStore.getState().setAccessToken(null);
+}
+
+/**
  * Whether a cold-start resume should be attempted at all. True only when a
- * remember hint exists AND the store is not already authenticated (e.g. from a
- * synchronous same-tab rehydrate). Exported so the app root can gate its
+ * remember hint exists AND the store is not already authenticated (e.g. the
+ * stored account has already been read back). Exported so the app root can gate its
  * initial render synchronously — showing no loading state when there is nothing
  * to resume — without duplicating the hint-key or the auth check.
  */
@@ -78,6 +91,7 @@ export async function resumeSession(): Promise<boolean> {
     return false;
   }
 
+  const epoch = sessionEpoch();
   try {
     // `refreshTokenApi` delegates to `performTokenRefresh`, which takes the
     // cross-tab lock (so a sibling refreshing at the same instant cannot trip
@@ -90,11 +104,15 @@ export async function resumeSession(): Promise<boolean> {
     // The access token is now in the store, so the request interceptor will
     // attach the Bearer header for the profile fetch.
     const profileResponse = await getProfileApi();
+    // Another session began, or this one ended, while the profile was on its way.
+    if (sessionEpoch() !== epoch) return false;
     if (!profileResponse.data.success) {
+      abandonToken(epoch);
       return false;
     }
     const profile = profileResponse.data.data;
 
+    advanceSessionEpoch();
     useAuthStore.setState({
       user: { userId: profile._id, email: profile.email },
       isAuthenticated: true,
@@ -119,6 +137,7 @@ export async function resumeSession(): Promise<boolean> {
     if (isSessionGone(error)) {
       clearRememberHint();
     }
+    abandonToken(epoch);
     // Transient failure (network / 5xx): keep the hint for the next boot.
     return false;
   }

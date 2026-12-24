@@ -74,6 +74,7 @@ vi.mock('../src/utils/securityNotifications.js', async (importOriginal) => {
 
 import app from '../src/app.js';
 import { config } from '../src/config/index.js';
+import { RefreshToken } from '../src/models/RefreshToken.js';
 import { User } from '../src/models/User.js';
 import { AuditLog } from '../src/models/AuditLog.js';
 import { settleTrackedJobs } from './support/trackedJobs.js';
@@ -89,6 +90,7 @@ import {
   type TestUser,
 } from './helpers.js';
 import { seedConfirmedRecipients } from './support/backupRecipients.js';
+import { withTestClock } from './clock.js';
 
 const API = '/api/v1';
 const LOCKOUT_MS = 30 * 60 * 1000;
@@ -423,6 +425,24 @@ describe('F-26: each security event mails the account owner exactly once', () =>
     expect(replay.status).toBe(401);
     expect(replay.body.message).toBe('TOKEN_REUSE_DETECTED');
     await expectOneCleanNotice(user.email, 'token_reuse_detected', [user.refreshToken]);
+  });
+
+  it('a token presented at the instant it expires is not a reuse, and mails nothing', async () => {
+    const user = await createTestUser();
+    const res = await withTestClock({}, async () => {
+      await RefreshToken.updateOne(
+        { userId: user.id },
+        { $set: { expiresAt: new Date(Date.now()) } },
+      );
+      return send('post', '/auth/refresh', undefined, {
+        cookies: `refreshToken=${user.refreshToken}`,
+      });
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.body.message).toBe('TOKEN_EXPIRED');
+    await settle();
+    expect(transport.sent.filter((mail) => mail.to === user.email)).toEqual([]);
   });
 
   it('account deletion requested, to the address read before the erasure', async () => {

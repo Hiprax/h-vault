@@ -7,6 +7,7 @@ import {
   getClipboardGuardState,
   __resetClipboardGuardForTests,
 } from '../src/services/clipboard/clipboardService';
+import { HeldClipboard, startUnsettledCopy, UNSETTLED_COPIES } from './heldClipboard.js';
 
 // ---------------------------------------------------------------------------
 // useClipboardGuard wires browser events to the clipboard guard. These tests
@@ -313,6 +314,62 @@ describe('useClipboardGuard', () => {
       });
 
       expect(writeText).not.toHaveBeenCalled();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Events that arrive while a copy is still being written, or is queued behind
+  // the erase of an earlier secret. The page can be discarded in that window, and
+  // the user can also switch tabs in it: copying and leaving at once is the very
+  // gesture hidden must stay inert for.
+  // -------------------------------------------------------------------------
+  describe.each(UNSETTLED_COPIES)('while a %s copy is unsettled', (kind) => {
+    it('a terminal pagehide erases it as soon as it lands, once', async () => {
+      const clipboard = new HeldClipboard().install();
+      renderHook(() => useClipboardGuard());
+      const copy = await startUnsettledCopy(clipboard, kind);
+
+      window.dispatchEvent(pagehideEvent(false));
+      window.dispatchEvent(pagehideEvent(false));
+      await flushMicrotasks();
+      expect(clipboard.writes).toEqual(copy.writesBefore);
+
+      await copy.land();
+      expect(clipboard.writes).toEqual([...copy.writesLanded, '']);
+      expect(clipboard.contents).toBe('');
+      expect(getClipboardGuardState().pending).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      [
+        'hiding the tab',
+        () => {
+          setVisibility('hidden');
+          document.dispatchEvent(new Event('visibilitychange'));
+        },
+      ],
+      [
+        'entering the back/forward cache',
+        () => {
+          window.dispatchEvent(pagehideEvent(true));
+        },
+      ],
+    ])('%s neither erases it nor changes its deadline', async (_label, leave) => {
+      const clipboard = new HeldClipboard().install();
+      renderHook(() => useClipboardGuard());
+      const copy = await startUnsettledCopy(clipboard, kind);
+
+      leave();
+      await copy.land();
+      leave();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(clipboard.writes).toEqual(copy.writesLanded);
+      expect(clipboard.contents).toBe('s3cret');
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(clipboard.writes).toEqual([...copy.writesLanded, '']);
+      expect(clipboard.contents).toBe('');
     });
   });
 

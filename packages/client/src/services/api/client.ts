@@ -15,6 +15,11 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from 'axios';
 import { useAuthStore } from '../../stores/authStore.js';
+import { decodeJwtPayload } from '../../lib/accessToken.js';
+import { sessionEpoch } from '../../lib/sessionEpoch.js';
+import { SessionOwnershipError } from '../../lib/sessionOwnership.js';
+import { beforeAbort } from '../../lib/beforeAbort.js';
+import { withRefreshLock } from './refreshLock.js';
 import { isSessionGone, isCsrfRejection, isMasterPasswordRefusal } from '../auth/sessionFailure.js';
 
 // Augment Axios's request config with a per-request flag that lets specific
@@ -31,6 +36,20 @@ declare module 'axios' {
      * the refresh token on every wrong attempt.
      */
     _skipAuthRefresh?: boolean;
+    /**
+     * The session the request was made in (`lib/sessionEpoch.ts`). Set by the request
+     * interceptor as the request is made and kept through every replay, so a request
+     * never leaves under a session other than its own. A caller that prepared the
+     * request under a session it captured earlier sets it itself.
+     */
+    _hvEpoch?: number;
+    /**
+     * When the caller stops waiting for this request to be SENT. The CSRF token has no
+     * timeout of its own, and a request that holds the refresh lock while its fetch
+     * stalls would hold up every other tab. Unlike Axios's `signal`, which is not even
+     * looked at before that, it leaves a request already sent alone.
+     */
+    _hvWaitUntil?: AbortSignal | undefined;
   }
 }
 
@@ -82,19 +101,30 @@ export async function ensureCsrfToken(): Promise<string> {
   // If a fetch is already in flight, piggy-back on it
   if (csrfFetchPromise) return csrfFetchPromise;
 
-  csrfFetchPromise = axios
+  // `clearCsrfToken` forgets a fetch it cannot cancel. One that has been forgotten still
+  // answers whoever waited for it, but no longer touches what came after it.
+  const fetching: Promise<string> = axios
     .get<{ data: { csrfToken: string } }>('/api/v1/csrf-token', {
       withCredentials: true,
+      withXSRFToken: false, // As for `api` below.
     })
     .then((res) => {
-      csrfToken = res.data.data.csrfToken;
-      return csrfToken;
+      const token = res.data.data.csrfToken;
+      if (csrfFetchPromise === fetching) csrfToken = token;
+      return token;
     })
     .finally(() => {
-      csrfFetchPromise = null;
+      if (csrfFetchPromise === fetching) csrfFetchPromise = null;
     });
+  csrfFetchPromise = fetching;
 
-  return csrfFetchPromise;
+  return fetching;
+}
+
+/** The CSRF token for `config`, waited for no longer than it allows. */
+function csrfTokenFor(config: InternalAxiosRequestConfig): Promise<string> {
+  const { _hvWaitUntil: until } = config;
+  return until ? beforeAbort(until, ensureCsrfToken) : ensureCsrfToken();
 }
 
 /**
@@ -129,28 +159,41 @@ if (typeof window !== 'undefined') {
 export const api = axios.create({
   baseURL: '/api/v1',
   withCredentials: true,
+  // Off, not unused: left to itself, Axios looks for a CSRF cookie of its own, which this
+  // app does not have, and where the browser has a Cookie Store it waits for the answer
+  // before it sends. That wait would sit between the session check below and the send.
+  withXSRFToken: false,
   headers: {
     'Content-Type': 'application/json',
   },
 });
 
 // ---------------------------------------------------------------------------
-// Request interceptor: attach access token + CSRF token
+// Request interceptor: bind to the session, attach CSRF token + access token
 // ---------------------------------------------------------------------------
 
 api.interceptors.request.use(
   async (config: InternalAxiosRequestConfig): Promise<InternalAxiosRequestConfig> => {
-    // Attach Bearer access token
-    const { accessToken } = useAuthStore.getState();
-    if (accessToken) {
-      config.headers.Authorization = `Bearer ${accessToken}`;
-    }
+    // A replay keeps the session of its first send. A request carries whatever the auth
+    // store holds when it leaves, so one that outlived its session would otherwise be
+    // made in the name of the next.
+    config._hvEpoch ??= sessionEpoch();
+    if (isOfAnotherSession(config)) throw new SessionOwnershipError('stale');
 
     // Attach CSRF token for state-changing methods
     const method = (config.method ?? 'GET').toUpperCase();
     if (!CSRF_SAFE_METHODS.includes(method)) {
-      const token = await ensureCsrfToken();
+      const token = await csrfTokenFor(config);
       config.headers['x-csrf-token'] = token;
+      // That wait is as long as the server makes it.
+      if (isOfAnotherSession(config)) throw new SessionOwnershipError('stale');
+    }
+
+    // Attach the Bearer access token LAST, with nothing awaited after the check above,
+    // so it is the current token of the session the request belongs to.
+    const { accessToken } = useAuthStore.getState();
+    if (accessToken) {
+      config.headers.Authorization = `Bearer ${accessToken}`;
     }
 
     return config;
@@ -161,113 +204,27 @@ api.interceptors.request.use(
 // Response interceptor: CSRF retry + silent token refresh on 401
 // ---------------------------------------------------------------------------
 
-// Token refresh state.
-// When a 401 is received, we attempt to refresh the access token using the
-// httpOnly refresh-token cookie.  While the refresh is in-flight, any other
-// 401 responses are queued (pendingRequests) and resolved/rejected once the
-// single refresh attempt settles.  This prevents a thundering-herd of
-// concurrent refresh calls when multiple requests fail at the same time.
-let isRefreshing = false;
-let pendingRequests: {
-  resolve: (token: string) => void;
-  reject: (error: unknown) => void;
-}[] = [];
+// The latest refresh in flight, and the session it is for. Requests of that session that
+// expire meanwhile wait for the same promise instead of starting another, so a page
+// full of them refreshes once. A request of ANOTHER session never waits for it: it
+// says nothing about that session, so the request starts one of its own.
+interface RefreshInFlight {
+  epoch: number;
+  promise: Promise<string>;
+}
+let refreshInFlight: RefreshInFlight | null = null;
 
-// ---------------------------------------------------------------------------
-// Cross-tab refresh serialization (Web Locks)
-// ---------------------------------------------------------------------------
-
-// `isRefreshing` above is module scope, so it only single-flights refreshes
-// within ONE tab. The refresh-token cookie, however, is shared by every tab of
-// the origin. If two tabs refresh at the same moment they present the SAME
-// token: the server claims it once and treats the second presentation as token
-// reuse, revoking the whole token family — logging every session out. Holding a
-// same-origin Web Lock around the refresh POST serializes the rotation across
-// tabs, so the waiting tab refreshes with the already-rotated cookie and
-// succeeds. The server's strict reuse detection is left untouched.
-//
-// EVERY refresh POST must take this lock — a writer that skips it defeats the
-// serialization for everyone — so `withRefreshLock` is exported and used by all
-// three call sites: this interceptor, `authApi.refreshTokenApi` (ProtectedRoute)
-// and the unlock screen's pre-verify refresh.
-const REFRESH_LOCK_NAME = 'hv-token-refresh';
-
-// How long a tab waits for a sibling to finish rotating before giving up and
-// refreshing unserialized. The shared Axios instance deliberately has no global
-// timeout (it would abort the legitimately-long 30 MB restore / rotation
-// requests), so without this bound a single stalled refresh POST would hold the
-// lock indefinitely and park every other tab behind it — trading a per-tab hang
-// for an origin-wide one. On timeout we simply fall back to the pre-lock
-// behaviour rather than failing the refresh.
-const REFRESH_LOCK_WAIT_MS = 10_000;
-
-/**
- * Returns the Web Locks manager, or `undefined` where the API is unavailable
- * (older browsers, jsdom, non-browser contexts).
- *
- * The DOM lib types `navigator.locks` as always present, so availability is
- * probed with `'locks' in navigator` inside a `try` around the `navigator`
- * access — the same idiom `getClipboardApi()` in
- * `services/clipboard/clipboardService.ts` uses for `navigator.clipboard`.
- * An optional chain or a `typeof … === 'undefined'` check would be reported as
- * an unnecessary condition by the type-aware lint rules.
- */
-function getLockManager(): LockManager | undefined {
-  try {
-    if ('locks' in navigator) return navigator.locks;
-  } catch {
-    // `navigator` itself is unavailable — fall back to running unserialized.
+/** The session's one refresh: joined when it is already running, started otherwise. */
+function sharedRefresh(epoch: number): { promise: Promise<string>; started: boolean } {
+  if (refreshInFlight?.epoch === epoch) {
+    return { promise: refreshInFlight.promise, started: false };
   }
-  return undefined;
+  return { promise: performTokenRefresh(), started: true };
 }
 
-/**
- * Bounds how long a tab queues for the lock. Aborting the signal only drops a
- * request that has NOT been granted yet — a lock already held keeps running to
- * completion — so this caps the WAIT, never the refresh itself.
- *
- * `AbortSignal.timeout` is newer than the Web Locks API, so a browser can have
- * locks without it; construct it defensively and wait unbounded if it is
- * missing.
- */
-function refreshLockOptions(): LockOptions {
-  try {
-    return { signal: AbortSignal.timeout(REFRESH_LOCK_WAIT_MS) };
-  } catch {
-    return {};
-  }
-}
-
-/**
- * Runs `run` while holding the cross-tab refresh lock, so only one tab of the
- * origin rotates the shared refresh-token cookie at a time.
- *
- * Runs `run` directly — today's behaviour, single-flighted per tab only — when
- * the Web Locks API is unavailable (older browsers, insecure contexts, jsdom)
- * or when the lock could not be acquired (the wait timed out, or the lock
- * manager rejected the request). A lock-layer failure must degrade to an
- * unserialized refresh rather than surface as a failed refresh: callers read a
- * rejection as a dead session and log the user out, so letting a lock hiccup
- * escape would cause the very spurious logout this lock exists to prevent.
- *
- * The two are told apart by their error type — the lock layer always rejects
- * with a `DOMException` (`TimeoutError`, `AbortError`, `SecurityError`,
- * `InvalidStateError`), while a failed refresh rejects with an `AxiosError`,
- * which is propagated unchanged.
- */
-export async function withRefreshLock<T>(run: () => Promise<T>): Promise<T> {
-  const locks = getLockManager();
-  if (!locks) return run();
-
-  try {
-    const outcome = await locks.request(REFRESH_LOCK_NAME, refreshLockOptions(), async () => ({
-      value: await run(),
-    }));
-    return outcome.value;
-  } catch (error) {
-    if (error instanceof DOMException) return run();
-    throw error;
-  }
+/** Whether `config` was made in a session this tab is no longer in. */
+function isOfAnotherSession(config: InternalAxiosRequestConfig): boolean {
+  return config._hvEpoch !== undefined && config._hvEpoch !== sessionEpoch();
 }
 
 /**
@@ -289,19 +246,51 @@ export async function withRefreshLock<T>(run: () => Promise<T>): Promise<T> {
  *     guaranteed extra round-trip on every single vault unlock.
  *  3. **Storing the result.** Each site set the access token itself, or forgot to.
  *
- * Doing it once removes all three. The POST is held under the cross-tab Web Lock
- * because the refresh cookie is shared by every tab of the origin: two tabs
- * presenting the same pre-rotation token trips the server's reuse detection, which
- * revokes the whole family and signs the user out everywhere.
+ * Doing it once removes all three. The POST is held under the cross-tab lock
+ * (`refreshLock.ts`), because the refresh cookie is shared by every tab of the origin.
  *
  * Rejections propagate UNCHANGED so the caller can classify them with
  * `isSessionGone` — this function must never decide on its own that a session is
  * over.
+ *
+ * **Except about WHOSE session it is, which is settled here and nowhere else**, because
+ * nothing downstream could tell. The cookie belongs to whichever account signed in last,
+ * in any tab, so the token that comes back can be another account's: adopting it would
+ * make this tab speak for that account while still showing its own. Such a token is
+ * dropped, this tab signs out locally, and the caller gets a `SessionOwnershipError`
+ * (`'replaced'`). And once this tab's own session has moved on, whatever comes back, a
+ * refusal included, says nothing about the one it holds now (`'stale'`).
+ *
+ * `signal` is for a caller that can wait only so long (a sign-out). It ends every wait
+ * before the request, and then none is sent. A request already sent when it aborts is
+ * left to finish under the lock, and its token is not adopted. Dropping it would leave
+ * the browser holding a cookie the server has already spent, and the next refresh to
+ * present that, another account's included, is answered as a theft.
  */
-export async function performTokenRefresh(): Promise<string> {
-  const accessToken = await withRefreshLock(async () => {
+export function performTokenRefresh({ signal }: { signal?: AbortSignal } = {}): Promise<string> {
+  const epoch = sessionEpoch();
+  const promise = rotateToken(epoch, signal).finally(() => {
+    // Off the record before anyone waiting for it hears the outcome, because what they
+    // do next (a sign-out, a replay) can need a refresh of its own. And only while it is
+    // still the one on record: a newer one may have started since.
+    if (refreshInFlight?.promise === promise) refreshInFlight = null;
+  });
+  refreshInFlight = { epoch, promise };
+  return promise;
+}
+
+async function rotateToken(epoch: number, signal: AbortSignal | undefined): Promise<string> {
+  const assertSameSession = (): void => {
+    if (sessionEpoch() !== epoch) throw new SessionOwnershipError('stale');
+  };
+
+  const refresh = async (): Promise<string> => {
     const response = await api.post<{ success?: boolean; data?: { accessToken?: unknown } }>(
       '/auth/refresh',
+      undefined,
+      // The wait for the lock can outlast the session, and the cookie may by now be the
+      // next one's: rotating it on behalf of a session that is over helps nobody.
+      { _hvEpoch: epoch, _hvWaitUntil: signal },
     );
     const body = response.data;
     const token = body.data?.accessToken;
@@ -313,33 +302,41 @@ export async function performTokenRefresh(): Promise<string> {
       throw new Error('Token refresh returned an unexpected response');
     }
     return token;
-  });
+  };
+  const accessToken = await withRefreshLock(refresh, signal ? { signal } : {}).catch(
+    (error: unknown) => {
+      assertSameSession();
+      throw error;
+    },
+  );
 
-  useAuthStore.getState().setAccessToken(accessToken);
   // The refresh-token cookie just rotated, so every cached CSRF token on this
   // origin is now bound to a session identifier that no longer exists. Clearing
   // here (which also broadcasts to sibling tabs) is what stops the caller's next
-  // state-changing request from 403-ing.
+  // state-changing request from 403-ing. Before the checks: it rotated whoever owns it.
   clearCsrfToken();
 
+  // Nothing is awaited from here to the adoption, so the answers cannot go out of date.
+  assertSameSession();
+  const owner = decodeJwtPayload(accessToken)?.sub;
+  if (typeof owner !== 'string') {
+    throw new Error('Token refresh returned an unexpected response');
+  }
+  // The account the store holds NOW: within one session it can only be filled in (the
+  // stored account is read back asynchronously after a reload), never changed. It is
+  // empty during a two-factor sign-in and on a cold start, which have nothing to compare.
+  const { user, endLocalSession, setAccessToken } = useAuthStore.getState();
+  if (user?.userId && user.userId !== owner) {
+    // Not awaited: the state is cleared before this returns, and what is left is the
+    // clean-up of browser storage, which nobody's failed request should wait for.
+    void endLocalSession('account-switched');
+    throw new SessionOwnershipError('replaced');
+  }
+  // After the owner: that the cookie is another account's is worth knowing however late.
+  signal?.throwIfAborted();
+  setAccessToken(accessToken);
+
   return accessToken;
-}
-
-function onRefreshSuccess(newToken: string): void {
-  // Atomically swap the queue to prevent orphaned requests:
-  // any request added between the swap and isRefreshing = false
-  // will start its own refresh cycle instead of being queued.
-  const queue = pendingRequests;
-  pendingRequests = [];
-  isRefreshing = false;
-  queue.forEach(({ resolve }) => resolve(newToken));
-}
-
-function onRefreshFailure(error: unknown): void {
-  const queue = pendingRequests;
-  pendingRequests = [];
-  isRefreshing = false;
-  queue.forEach(({ reject }) => reject(error));
 }
 
 api.interceptors.response.use(
@@ -347,6 +344,21 @@ api.interceptors.response.use(
   async (error: AxiosError) => {
     const originalRequest = error.config as
       (InternalAxiosRequestConfig & { _retry?: boolean; _csrfRetry?: boolean }) | undefined;
+
+    const csrfRejected = isCsrfRejection(error);
+
+    // --- An answer for a session that is over ---
+    // A 401 or a CSRF refusal says the server did not act on the request, and what it
+    // objected to went with that session. Neither is news about the current one, which
+    // must not be refreshed, spent on a replay or signed out for it. Any other answer
+    // reaches the caller as it came: the request may have been carried out.
+    if (
+      originalRequest &&
+      (error.response?.status === 401 || csrfRejected) &&
+      isOfAnotherSession(originalRequest)
+    ) {
+      return Promise.reject(new SessionOwnershipError('stale'));
+    }
 
     // --- CSRF 403 retry ---
     // A stale CSRF token (session rotation, server restart, another tab
@@ -368,12 +380,12 @@ api.interceptors.response.use(
       originalRequest &&
       isStateChanging &&
       !originalRequest._csrfRetry &&
-      isCsrfRejection(error)
+      csrfRejected
     ) {
       originalRequest._csrfRetry = true;
       clearCsrfToken();
       try {
-        const freshToken = await ensureCsrfToken();
+        const freshToken = await csrfTokenFor(originalRequest);
         originalRequest.headers['x-csrf-token'] = freshToken;
       } catch {
         // The token fetch itself failed (offline, or the CSRF endpoint is being
@@ -400,7 +412,7 @@ api.interceptors.response.use(
     // Guard: a wrong master-password proof. The server sends that exact 401 only
     // after accepting the session, so a refresh cannot change it, and the replay
     // would spend a second unit of the account's re-authentication budget on the
-    // same typo. Checked BEFORE the queue below: a refresh already in flight
+    // same typo. Checked BEFORE the shared refresh below: one already in flight
     // must not hold it either.
     if (isMasterPasswordRefusal(error)) {
       return Promise.reject(error);
@@ -423,57 +435,31 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    if (isRefreshing) {
-      // Another request already triggered a token refresh.  Instead of
-      // firing a second concurrent refresh, we queue this request and wait.
-      // When the in-flight refresh settles, onRefreshSuccess/onRefreshFailure
-      // will resolve or reject every queued promise, causing each waiting
-      // request to retry with the new token.
-      return new Promise<string>((resolve, reject) => {
-        pendingRequests.push({ resolve, reject });
-      }).then((token) => {
-        originalRequest.headers.Authorization = `Bearer ${token}`;
-        originalRequest._retry = true;
-        return api(originalRequest as AxiosRequestConfig);
-      });
-    }
-
-    // First 401 — this request will drive the refresh cycle.
-    isRefreshing = true;
     originalRequest._retry = true;
-
-    // The token refresh gets its OWN try/catch. ONLY a failed refresh is an
-    // unrecoverable session — the retried original request below runs OUTSIDE
-    // this catch so its rejection (a benign 4xx, a 5xx, or a transient network
-    // error) propagates to the original caller UNCHANGED and never forces a
-    // logout. Awaiting both the refresh and the replay under a single catch
-    // (the previous shape) logged the user out whenever the replay failed for
-    // any reason, even though the session was perfectly valid.
-    let newToken: string;
+    const refresh = sharedRefresh(sessionEpoch());
     try {
-      // `performTokenRefresh` owns the Web Lock, the envelope check, storing the
-      // new access token and invalidating the now-stale CSRF token. Only the POST
-      // is serialized across tabs — the per-tab `isRefreshing` guard and the
-      // `pendingRequests` queue keep working exactly as before.
-      newToken = await performTokenRefresh();
+      // `performTokenRefresh` owns the Web Lock, the envelope and owner checks, storing
+      // the new access token and invalidating the now-stale CSRF token.
+      await refresh.promise;
     } catch (refreshError) {
-      // Flush the queue with the error so waiting requests fail immediately.
-      onRefreshFailure(refreshError);
-
       // Log out ONLY when the server authoritatively rejected the refresh TOKEN.
       // A 429, a 5xx or an offline blip means the session is fine and we simply
       // could not reach it — and logging out here is not a local teardown, it
       // calls `POST /auth/logout` and deletes a refresh token that still had days
       // left. That turned a momentary rate limit into a permanently destroyed
-      // session. Anything transient now propagates to the caller with the session
+      // session. Anything transient propagates to the caller with the session
       // intact, so the next request retries normally.
       //
       // A 403 `ACCOUNT_LOCKED` is deliberately NOT a logout either: a locked factor
       // never ends a session (the server does not even refuse a refresh for one).
       // `isSessionGone` encodes that exclusion, so no caller can read the code as
-      // "the session is over".
-      if (isSessionGone(refreshError)) {
-        await useAuthStore.getState().logout();
+      // "the session is over". Nor is a refusal that came after the session changed:
+      // `performTokenRefresh` reports that as a `SessionOwnershipError`, which it
+      // excludes too, so the session signed out here is always the refused one.
+      //
+      // Only the request that started the refresh does it; the others only waited.
+      if (refresh.started && isSessionGone(refreshError)) {
+        await useAuthStore.getState().logout({ sessionGone: true });
       }
 
       return Promise.reject(
@@ -481,14 +467,10 @@ api.interceptors.response.use(
       );
     }
 
-    originalRequest.headers.Authorization = `Bearer ${newToken}`;
-
-    // Flush the queue — all waiting requests will now retry with newToken.
-    onRefreshSuccess(newToken);
-
-    // Replay the original request with the fresh token. Its rejection
-    // propagates to the caller unchanged (no logout) — matching the queued
-    // path above, which also returns retry errors to the caller.
+    // Replay the original request; the request interceptor attaches the fresh token, or
+    // refuses it if the session has changed since. OUTSIDE the catch above, so that its
+    // rejection (a benign 4xx, a 5xx, or a transient network error) propagates to the
+    // caller unchanged and never forces a logout.
     return api(originalRequest as AxiosRequestConfig);
   },
 );

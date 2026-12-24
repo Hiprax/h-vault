@@ -135,6 +135,7 @@ import {
   describeBulkOutcome,
 } from '../../src/lib/documentBulk';
 import { BULK_ABANDONED_MESSAGE } from '../../src/stores/vaultStore';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
 
 /* -------------------------------------------------------------------------- */
 /*  Fixtures                                                                   */
@@ -1113,6 +1114,28 @@ describe('bulk tag', () => {
       }),
     );
     expect(updateDocumentMeta.mock.calls).toEqual([[hex(1), { tags: ['x'] }]]);
+  });
+
+  it('counts a document whose tag was dropped by a lock as not sent, never as a failure', async () => {
+    // The lock lands while the first rows are being sealed: the store drops each of
+    // them just before its request, and the pacing holds the rest back.
+    let locked = false;
+    const updateDocumentMeta = vi.fn().mockImplementation(() => {
+      if (!locked) {
+        locked = true;
+        useDocumentsStore.getState().clearStore();
+      }
+      return Promise.reject(new SessionOwnershipError('stale'));
+    });
+    await renderWith({ updateDocumentMeta, documents: range(5).map((n) => doc(n)) });
+    selectAll();
+
+    await tag('x');
+
+    await waitFor(() => expect(harness.toast).toHaveBeenCalled());
+    const { title, description } = lastToast() as { title: string; description: string };
+    expect(title).toBe('0 of 5 documents tagged "x"; 5 were not sent.');
+    expect(description).toBe(BULK_ABANDONED_MESSAGE);
   });
 
   it('refuses a document that left the list before its turn', async () => {

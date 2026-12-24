@@ -21,20 +21,14 @@
  * What remains is the genuinely behavioral vaultSearch coverage.
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect } from 'vitest';
+import { itemMatchesSearch } from '../src/lib/vaultSearch';
 
 // ===========================================================================
 // vaultSearch: itemMatchesSearch array and object field search
 // ===========================================================================
 
 describe('vaultSearch itemMatchesSearch', () => {
-  let itemMatchesSearch: typeof import('../src/lib/vaultSearch').itemMatchesSearch;
-
-  beforeAll(async () => {
-    const mod = await import('../src/lib/vaultSearch');
-    itemMatchesSearch = mod.itemMatchesSearch;
-  });
-
   it('should match string entries in array data fields', () => {
     const item = {
       name: 'Test Item',

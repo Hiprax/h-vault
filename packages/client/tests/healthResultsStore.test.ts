@@ -2,11 +2,11 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, vi } from 'vitest';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { deriveUserHash } from '../src/services/offlineCache';
+import { clearHealthResults } from '../src/services/health/healthResultsDb';
 import {
   loadHealthResults,
   saveBreachResults,
   saveStrengthScores,
-  clearHealthResults,
   type BreachSaveEntry,
 } from '../src/services/health/healthResultsStore';
 

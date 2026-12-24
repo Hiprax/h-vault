@@ -77,6 +77,12 @@ import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { cascadeDeleteUser } from '../src/utils/cascadeDelete.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
 import { authHeader, createTestUser, getCsrf, type TestUser } from './helpers.js';
+import {
+  UNKNOWN_OUTCOMES,
+  invalidateNextInsert,
+  loseNextInsertReply,
+} from './support/documentWrites.js';
+import { gate, untilParked } from './support/parking.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 
 const BYTES_PER_MB = 1024 * 1024;
@@ -1201,15 +1207,6 @@ describe('POST /documents/uploads/:id/complete', () => {
         });
       }
 
-      /** A promise and the function that settles it. */
-      function gate(): { opened: Promise<void>; open: () => void } {
-        let open!: () => void;
-        const opened = new Promise<void>((resolve) => {
-          open = resolve;
-        });
-        return { opened, open };
-      }
-
       it('reads the committed total while holding the exclusion lock, not before it', async () => {
         // The structural half: the quota's read and the insert it licenses are one
         // decision only if nothing that could insert can run between them, and every
@@ -1333,6 +1330,162 @@ describe('POST /documents/uploads/:id/complete', () => {
         expect(await DocumentUpload.findById(second.id).lean()).toBeNull();
         expect(storageRef.current!.storedKeys()).not.toContain(second.objectKey);
         expect(await Document.countDocuments({ userId: user.id })).toBe(2);
+      });
+    });
+
+    describe('when another request takes the transfer before the refusal releases it', () => {
+      const KIB = 1024;
+      const SEVERAL_PARTS = [
+        DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
+        4 * KIB + DOCUMENT_TAG_BYTES,
+      ] as const;
+
+      /** One committed document that leaves the account room for `free` bytes. */
+      async function fillAllBut(free: number): Promise<void> {
+        const documentId = new mongoose.Types.ObjectId();
+        await Document.create({
+          _id: documentId,
+          userId: user.id,
+          objectKey: buildObjectKey(user.id, documentId.toHexString()),
+          ...STAGED_DEK,
+          ...FRAMING,
+          encryptedMeta: 'meta',
+          metaIv: 'iv',
+          metaTag: 'tag',
+          chunkPlaintextBytes: DOCUMENT_PLAINTEXT_CHUNK_BYTES,
+          chunkCount: 1,
+          ciphertextBytes: QUOTA_BYTES - free + DOCUMENT_TAG_BYTES,
+          plaintextBytes: QUOTA_BYTES - free,
+        });
+      }
+
+      /**
+       * Parks the NEXT call of the storage method a completion measures its bytes with,
+       * before or after the engine has answered it: past the read of the staging row
+       * either way, and ahead of the quota.
+       */
+      function parkMeasurement(method: 'headObject' | 'listParts', when: 'before' | 'after') {
+        const reached = gate();
+        const go = gate();
+        const real = storageRef.current![method].bind(storageRef.current!) as (
+          ...args: unknown[]
+        ) => Promise<unknown>;
+        vi.spyOn(storageRef.current!, method).mockImplementationOnce((async (
+          ...args: unknown[]
+        ) => {
+          const measured = when === 'after' ? await real(...args) : undefined;
+          reached.open();
+          await go.opened;
+          return measured ?? real(...args);
+        }) as never);
+        return { reached: reached.opened, go: go.open };
+      }
+
+      /** The first completion's hold on this upload runs out, as it does after two minutes. */
+      async function expireCompletionLock(uploadId: string): Promise<void> {
+        const { modifiedCount } = await JobLock.updateOne(
+          { jobName: documentCompleteLockName(user.id, uploadId) },
+          { $set: { expiresAt: new Date(Date.now() - 1) } },
+        );
+        expect(modifiedCount, 'no completion held the lock').toBe(1);
+      }
+
+      it.each([
+        ['one part', 'headObject', 'before', [KIB + DOCUMENT_TAG_BYTES]],
+        // The engine no longer knows the upload by then, so the finished object is measured.
+        ['several parts', 'listParts', 'before', SEVERAL_PARTS],
+        ['several parts, measured before they were joined', 'listParts', 'after', SEVERAL_PARTS],
+      ] as const)(
+        'keeps the bytes of a document of %s that a slower completion has just committed',
+        async (_shape, method, when, partSizes) => {
+          // Room for exactly this document, so once it is committed its own bytes make
+          // the account look too full for it.
+          const seeded = await seedTransfer(user, { partSizes: [...partSizes] });
+          const plaintext = partSizes.reduce((sum, bytes) => sum + bytes - DOCUMENT_TAG_BYTES, 0);
+          await fillAllBut(plaintext);
+          const slow = parkMeasurement(method, 'before');
+          const first = complete(user, seeded.id);
+          await untilParked(slow.reached, first, 'first completion');
+          await expireCompletionLock(seeded.id);
+          const late = parkMeasurement(method, when);
+          const second = complete(user, seeded.id);
+          await untilParked(late.reached, second, 'second completion');
+          // The second has read the staging row; now the first claims it and commits.
+          slow.go();
+          const committed = await first;
+          expect(committed.status, JSON.stringify(committed.body)).toBe(201);
+          const removed = vi.spyOn(storageRef.current!, 'deleteObject');
+          const aborted = vi.spyOn(storageRef.current!, 'abortMultipartUpload');
+
+          late.go();
+          const refused = await second;
+
+          expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+          expect(removed).not.toHaveBeenCalled();
+          expect(aborted).not.toHaveBeenCalled();
+          // Told to ask again, not that a document already stored does not fit.
+          expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+          expect(String(refused.body.message)).toMatch(/changed while it was being completed/i);
+          expect(refused.body.data).toBeUndefined();
+          // Neither lock outlives the refusal, so asking again is answered with the document.
+          const retried = await complete(user, seeded.id);
+          expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+          expect(retried.body.data).toEqual(committed.body.data);
+          expect(await Document.countDocuments({ _id: seeded.id })).toBe(1);
+        },
+      );
+
+      it('leaves a transfer that was cancelled meanwhile to its cancel', async () => {
+        const seeded = await seedTransfer(user);
+        await fillAllBut(0);
+        const measured = parkMeasurement('headObject', 'after');
+        const refusal = complete(user, seeded.id);
+        await untilParked(measured.reached, refusal, 'completion');
+        const agent = request.agent(app);
+        const pair = await getCsrf(agent);
+        const cancelled = await agent
+          .delete(`/api/v1/documents/uploads/${seeded.id}`)
+          .set('Authorization', authHeader(user.accessToken))
+          .set('Cookie', pair.cookie)
+          .set('x-csrf-token', pair.token);
+        expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+        const removed = vi.spyOn(storageRef.current!, 'deleteObject');
+
+        measured.go();
+        const refused = await refusal;
+
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(removed).not.toHaveBeenCalled();
+        expect((await complete(user, seeded.id)).status).toBe(404);
+        expect(await Document.countDocuments({ _id: seeded.id })).toBe(0);
+      });
+
+      it('asks for another try when a slower completion has already joined the parts', async () => {
+        // Room to spare: nothing is refused for its size, and the engine is asked to join
+        // an upload it has already finished.
+        const seeded = await seedTransfer(user, { partSizes: [...SEVERAL_PARTS] });
+        const slow = parkMeasurement('listParts', 'before');
+        const first = complete(user, seeded.id);
+        await untilParked(slow.reached, first, 'first completion');
+        await expireCompletionLock(seeded.id);
+        const late = parkMeasurement('listParts', 'after');
+        const second = complete(user, seeded.id);
+        await untilParked(late.reached, second, 'second completion');
+        slow.go();
+        const committed = await first;
+        expect(committed.status, JSON.stringify(committed.body)).toBe(201);
+
+        late.go();
+        const refused = await second;
+
+        // Not a 404, on which the browser gives up and has the file sent again.
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.data).toBeUndefined();
+        expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+        const retried = await complete(user, seeded.id);
+        expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+        expect(retried.body.data).toEqual(committed.body.data);
+        expect(await Document.countDocuments({})).toBe(1);
       });
     });
 
@@ -1573,13 +1726,13 @@ describe('POST /documents/uploads/:id/complete', () => {
       expect(await Document.countDocuments({})).toBe(0);
     });
 
-    it('deletes the stored object when the document row cannot be written', async () => {
+    it('deletes the stored object when the document row is refused before it is sent', async () => {
       const seeded = await seedTransfer(user);
-      vi.spyOn(Document, 'create').mockRejectedValueOnce(new Error('write concern failed'));
+      invalidateNextInsert();
 
       const res = await complete(user, seeded.id);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
       expect(await Document.countDocuments({})).toBe(0);
       // Not left for the hourly collector: until it ran, the user would be charged
       // bucket space for a document they cannot see, let alone remove.
@@ -1588,6 +1741,56 @@ describe('POST /documents/uploads/:id/complete', () => {
       expect(
         await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
       ).toBe(0);
+    });
+
+    it('keeps the stored object when the row was written but its replication was not confirmed', async () => {
+      // A write-concern error does not undo what the primary applied: the row is
+      // there, holding the only wrapped key, and these are its only bytes.
+      const seeded = await seedTransfer(user);
+      const [, writeConcernError] = UNKNOWN_OUTCOMES.find(
+        ([name]) => name === 'MongoWriteConcernError',
+      )!;
+      loseNextInsertReply(writeConcernError());
+
+      const res = await complete(user, seeded.id);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(await Document.countDocuments({ _id: seeded.id })).toBe(1);
+      expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+      expect(
+        await JobLock.countDocuments({ jobName: documentCompleteLockName(user.id, seeded.id) }),
+      ).toBe(0);
+    });
+
+    it('looks for the committed row on the primary at each of the three places it asks', async () => {
+      // A replica that has not caught up answers "no such document" for one that was
+      // just committed: the retry of a lost reply would then be told its upload does
+      // not exist, and a duplicate insert would be reported as a failure.
+      const reads = recordReads();
+      const documentReads = (): (string | undefined)[] =>
+        reads
+          .splice(0)
+          .filter((read) => read.model === 'Document' && read.op === 'findOne')
+          .map((read) => read.readPreference);
+      const seeded = await seedTransfer(user);
+
+      expect((await complete(user, seeded.id)).status).toBe(201);
+      expect(documentReads(), 'under the upload lock').toEqual(['primary']);
+
+      const lockName = documentCompleteLockName(user.id, seeded.id);
+      const held = await acquireJobLock(lockName, 60_000);
+      expect((await complete(user, seeded.id)).status).toBe(201);
+      expect(documentReads(), 'while another completion holds the lock').toEqual(['primary']);
+      await releaseJobLock(lockName, held!);
+
+      const raced = await seedTransfer(user);
+      const create = Document.create.bind(Document) as unknown as (doc: never) => Promise<unknown>;
+      vi.spyOn(Document, 'create').mockImplementationOnce((async (doc: never) => {
+        await create(doc);
+        return create(doc);
+      }) as never);
+      expect((await complete(user, raced.id)).status).toBe(201);
+      expect(documentReads(), 'after a duplicate insert').toEqual(['primary', 'primary']);
     });
   });
 });

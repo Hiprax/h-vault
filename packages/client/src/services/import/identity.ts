@@ -52,13 +52,22 @@ export interface ItemIdentityInput {
 }
 
 /**
- * Deterministic JSON serialization: object keys sorted, every string
- * NFC-normalized, array order preserved.
+ * Deterministic JSON serialization: object keys sorted, array order preserved,
+ * every string and every key kept exactly as it is.
  *
  * Determinism across devices, runs and browsers is what makes re-importing the
- * same file a no-op, so nothing here may depend on property insertion order or
- * on a Unicode composition form. Keys that canonicalize to `undefined` are
- * dropped, exactly as `JSON.stringify` would drop them.
+ * same file a no-op, so nothing here may depend on property insertion order.
+ * Keys that canonicalize to `undefined` are dropped, exactly as `JSON.stringify`
+ * would drop them.
+ *
+ * Strings are deliberately NOT Unicode-normalized. The content key is what lets
+ * the resolver call a row identical and write nothing, so two different strings
+ * must never serialize alike: a precomposed "é" and an "e" with a combining
+ * accent look alike, yet a password in one form does not open an
+ * account set in the other. Folding them reported such a change as "already up to
+ * date" and dropped it. Only the logical login key folds composition, because it
+ * says which ACCOUNT a row is, never whether its content is the same
+ * ({@link normalizeHost}, {@link normalizeUsername}).
  *
  * Precondition: the value is JSON-representable — strings, numbers, booleans,
  * `null`, arrays and plain objects. That holds for every caller, because item
@@ -270,13 +279,11 @@ function schemaValidated(
 }
 
 function canonicalize(value: unknown): unknown {
-  if (typeof value === 'string') return value.normalize('NFC');
   if (Array.isArray(value)) return value.map(canonicalize);
   if (!isRecord(value)) return value;
 
-  const entries = Object.entries(value)
-    .map(([key, entryValue]) => [key.normalize('NFC'), entryValue] as const)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  // An object's own keys are unique, so two of them never compare equal.
+  const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1));
 
   // A null-prototype accumulator, so a `__proto__` key is stored as DATA. On a
   // plain object literal `out['__proto__'] = …` hits the inherited accessor,

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router';
 import { useForm } from 'react-hook-form';
 import { isAxiosError } from 'axios';
@@ -7,6 +7,7 @@ import { z } from '@hvault/shared/zod';
 import { Eye, EyeOff, CheckCircle, TriangleExclamationPoint } from 'lucide-react';
 import { BrandLogo } from '../ui/BrandLogo';
 import { useAuthStore } from '../../stores/authStore';
+import { useUIStore, type SignedOutReason } from '../../stores/uiStore';
 import { getApiErrorMessage } from '../../lib/utils';
 import { accountEmailSchema } from '../../lib/accountEmail';
 import { Button } from '../ui/Button';
@@ -48,11 +49,28 @@ interface LocationState {
   sessionExpired?: boolean;
 }
 
+/** What the page says when the tab signed itself out; see {@link SignedOutReason}. */
+const SIGNED_OUT_MESSAGES: Record<SignedOutReason, string> = {
+  'account-switched':
+    'Another account signed in from this browser, so this tab was signed out. Sign in to continue.',
+  'signed-out-elsewhere': 'You were signed out in another tab. Please sign in again.',
+};
+
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { login, verify2fa, twoFactorRequired } = useAuthStore();
   const locationState = location.state as LocationState | null;
+
+  // Taken from the store as it is shown, so the page says it once and a later visit
+  // does not repeat a reason that belonged to an earlier sign-out.
+  const pendingReason = useUIStore((s) => s.signedOutReason);
+  const [signedOutReason, setSignedOutReason] = useState(pendingReason);
+  useEffect(() => {
+    if (pendingReason === null) return;
+    setSignedOutReason(pendingReason);
+    useUIStore.getState().setSignedOutReason(null);
+  }, [pendingReason]);
 
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -261,13 +279,17 @@ export function LoginPage() {
 
         <form onSubmit={(e) => void loginForm.handleSubmit(handleLogin)(e)}>
           <CardContent className="space-y-4">
-            {locationState?.sessionExpired && (
+            {(signedOutReason !== null || locationState?.sessionExpired) && (
               <div
                 role="status"
                 className="flex items-center gap-2 rounded-md border border-yellow-500/30 bg-yellow-50 p-3 text-sm text-yellow-800 dark:bg-yellow-950/30 dark:text-yellow-200"
               >
                 <TriangleExclamationPoint className="h-4 w-4 shrink-0" />
-                <span>Your session has expired. Please sign in again.</span>
+                <span>
+                  {signedOutReason === null
+                    ? 'Your session has expired. Please sign in again.'
+                    : SIGNED_OUT_MESSAGES[signedOutReason]}
+                </span>
               </div>
             )}
 

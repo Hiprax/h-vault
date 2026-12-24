@@ -143,8 +143,8 @@ export function factorStateOf(
  * are: `login`'s served-deadline discharge, the completion of a sign-in (only
  * for a factor that is not locked at that moment: a client that proved itself
  * past a running lockout does not clear what strangers built), the one
- * verifier's served second-factor discharge, `unlockAccount`, and — through the
- * document-shaped twin below — `resetPassword`.
+ * verifier's served second-factor discharge, `unlockAccount`, and `resetPassword`,
+ * which merges it into the one write that stores the new credential.
  *
  * A fresh object per call: Mongoose may annotate the update it is handed, and a
  * shared literal would carry that annotation into the next caller.
@@ -160,9 +160,8 @@ export function lockoutClearUpdate(factor: LockoutFactor): UpdateQuery<IUser> {
 }
 
 /**
- * The same discharge applied to a loaded document, for a caller already saving
- * other fields in the same write (`resetPassword`) or one that must correct the
- * copy it loaded (`login`'s served discharge). Change it together with
+ * The same discharge applied to a loaded document, for a caller that must correct
+ * the copy it loaded (`login`'s served discharge). Change it together with
  * {@link lockoutClearUpdate}.
  */
 export function clearLockoutStateOnDocument(

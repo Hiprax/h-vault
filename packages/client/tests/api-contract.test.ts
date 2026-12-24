@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { AxiosError, AxiosHeaders } from 'axios';
 
 // ---------------------------------------------------------------------------
 // Mock the Axios instance so nothing touches the network or the CSRF flow.
@@ -47,6 +48,8 @@ vi.mock('../src/services/api/client', () => ({
   clearCsrfToken: vi.fn(),
 }));
 
+import { sessionEpoch } from '../src/lib/sessionEpoch';
+import { getApiErrorMessage } from '../src/lib/utils';
 import * as authApi from '../src/services/api/authApi';
 import * as userApi from '../src/services/api/userApi';
 import * as vaultApi from '../src/services/api/vaultApi';
@@ -93,6 +96,7 @@ const SERVER_ROUTES = new Set<string>([
   'DELETE /user',
   // routes/backup.ts — the calls this module wraps so far; the rest of the backup
   // calls are still inline in `BackupSettingsPage` and belong here too.
+  'GET /backup/download',
   'GET /backup/history',
   'PUT /backup/recipients',
   'POST /backup/recipients/confirm',
@@ -189,6 +193,10 @@ describe('authApi wire contract', () => {
     expectCall(mockPost, 'POST', '/auth/invitations', payload);
   });
 
+  // A sign-in belongs to the session it was asked for in, and its 401 is an answer about
+  // the password, never a reason to refresh.
+  const signInConfig = () => ({ _hvEpoch: sessionEpoch(), _skipAuthRefresh: true });
+
   it('POSTs login to /auth/login carrying deviceInfo when supplied', async () => {
     const payload = {
       email: 'user@example.com',
@@ -196,7 +204,7 @@ describe('authApi wire contract', () => {
       deviceInfo: { userAgent: 'ua', fingerprint: 'fp' },
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload);
+    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
   });
 
   it('POSTs login carrying rememberMe when supplied', async () => {
@@ -206,13 +214,13 @@ describe('authApi wire contract', () => {
       rememberMe: true,
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload);
+    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
   });
 
   it('POSTs the 2FA step to /auth/login/2fa (not /auth/2fa)', async () => {
     const payload = { tempToken: 'temp', code: '123456' };
     await authApi.login2faApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login/2fa', payload);
+    expectCall(mockPost, 'POST', '/auth/login/2fa', payload, signInConfig());
   });
 
   it('POSTs verify-email / forgot-password / reset-password / unlock-account to their own routes', async () => {
@@ -282,19 +290,24 @@ describe('authApi wire contract', () => {
     await expect(authApi.refreshTokenApi()).rejects.toBe(failure);
   });
 
-  // logoutApi/lockApi take a per-call timeout because the shared Axios instance
-  // deliberately has NO global timeout (that would abort the legitimately-long
-  // 30 MB backup-restore / rotation requests). Both arms of that conditional
-  // are real: omit the arg and no timeout may be forced onto the request.
-  it('attaches a per-call timeout to logout only when one is given', async () => {
-    await authApi.logoutApi(5000);
-    expectCall(mockPost, 'POST', '/auth/logout', undefined, { timeout: 5000 });
-
-    mockPost.mockClear();
-    await authApi.logoutApi();
-    expectCall(mockPost, 'POST', '/auth/logout', undefined, {});
+  // Both are bounded per call because the shared Axios instance deliberately has NO
+  // global timeout (that would abort the legitimately-long 30 MB backup-restore /
+  // rotation requests). A sign-out's bound covers more than its one request, so it is a
+  // signal; and it names the session it ends, or it could end the next one.
+  it('binds logout to its session and to its caller’s deadline', async () => {
+    const { signal } = new AbortController();
+    await authApi.logoutApi({ epoch: 7, signal, lockBy: new AbortController().signal });
+    expectCall(mockPost, 'POST', '/auth/logout', undefined, {
+      _hvEpoch: 7,
+      _hvWaitUntil: signal,
+      _skipAuthRefresh: true,
+      signal,
+    });
+    expect(mockPost.mock.calls[0]?.[2]).toHaveProperty('signal', signal);
   });
 
+  // Both arms of that conditional are real: omit the arg and no timeout may be forced
+  // onto the request.
   it('attaches a per-call timeout to lock only when one is given', async () => {
     await authApi.lockApi(5000);
     expectCall(mockPost, 'POST', '/auth/lock', undefined, { timeout: 5000 });
@@ -638,6 +651,44 @@ describe('backupApi wire contract', () => {
     await backupApi.confirmBackupRecipientApi({ token: 'aaa.bbb.ccc' });
     expectCall(mockPost, 'POST', '/backup/recipients/confirm', { token: 'aaa.bbb.ccc' });
   });
+
+  it('downloads the vault backup as text, handing on the abort signal only when there is one', async () => {
+    mockGet.mockResolvedValue({ data: '{"items":[]}' });
+    expect((await backupApi.downloadBackupApi()).data).toBe('{"items":[]}');
+    expectCall(mockGet, 'GET', '/backup/download', { responseType: 'text' });
+    const { signal } = new AbortController();
+    await backupApi.downloadBackupApi(signal);
+    expect(mockGet).toHaveBeenLastCalledWith('/backup/download', { responseType: 'text', signal });
+  });
+
+  /** A refusal of a text download, whose JSON body Axios leaves unparsed. */
+  const refusal = (status: number, data: unknown): AxiosError =>
+    new AxiosError(`Request failed with status code ${String(status)}`, 'ERR', undefined, null, {
+      status,
+      statusText: '',
+      headers: {},
+      config: { headers: new AxiosHeaders() },
+      data,
+    });
+
+  it('gives a refused download the server’s own sentence back, on the same error', async () => {
+    const error = refusal(409, '{"success":false,"message":"Finish the rotation first."}');
+    mockGet.mockRejectedValue(error);
+    await expect(backupApi.downloadBackupApi()).rejects.toBe(error);
+    expect(getApiErrorMessage(error)).toBe('Finish the rotation first.');
+  });
+
+  it.each([
+    ['a server fault', 500, '{"message":"Internal Server Error"}'],
+    ['a page from a proxy', 413, '<html>too large</html>'],
+    ['a body that is no object', 409, 'null'],
+    ['a body already parsed', 409, { message: 'As it was.' }],
+  ])('leaves the body of %s as it came', async (_case, status, data) => {
+    const error = refusal(status, data);
+    mockGet.mockRejectedValue(error);
+    await expect(backupApi.downloadBackupApi()).rejects.toBe(error);
+    expect(error.response!.data).toBe(data);
+  });
 });
 
 describe('API surface', () => {
@@ -704,6 +755,7 @@ describe('API surface', () => {
       'getBackupHistoryApi',
       'updateBackupRecipientsApi',
       'confirmBackupRecipientApi',
+      'downloadBackupApi',
     ]);
 
     const untested = exported.filter((name) => !covered.has(name));

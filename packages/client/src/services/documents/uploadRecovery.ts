@@ -569,10 +569,13 @@ export async function completeTransfer(
     const wrapKey = await deriveWrapKey(key, ctx.uploadId);
     // Checked immediately before the DEK is read, with nothing awaited in
     // between: `clearStore()` aborts and then SYNCHRONOUSLY zeroes, so a check
-    // any earlier leaves a window in which this wraps 32 zero bytes, and the
-    // server commits the row from THIS body.
+    // any earlier leaves a window in which this wraps 32 zero bytes.
     if (isAborted(ctx.signal)) throw new UploadCancelledError();
     const wrapped = await wrapDek(ctx.session.dek, wrapKey);
+    // And again after the wrap, with nothing awaited before the send: a lock or a
+    // Stop that landed during it must not commit the document, and the server commits
+    // the row from THIS body. One that lands once the request is out undoes nothing.
+    if (isAborted(ctx.signal)) throw new UploadCancelledError();
     return payloadOf(
       await completeDocumentUploadApi(
         ctx.uploadId,

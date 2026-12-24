@@ -19,7 +19,8 @@ import {
  * **Invariant 1: backgrounding never erases and never cancels the deadline.**
  * The only things that erase a copied secret are (a) its configured deadline
  * elapsing, (b) an explicit vault lock or logout, (c) the page being discarded
- * for good. Hiding, minimising, occlusion and OS lock screens do nothing here.
+ * for good, which is best effort: a page that is going away may never get to run
+ * the write. Hiding, minimising, occlusion and OS lock screens do nothing here.
  *
  * ## The platform constraint that makes this non-trivial
  *
@@ -47,12 +48,13 @@ import {
  * being discarded. Nothing is ever assumed to have worked.
  *
  * **Invariant 3: a copy and an erase are mutually exclusive, in both directions.**
- * A copy waits for an in-flight erase, and an erase defers to an in-flight copy.
+ * A copy waits for an in-flight erase, and an erase defers to an unsettled copy.
  * Both halves are needed, because `pendingGeneration` still names the OLD secret
  * until a copy's write resolves: an erase started in that window passes its own
  * generation check and could land its empty string AFTER the new value. Deferred
  * work is never dropped: a copy that fails hands back the erase it deferred, and
- * an "erase now" that arrived mid-copy is honoured when the copy settles.
+ * an "erase now" that arrived while any copy was unsettled (the first one, or one
+ * still queued behind an erase, included) is honoured when the last one settles.
  *
  * ## Deliberate boundaries
  *
@@ -96,10 +98,11 @@ const DEFAULT_CLEAR_MS = CLIPBOARD_CLEAR_SECONDS * 1_000;
  *
  * A real write settles in milliseconds, so this never fires in practice. It
  * exists because an in-flight write gates the state machine in both directions:
- * an erase defers to a running copy and a copy defers to a running erase. A
+ * an erase defers to an unsettled copy and a copy defers to a running erase. A
  * promise that neither resolved nor rejected would therefore wedge BOTH paths
- * permanently and silently. A timed-out write is treated exactly like a refused
- * one: the secret stays pending and is retried later.
+ * permanently and silently. A timed-out erase is treated exactly like a refused
+ * one: the secret stays pending and is retried later. A timed-out copy is treated
+ * as though it landed, because it still may.
  */
 const WRITE_TIMEOUT_MS = 10_000;
 
@@ -117,7 +120,11 @@ let timer: ReturnType<typeof setTimeout> | null = null;
  */
 let eraseInFlight: Promise<void> | null = null;
 /**
- * How many copies are mid-write. An erase must not run concurrently with a copy:
+ * How many copies are unsettled: writing, or queued behind a running erase and
+ * about to write. A copy is counted from the moment it is requested, so no lock or
+ * logout can fall between the request and the write and find nothing to wait for.
+ *
+ * An erase must not run concurrently with a copy:
  * `pendingGeneration` still names the OLD secret until the copy's write resolves,
  * so an erase issued in that window passes its own generation check and can land
  * its empty string AFTER the new value, emptying the clipboard the user just
@@ -127,7 +134,9 @@ let eraseInFlight: Promise<void> | null = null;
 let copiesInFlight = 0;
 /**
  * An `eraseCopiedSecretNow()` (a lock, a logout, a terminal unload) that arrived
- * while a copy was mid-write and must be honoured once that copy settles.
+ * while a copy was unsettled and must be honoured once the last such copy settles.
+ * The copy is never cancelled: it is written and then erased at once, because a
+ * cancellation would surface as "Failed to copy" on the lock screen.
  */
 let eraseRequested = false;
 
@@ -246,7 +255,7 @@ function attemptErase(): void {
   const target = pendingGeneration;
   if (target === null) return;
   if (eraseInFlight !== null) return;
-  // A copy is mid-write. It is about to replace the clipboard contents and arm its
+  // A copy is unsettled. It is about to replace the clipboard contents and arm its
   // own deadline, so erasing now would destroy the value the user just asked for.
   // Skipping is correct rather than merely safe: whatever this erase was for is no
   // longer what the clipboard holds. If that copy FAILS, `copySecretToClipboard`
@@ -296,9 +305,15 @@ function isDue(): boolean {
  * auto-erased and lock/logout did not clear them.
  *
  * Rejects when the browser refuses the write, so the caller can surface a
- * "failed to copy" message. Nothing is marked pending unless the write resolved.
+ * "failed to copy" message. A refused write marks nothing pending; one that timed
+ * out does, because the browser may still land it.
  */
 export async function copySecretToClipboard(value: string, clearAfterMs: number): Promise<void> {
+  // Counted BEFORE the wait below, so an `eraseCopiedSecretNow()` that arrives
+  // while this copy is still queued is recorded rather than mistaken for a repeat
+  // of the erase it is queued behind. That erase never rejects and is bounded by
+  // the write timeout, so the count is always given back.
+  copiesInFlight += 1;
   // Do not race a running erase: an empty string landing after our value would
   // wipe the secret the user just asked for. In the common case nothing is in
   // flight, so this adds no delay and keeps the write inside the user gesture
@@ -306,7 +321,6 @@ export async function copySecretToClipboard(value: string, clearAfterMs: number)
   const running = eraseInFlight;
   if (running !== null) await running;
 
-  copiesInFlight += 1;
   try {
     await writeClipboard(value);
   } catch (error) {
@@ -351,8 +365,9 @@ function armDeadline(clearAfterMs: number): void {
  * Run an erase that the copy barrier deferred.
  *
  * `eraseCopiedSecretNow()` is imperative: a lock or a logout means "the clipboard
- * must not keep holding a secret". If it arrives while a copy is mid-write the
- * barrier makes it a no-op, so it is recorded and honoured here instead. On the
+ * must not keep holding a secret". If it arrives while a copy is unsettled the
+ * barrier makes it a no-op, so it is recorded and honoured here instead; while
+ * another copy is still unsettled it is recorded again, for that one. On the
  * success path that erases the value the copy just wrote, which is precisely what
  * a lock should do; downgrading it to "erase at the deadline" would leave a fresh
  * secret sitting behind the lock screen for up to five minutes.
@@ -370,12 +385,13 @@ function settleDeferredErase(): void {
  * Erase a copied secret right now, ahead of its deadline.
  *
  * Used by vault lock, logout, and the terminal page-hide. Safe to call
- * unconditionally: it is a no-op when nothing was copied. If the browser refuses
- * the write, the secret stays pending and is retried at the next writable
- * moment rather than being forgotten.
+ * unconditionally: it is a no-op when nothing was copied and no copy is on its
+ * way. If the browser refuses the write, the secret stays pending and is retried
+ * at the next writable moment rather than being forgotten.
  */
 export function eraseCopiedSecretNow(): void {
-  if (pendingGeneration === null) return;
+  // Asked BEFORE looking for a pending secret: during a first copy nothing is
+  // pending yet, and returning then would leave that copy behind the lock screen.
   if (copiesInFlight > 0) {
     // The barrier would drop this write. Remember the request so the copy honours
     // it the moment it settles, instead of silently downgrading an explicit
@@ -383,6 +399,7 @@ export function eraseCopiedSecretNow(): void {
     eraseRequested = true;
     return;
   }
+  if (pendingGeneration === null) return;
   attemptErase();
 }
 

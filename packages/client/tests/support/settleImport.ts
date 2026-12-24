@@ -1,4 +1,5 @@
 import { screen, waitFor } from '@testing-library/react';
+import { WORK_END_LIMIT_MS } from './settlePage';
 
 /**
  * Waits until the Settings page has no import in flight.
@@ -19,13 +20,16 @@ import { screen, waitFor } from '@testing-library/react';
  * cleanup unmounts the page.
  */
 export async function settleImportFlow(): Promise<void> {
-  await waitFor(() => {
-    // An import parked on the confirmation dialog has sent nothing and runs no
-    // tail of its own: cleanup's unmount answers the prompt `false`, and the flow
-    // then only reports the cancellation. That is settled.
-    const parkedOnConfirmation = screen.queryByText('Confirm import changes') !== null;
-    if (screen.queryByText(/^Importing/) !== null && !parkedOnConfirmation) {
-      throw new Error('an import is still in flight');
-    }
-  });
+  await waitFor(
+    () => {
+      // An import parked on the confirmation dialog has sent nothing and runs no
+      // tail of its own: cleanup's unmount answers the prompt `false`, and the flow
+      // then only reports the cancellation. That is settled.
+      const parkedOnConfirmation = screen.queryByText('Confirm import changes') !== null;
+      if (screen.queryByText(/^Importing/) !== null && !parkedOnConfirmation) {
+        throw new Error('an import is still in flight');
+      }
+    },
+    { timeout: WORK_END_LIMIT_MS },
+  );
 }

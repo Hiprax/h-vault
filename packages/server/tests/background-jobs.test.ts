@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { installTestClock, uninstallTestClock } from './clock.js';
+import { installTestClock, uninstallTestClock, withTestClock } from './clock.js';
 import mongoose from 'mongoose';
 import crypto from 'node:crypto';
 import { User } from '../src/models/User.js';
@@ -82,6 +82,7 @@ vi.mock('../src/utils/email.js', async (importOriginal) => {
 import cron from 'node-cron';
 import { startBackupScheduler } from '../src/jobs/backupScheduler.js';
 import { startTokenCleanupJob } from '../src/jobs/tokenCleanup.js';
+import { liveSessionFilter } from '../src/utils/liveRefreshSessions.js';
 import { startTrashCleanupJob } from '../src/jobs/trashCleanup.js';
 import { sendEmail } from '../src/utils/email.js';
 import { Document } from '../src/models/Document.js';
@@ -729,6 +730,40 @@ describe('tokenCleanup', () => {
     const remaining = await RefreshToken.find({});
     expect(remaining).toHaveLength(1);
     expect(remaining[0]!._id.toString()).toBe(validToken._id.toString());
+  });
+
+  it('reaps an unspent token from the very millisecond it stops being live, and no other row', async () => {
+    startTokenCleanupJob();
+    const callback = getScheduledCallback();
+    const userId = new mongoose.Types.ObjectId();
+
+    await withTestClock({}, async () => {
+      const now = new Date();
+      const at = (offset: number): Date => new Date(now.getTime() + offset);
+      await createRefreshToken({ userId, familyId: 'expired-1ms-ago', expiresAt: at(-1) });
+      await createRefreshToken({ userId, familyId: 'expires-now', expiresAt: at(0) });
+      await createRefreshToken({ userId, familyId: 'one-ms-left', expiresAt: at(1) });
+      // Unspent can also be stored as an explicit null.
+      const stored = await createRefreshToken({ userId, familyId: 'null-expires-now' });
+      await RefreshToken.collection.updateOne(
+        { _id: stored._id },
+        { $set: { usedAt: null, expiresAt: at(0) } },
+      );
+      await createRefreshToken({
+        userId,
+        familyId: 'spent-and-expired',
+        expiresAt: at(-1),
+        usedAt: at(-1),
+      });
+      const live = await RefreshToken.find(liveSessionFilter(userId, now)).lean();
+      expect(live.map((row) => row.familyId)).toEqual(['one-ms-left']);
+
+      await callback();
+
+      const left = await RefreshToken.find({ userId }).lean();
+      // The live row, and the spent one reuse detection still needs.
+      expect(left.map((row) => row.familyId).sort()).toEqual(['one-ms-left', 'spent-and-expired']);
+    });
   });
 
   it('should delete consumed (usedAt set) refresh tokens older than 7 days', async () => {

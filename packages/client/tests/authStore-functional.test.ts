@@ -96,6 +96,9 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 
 vi.mock('../src/services/api/client', () => ({
   clearCsrfToken: vi.fn(),
+  // A sign-out with no usable token asks for one first. Here the server cannot be reached;
+  // what follows from each answer is in `api-session-ownership.test.ts`.
+  performTokenRefresh: () => Promise.reject(new Error('Network Error')),
 }));
 
 // The documents store is a COLLABORATOR here, not the unit under test: what
@@ -118,7 +121,7 @@ vi.mock('../src/stores/documentsStore', () => ({
 }));
 
 const mockClearHealthResults = vi.fn().mockResolvedValue(undefined);
-vi.mock('../src/services/health/healthResultsStore', () => ({
+vi.mock('../src/services/health/healthResultsDb', () => ({
   clearHealthResults: (...args: unknown[]) => mockClearHealthResults(...args),
 }));
 
@@ -150,11 +153,8 @@ vi.mock('@hvault/shared', async () => {
 // Imports (after mocks)
 // ---------------------------------------------------------------------------
 
-import {
-  endScanSession,
-  heldSecretCount,
-  holdEntries,
-} from '../src/services/totpImport/scanSession';
+import { endScanSession } from '../src/services/totpImport/heldSecrets';
+import { heldSecretCount, holdEntries } from '../src/services/totpImport/scanSession';
 import { ERROR_CODES } from '@hvault/shared';
 import { useAuthStore } from '../src/stores/authStore.js';
 import {
@@ -176,7 +176,10 @@ import { clearSettingsCache } from '../src/hooks/useUserSettings';
 import {
   copySecretToClipboard,
   __resetClipboardGuardForTests,
+  getClipboardGuardState,
 } from '../src/services/clipboard/clipboardService.js';
+import { accessTokenFor } from './support/accessTokens.js';
+import { HeldClipboard, startUnsettledCopy, UNSETTLED_COPIES } from './heldClipboard.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -220,7 +223,9 @@ beforeEach(() => {
   teardownSnapshot = null;
   mockDocumentsClearStore.mockImplementation(() => {
     const { vaultKey, mek, isLocked, accessToken } = useAuthStore.getState();
-    teardownSnapshot = { vaultKey, mek, isLocked, accessToken };
+    // The FIRST teardown of a transition: a sign-out makes a second one once the
+    // server has answered, which says nothing about what the first one found.
+    teardownSnapshot ??= { vaultKey, mek, isLocked, accessToken };
   });
 
   // Default mock implementations
@@ -1576,6 +1581,102 @@ describe('T24 — clipboard is wiped on lock / logout', () => {
   });
 });
 
+// A lock or a logout can also arrive while a copy is still being written, or is
+// queued behind the erase of an earlier secret. The value then reaches the
+// clipboard AFTER the vault has closed, so the erase has to follow it there.
+describe.each(UNSETTLED_COPIES)('lock / logout while a %s copy is unsettled', (kind) => {
+  let clipboard: HeldClipboard;
+
+  /** `clearAllMocks` keeps implementations, so a held one would outlive its test. */
+  function answerAtOnce(): void {
+    vi.mocked(lockApi).mockResolvedValue({ data: { success: true } } as never);
+    vi.mocked(logoutApi).mockResolvedValue(undefined as never);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    __resetClipboardGuardForTests();
+    clipboard = new HeldClipboard().install();
+    answerAtOnce();
+    useAuthStore.setState({
+      ...authInitialState,
+      accessToken: 'access-token',
+      isAuthenticated: true,
+      vaultKey: {} as CryptoKey,
+      mek: {} as CryptoKey,
+    });
+  });
+
+  afterEach(() => {
+    answerAtOnce();
+    __resetClipboardGuardForTests();
+    vi.useRealTimers();
+  });
+
+  it('lock() closes the vault at once and erases the copy as soon as it lands', async () => {
+    let atLockApi: unknown = null;
+    vi.mocked(lockApi).mockImplementation(() => {
+      const { isLocked, vaultKey, mek } = useAuthStore.getState();
+      atLockApi = { isLocked, vaultKey, mek };
+      return Promise.resolve({ data: { success: true } }) as never;
+    });
+    const copy = await startUnsettledCopy(clipboard, kind);
+
+    await useAuthStore.getState().lock();
+    // Local state was secured before the request, and neither waited for the copy.
+    expect(atLockApi).toEqual({ isLocked: true, vaultKey: null, mek: null });
+    expect(clipboard.writes).toEqual(copy.writesBefore);
+
+    // An auto-lock deadline can fire on a vault that is already locked.
+    await useAuthStore.getState().lock();
+    await copy.land();
+    expect(clipboard.writes).toEqual([...copy.writesLanded, '']);
+    expect(clipboard.contents).toBe('');
+    expect(getClipboardGuardState().pending).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(useAuthStore.getState()).toMatchObject({ isLocked: true, isAuthenticated: true });
+  });
+
+  it('logout() erases the copy as soon as it lands, without waiting for the server', async () => {
+    let answer: () => void = () => {};
+    let atLogoutApi: unknown = null;
+    vi.mocked(logoutApi).mockImplementation(() => {
+      const { accessToken, isAuthenticated } = useAuthStore.getState();
+      atLogoutApi = { accessToken, isAuthenticated };
+      return new Promise<void>((resolve) => {
+        answer = resolve;
+      }) as never;
+    });
+    const copy = await startUnsettledCopy(clipboard, kind);
+
+    const loggedOut = useAuthStore.getState().logout();
+    // The server is asked first, while the token is still there to send.
+    expect(atLogoutApi).toEqual({ accessToken: 'access-token', isAuthenticated: true });
+    expect(clipboard.writes).toEqual(copy.writesBefore);
+
+    await copy.land();
+    expect(clipboard.writes).toEqual([...copy.writesLanded, '']);
+    expect(clipboard.contents).toBe('');
+    // All of that while the request was still unanswered.
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+
+    answer();
+    await loggedOut;
+    expect(useAuthStore.getState()).toMatchObject({
+      isAuthenticated: false,
+      accessToken: null,
+      vaultKey: null,
+      mek: null,
+    });
+    // A second sign-out finds nothing left to erase. It has no token to send, so
+    // the held answer above is not asked for again.
+    await useAuthStore.getState().logout();
+    expect(clipboard.writes).toEqual([...copy.writesLanded, '']);
+    expect(getClipboardGuardState().pending).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Phase 5.2: bounded timeout + secure-first ordering for lock() / logout().
 // A stalled/black-holed lock or logout network call must NOT leave the vault
@@ -1657,20 +1758,32 @@ describe('Phase 5.2 — lock/logout secure state before the network call', () =>
     expect(useAuthStore.getState().isLocked).toBe(true);
   });
 
-  it('logout() passes a bounded per-call timeout to logoutApi', async () => {
-    useAuthStore.setState({
-      accessToken: 'access-token',
-      isAuthenticated: true,
-      isLocked: false,
-      vaultKey: {} as CryptoKey,
-      mek: {} as CryptoKey,
-    });
+  it('logout() waits five seconds for logoutApi and no longer', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(logoutApi).mockReturnValue(new Promise<never>(() => {}) as never);
+      useAuthStore.setState({
+        accessToken: accessTokenFor('user-1'),
+        isAuthenticated: true,
+        isLocked: false,
+        vaultKey: {} as CryptoKey,
+        mek: {} as CryptoKey,
+      });
 
-    await useAuthStore.getState().logout();
+      const signingOut = useAuthStore.getState().logout();
+      const { signal } = vi.mocked(logoutApi).mock.calls[0]![0];
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(signal.aborted).toBe(false);
+      expect(useAuthStore.getState().isAuthenticated).toBe(true);
 
-    expect(logoutApi).toHaveBeenCalledWith(5000);
-    expect(useAuthStore.getState().accessToken).toBeNull();
-    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await signingOut;
+      expect(signal.aborted).toBe(true);
+      expect(useAuthStore.getState()).toMatchObject({ accessToken: null, isAuthenticated: false });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('logout() still clears state when logoutApi rejects (timeout/abort)', async () => {
@@ -1755,11 +1868,10 @@ describe('logout clears the encrypted Vault Health snapshot (lock does not)', ()
       'Failed to clear health results during logout',
       expect.any(Error),
     );
-    // The whole point of the try/catch: logout AWAITS the clear, and three
-    // teardown steps run after that await. Asserting only that logout returned
-    // would pass even if all three were skipped, leaving the next session with a
-    // stale settings cache, a CSRF token bound to a dead session, and other tabs
-    // never told to wipe their state.
+    // A sign-out AWAITS the clear, and the rest of it must not depend on how that
+    // ends. Asserting only that logout returned would pass even if these were
+    // skipped, leaving the next session with a stale settings cache, a CSRF token
+    // bound to a dead session, and other tabs never told to wipe their state.
     expect(clearSettingsCache).toHaveBeenCalled();
     expect(clearCsrfToken).toHaveBeenCalled();
     expect(localStorage.getItem('__hv_logout_event')).not.toBeNull();
@@ -2111,7 +2223,9 @@ describe('document session teardown on lock and logout', () => {
 
     releaseLogoutApi();
     await logoutPromise;
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    // And once more with the rest of the teardown: the app stays usable while the
+    // request is out, and an upload begun then must not outlive the session either.
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
   });
 
   it('logout() tears it down while the access token can still be attached', async () => {
@@ -2144,7 +2258,8 @@ describe('document session teardown on lock and logout', () => {
 
     await useAuthStore.getState().logout();
 
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    // Before the request and again after it failed; see the case above.
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
   });
 
@@ -2155,7 +2270,7 @@ describe('document session teardown on lock and logout', () => {
 
     // The server call is skipped entirely on this path; the local teardown is not.
     expect(logoutApi).not.toHaveBeenCalled();
-    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(1);
+    expect(mockDocumentsClearStore).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -22,10 +22,10 @@ const logger = createModuleLogger('jobs/documentCleanup');
  *
  * Every path that writes an object has a primary reclamation path beside it: a
  * purge deletes the object before the row, an account cascade sweeps the user's
- * whole prefix, a failed completion deletes what it just wrote. This job is the
- * backstop for the cases where that primary path did not finish, and there are
- * three genuinely different ones, which is why there are three sweeps rather than
- * one:
+ * whole prefix, a completion whose row was certainly refused deletes what it just
+ * wrote. This job is the backstop for the cases where that primary path did not
+ * finish, and there are three genuinely different ones, which is why there are three
+ * sweeps rather than one:
  *
  *   1. **Abandoned engine-side multipart uploads.** `document_uploads` carries a
  *      TTL index on `expiresAt`, and that index deletes the ROW and nothing else —
@@ -37,8 +37,10 @@ const logger = createModuleLogger('jobs/documentCleanup');
  *   2. **Interrupted purges.** A permanent delete marks `purgePending`, deletes the
  *      object, then deletes the row. A crash or a storage failure between the
  *      marker and the row leaves a marker whose whole purpose is to be found here.
- *   3. **Orphaned objects.** Anything else: an object whose row was lost, or one an
- *      account erasure could not reach because storage was down while it committed.
+ *   3. **Orphaned objects.** Anything else: an object whose row was lost, one an
+ *      account erasure could not reach because storage was down while it committed,
+ *      or one a completion KEPT because the database never said whether its row was
+ *      written. If it was, the row protects the object; if not, this is what finds it.
  *
  * ## The rule every sweep is subordinate to
  *

@@ -2,14 +2,14 @@
  * Argument parsing for the opt-in breach-corpus seeder (`seedBreaches.ts`).
  *
  * Kept as a pure, dependency-free module so it can be unit-tested without a
- * database connection or a running server. The thin entry point owns all I/O
- * (Mongo connection, job lock, signal handling); this module only turns an argv
- * array into a plain {@link CliArgs} shape.
+ * database connection or a running server. The runner (`seedBreachesCli.ts`) owns
+ * all I/O (Mongo connection, job lock, signal handling); this module only turns an
+ * argv array into a plain {@link CliArgs} shape.
  *
  * Parsing is intentionally NON-validating: `--from`/`--to` are read as base-16
  * and `--concurrency`/`--stale-days` as base-10 integers, and a malformed value
  * yields `NaN` (or an out-of-range number) rather than throwing here. Range and
- * integer validation lives in the entry point, which can fail fast with a
+ * integer validation lives in the runner, which fails fast with a
  * human-readable message and a non-zero exit code.
  */
 

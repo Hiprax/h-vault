@@ -799,15 +799,17 @@ describe('rendering text and code', () => {
     // The two views truncate independently: a reader who switches to the raw
     // text of a very long CSV must be told there too, or the table said the file
     // was cut and the text silently pretends otherwise.
-    const rows = Array.from({ length: MAX_PREVIEW_TEXT_LINES + 4 }, (_, i) => `${String(i)},x`);
+    //
+    // One column, and never attached: every row past the cap is needed to cut the table,
+    // but a second cell in each only doubles what jsdom has to build.
+    const rows = Array.from({ length: MAX_PREVIEW_TEXT_LINES + 4 }, (_, i) => String(i));
     const rendered = await renderText(document, bytesOf(`${rows.join('\n')}\n`), 'csv');
-    document.body.append(rendered);
 
     rendered.querySelector<HTMLButtonElement>('.hv-toggle')?.click();
     const notices = [...rendered.querySelectorAll('.hv-notice')].map((n) => n.textContent ?? '');
     expect(notices.some((text) => text.includes('Download the file'))).toBe(true);
     expect(rendered.querySelector('.hv-plain .hv-notice')).not.toBeNull();
-    // Two columns at the row cap is 100,000 cells, comfortably inside the cell
+    // One column at the row cap is 50,000 cells, comfortably inside the cell
     // budget, so ROWS are the only thing cut and the notice says only that.
     expect(
       notices.some(

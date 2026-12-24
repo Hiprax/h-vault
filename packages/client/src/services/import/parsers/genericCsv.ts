@@ -9,9 +9,11 @@ import type { CsvFieldMapping, ParsedImportItem } from '../types';
  * `mapping` maps a source column header to one of the friendly targets
  * `name | username | password | url | notes | totp | backupCodes | folder` (a `''`
  * target skips the column). Multiple columns may map to `url` (collected into the
- * URI list); every other target takes the first non-empty column. `folder` becomes
- * a tag. Rows with no mapped content are skipped. Every row is imported as a
- * login.
+ * URI list); every other target takes the first column that is present. A
+ * `username` or `password` cell is present unless it is empty, and is imported
+ * exactly (see `pickCredential` in `csv.ts`); any other cell holding only white
+ * space counts as absent. `folder` becomes a tag. Rows with no mapped content are
+ * skipped. Every row is imported as a login.
  *
  * A `backupCodes` cell holds however many codes the source packed into it, so it
  * runs through the shared `parseBackupCodes` in auto-detect mode — the same
@@ -34,6 +36,9 @@ const ALLOWED_TARGETS = new Set([
   'folder',
 ]);
 
+/** The targets whose cells are imported exactly, white space included. */
+const CREDENTIAL_TARGETS = new Set(['username', 'password']);
+
 export function parseGenericCsv(text: string, mapping: CsvFieldMapping): ParsedImportItem[] {
   const { records } = rowsToRecords(text);
   const items: ParsedImportItem[] = [];
@@ -51,7 +56,9 @@ export function parseGenericCsv(text: string, mapping: CsvFieldMapping): ParsedI
       // throw and abort the whole file with a misleading "unparseable" error, so
       // require an actual string.
       const value = lc[header.trim().toLowerCase()];
-      if (typeof value !== 'string' || !value.trim()) continue;
+      if (typeof value !== 'string') continue;
+      const absent = CREDENTIAL_TARGETS.has(target) ? value === '' : value.trim() === '';
+      if (absent) continue;
       if (target === 'url') urls.push(value);
       else single[target] ??= value;
     }

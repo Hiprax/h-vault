@@ -36,6 +36,7 @@ import { startBackupScheduler } from '../src/jobs/backupScheduler.js';
 import { suspendThirdPartyRecipients } from '../src/utils/backupRecipients.js';
 import { claimOutboundMail } from '../src/utils/outboundMailBudget.js';
 import { installTestClock, uninstallTestClock } from './clock.js';
+import { duringWalk } from './support/backupCoherence.js';
 import { settleTrackedJobs } from './support/trackedJobs.js';
 import {
   createTestUser,
@@ -581,25 +582,18 @@ describe('the scheduler sends only to confirmed recipients (F-05)', () => {
     expect(audit.map((row) => row.metadata)).toEqual([{ reason: 'no_confirmed_recipient' }]);
   });
 
-  it('a suspension that lands while the run waits stops the mail: recipients are re-read before sending', async () => {
+  it('a suspension that lands during the run stops the mail: recipients are re-read before sending', async () => {
     const user = await scheduledUser();
     await putRecipients(user, ['third@example.org']);
     await confirm(lastConfirmationToken('third@example.org'));
     transport.sent.length = 0;
 
-    // The run's last check before mailing; the account was read at the start.
-    const original = User.exists.bind(User);
-    const spy = vi
-      .spyOn(User, 'exists')
-      .mockImplementationOnce(((...args: unknown[]) =>
-        suspendThirdPartyRecipients(user.id).then(() =>
-          (original as (...a: unknown[]) => unknown)(...args),
-        )) as unknown as typeof User.exists);
-    try {
-      await runScheduledBackup();
-    } finally {
-      spy.mockRestore();
-    }
+    // While the rows are being read: the account was read at the start of the run.
+    const walk = duringWalk('folders', { walk: 1, row: 0 }, () =>
+      suspendThirdPartyRecipients(user.id),
+    );
+    await runScheduledBackup();
+    expect(walk.ran()).toBe(true);
 
     expect(backupMailsTo()).toEqual([]);
     const audit = await AuditLog.find({ userId: user.id, action: 'backup_failed' }).lean();
@@ -836,73 +830,53 @@ describe('recovery suspends third-party recipients (F-05)', () => {
   const saveListInsideTheWindow = (user: TestUser) =>
     putRecipients(user, ['third@example.org', 'fresh@example.org']);
 
-  it('a password reset suspends again after the new credential: a list saved inside the window is cut off', async () => {
-    const user = await createTestUser();
-    await setUpBackup(user);
-    await putRecipients(user, ['third@example.org']);
-    expect((await confirm(lastConfirmationToken('third@example.org'))).status).toBe(200);
-    transport.sent.length = 0;
-
-    const originalSave = User.prototype.save;
+  /** Saves the list right before the write that stores the new credential, once. */
+  async function savingTheListBeforeTheWrite(
+    user: TestUser,
+    run: () => Promise<unknown>,
+  ): Promise<number | undefined> {
+    const original = User.updateOne.bind(User) as (...args: unknown[]) => Promise<unknown>;
     let inWindow: number | undefined;
-    const spy = vi.spyOn(User.prototype, 'save').mockImplementationOnce(async function (
-      this: InstanceType<typeof User>,
-      ...args: unknown[]
-    ) {
-      inWindow = (await saveListInsideTheWindow(user)).status;
-      return (originalSave as (...a: unknown[]) => Promise<unknown>).apply(this, args);
-    } as unknown as typeof User.prototype.save);
-    try {
-      await resetPassword(user);
-    } finally {
-      spy.mockRestore();
-    }
-
-    // The save landed (its proof was still the stored credential)...
-    expect(inWindow).toBe(200);
-    // ...and was undone: neither address receives, and the link it mailed is dead.
-    expect(await stateOf(user.id, 'third@example.org')).toBe('suspended');
-    expect(await stateOf(user.id, 'fresh@example.org')).toBe('suspended');
-    expect((await confirm(lastConfirmationToken('fresh@example.org'))).status).toBe(400);
-  });
-
-  it('a sequential password change suspends again after the new credential: a list saved inside the window is cut off', async () => {
-    const user = await createTestUser();
-    await setUpBackup(user);
-    await putRecipients(user, ['third@example.org']);
-    expect((await confirm(lastConfirmationToken('third@example.org'))).status).toBe(200);
-    transport.sent.length = 0;
-
-    const original = User.updateOne.bind(User);
-    let inWindow: number | undefined;
-    const spy = vi.spyOn(User, 'updateOne').mockImplementation(((
-      filter: Record<string, unknown>,
+    const spy = vi.spyOn(User, 'updateOne').mockImplementation((async (
+      filter: unknown,
       update: { $set?: Record<string, unknown> },
       ...rest: unknown[]
     ) => {
-      if (
-        inWindow === undefined &&
-        'vaultKeyVersion' in filter &&
-        update.$set?.['authHash'] !== undefined
-      ) {
-        return saveListInsideTheWindow(user).then((res) => {
-          inWindow = res.status;
-          return (original as (...a: unknown[]) => unknown)(filter, update, ...rest);
-        });
+      if (inWindow === undefined && update.$set?.['authHash'] !== undefined) {
+        inWindow = (await saveListInsideTheWindow(user)).status;
       }
-      return (original as (...a: unknown[]) => unknown)(filter, update, ...rest);
-    }) as unknown as typeof User.updateOne);
+      return original(filter, update, ...rest);
+    }) as never);
     try {
-      await changePassword(user);
+      await run();
     } finally {
       spy.mockRestore();
     }
+    return inWindow;
+  }
 
-    expect(inWindow).toBe(200);
-    expect(await stateOf(user.id, 'third@example.org')).toBe('suspended');
-    expect(await stateOf(user.id, 'fresh@example.org')).toBe('suspended');
-    expect((await confirm(lastConfirmationToken('fresh@example.org'))).status).toBe(400);
-  });
+  it.each([
+    ['a password reset', (user: TestUser) => resetPassword(user)],
+    ['a sequential password change', (user: TestUser) => changePassword(user)],
+  ])(
+    '%s suspends again after the new credential: a list saved inside the window is cut off',
+    async (_what, replaceCredential) => {
+      const user = await createTestUser();
+      await setUpBackup(user);
+      await putRecipients(user, ['third@example.org']);
+      expect((await confirm(lastConfirmationToken('third@example.org'))).status).toBe(200);
+      transport.sent.length = 0;
+
+      const inWindow = await savingTheListBeforeTheWrite(user, () => replaceCredential(user));
+
+      // The save landed (its proof was still the stored credential)...
+      expect(inWindow).toBe(200);
+      // ...and was undone: neither address receives, and the link it mailed is dead.
+      expect(await stateOf(user.id, 'third@example.org')).toBe('suspended');
+      expect(await stateOf(user.id, 'fresh@example.org')).toBe('suspended');
+      expect((await confirm(lastConfirmationToken('fresh@example.org'))).status).toBe(400);
+    },
+  );
 
   it('a list update that races a suspension recomputes from the suspended state and cannot revive old links', async () => {
     const user = await createTestUser();

@@ -150,6 +150,7 @@ import { useAutoLock } from '../src/hooks/useAutoLock.js';
 import { useConnectionStatus } from '../src/hooks/useConnectionStatus.js';
 import type { CryptoService as CryptoServiceType } from '../src/services/crypto/cryptoService.js';
 import { advanceClockBy } from './clock.js';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -390,7 +391,7 @@ describe('authStore — best-effort side effects', () => {
     const cacheError = new Error('IndexedDB unavailable');
     vi.mocked(offlineCache.clear).mockRejectedValueOnce(cacheError);
     useAuthStore.setState({
-      accessToken: 'access-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'a@b.c' },
       isAuthenticated: true,
       vaultKey: mockVaultKeyCK,
@@ -465,7 +466,8 @@ describe('authStore — cross-tab logout', () => {
     window.dispatchEvent(new StorageEvent('storage', { key: '__hv_logout_event', newValue }));
   }
 
-  it('logs this tab out when another tab broadcasts a logout', async () => {
+  it('signs this tab out, locally, when another tab broadcasts a logout', async () => {
+    localStorage.removeItem('__hv_logout_event');
     useAuthStore.setState({
       accessToken: 'access-token',
       user: { userId: 'u1', email: 'a@b.c' },
@@ -483,7 +485,10 @@ describe('authStore — cross-tab logout', () => {
     expect(state.vaultKey).toBeNull();
     expect(state.mek).toBeNull();
     expect(state.accessToken).toBeNull();
-    expect(logoutApi).toHaveBeenCalled();
+    // The tab that signed out has already told the server, whose session is one for the
+    // whole browser. A second request from here could only reach whoever signed in since.
+    expect(logoutApi).not.toHaveBeenCalled();
+    expect(localStorage.getItem('__hv_logout_event')).toBeNull();
   });
 
   it('also logs out a tab that is merely locked (keys gone, session alive)', async () => {

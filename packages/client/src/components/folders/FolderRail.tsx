@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { TRASH_AUTO_PURGE_DAYS } from '@hvault/shared';
 import { cn } from '../../lib/utils';
+import { isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { sendPaced, useVaultStore, type DecryptedFolder } from '../../stores/vaultStore';
 import { reorderFolderApi } from '../../services/api/vaultApi';
 import { useToast } from '../ui/Toast';
@@ -500,7 +501,9 @@ export function FolderRail({ scope, className, onClose }: FolderRailProps) {
       setNewFolderName('');
       setShowNewFolderDialog(false);
       toast({ title: 'Folder created', type: 'success' });
-    } catch {
+    } catch (error) {
+      // The vault closed, or its key was replaced, before the send: nothing was refused.
+      if (isSessionOwnershipError(error)) return;
       toast({ title: 'Failed to create folder', type: 'error' });
     } finally {
       setCreatingFolder(false);

@@ -119,6 +119,7 @@ import {
   updateItemApi,
 } from '../src/services/api/vaultApi';
 import type { DecryptedVaultItem } from '../src/stores/vaultStore';
+import { accessTokenFor } from './support/accessTokens.js';
 
 /** The generation this session believes it holds, in every case below. */
 const HELD_GENERATION = 3;
@@ -193,6 +194,7 @@ beforeEach(() => {
     vaultKey: mockVaultKey,
     vaultKeyVersion: HELD_GENERATION,
     user: { userId: USER_ID, email: 'user@example.com' },
+    accessToken: accessTokenFor(USER_ID),
   });
   useUIStore.setState({ staleVaultKeyVersion: null });
   vi.mocked(cryptoService.encryptData).mockResolvedValue({

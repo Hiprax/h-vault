@@ -20,7 +20,7 @@
  *  - Backup history display
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import React from 'react';
@@ -345,6 +345,9 @@ import { useUIStore } from '../src/stores/uiStore';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { clearSettingsCache } from '../src/hooks/useUserSettings';
 import { settleImportFlow } from './support/settleImport';
+import { settleBusyPage } from './support/settlePage';
+import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 /** Resets every cryptoService stub and re-arms its default (see `cryptoServiceDefaults`). */
 function resetCryptoServiceStub(): void {
@@ -379,6 +382,16 @@ const defaultProfile = {
       isConfigured: false,
     },
   },
+};
+
+/**
+ * What the account stores once a rotation of this page has committed: the wrapper it
+ * sent (`rotateVaultKey` above). The page writes the backup's copy only while it does.
+ */
+const COMMITTED_WRAPPER = {
+  encryptedVaultKey: 'newEnc',
+  vaultKeyIv: 'newIv',
+  vaultKeyTag: 'newTag',
 };
 
 function setupDefaultProfileMock(overrides: Record<string, unknown> = {}) {
@@ -452,7 +465,11 @@ function answerConfigWithoutDocuments(): void {
   );
 }
 
-beforeAll(loadSettingsLazyModules);
+loadBeforeTests(
+  loadSettingsLazyModules,
+  () => import('../src/pages/SettingsPage'),
+  () => import('../src/pages/BackupSettingsPage'),
+);
 
 describe('SettingsPage', () => {
   beforeEach(async () => {
@@ -469,7 +486,7 @@ describe('SettingsPage', () => {
     });
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -489,8 +506,10 @@ describe('SettingsPage', () => {
   });
 
   // An import's tail (summary toast, `fetchItems()`) must run inside the test that
-  // started it, never inside the next one: see `settleImportFlow`.
+  // started it, never inside the next one: see `settleImportFlow`. So must the end of a
+  // password change or a rotation.
   afterEach(settleImportFlow);
+  afterEach(settleBusyPage);
 
   async function renderSettings() {
     const { default: SettingsPage } = await import('../src/pages/SettingsPage');
@@ -1161,10 +1180,13 @@ describe('SettingsPage', () => {
       },
     };
 
-    // First call: page load, second call: during rotation step 5
+    // Page load, then the read before the rotation, then the one in its step 5.
     mockGetProfileApi
       .mockResolvedValueOnce({ data: { success: true, data: defaultProfile } })
-      .mockResolvedValueOnce({ data: backupProfile });
+      .mockResolvedValueOnce({ data: { success: true, data: defaultProfile } })
+      .mockResolvedValueOnce({
+        data: { ...backupProfile, data: { ...backupProfile.data, ...COMMITTED_WRAPPER } },
+      });
 
     answerConfigWithoutDocuments();
     mockApiPost.mockResolvedValue({ data: { success: true } });
@@ -1227,8 +1249,8 @@ describe('SettingsPage', () => {
     };
 
     // The THIRD read is the one the rotation takes after it commits (the first is
-    // the page's, the second the one a typed backup password takes before any row
-    // is read, to open the backup's copy of a key), and it reports a generation
+    // the page's, the second the one before the rotation, which also serves a typed
+    // backup password to open the backup's copy of a key), and it reports a generation
     // that is neither the store's (2) nor absent. That makes
     // the send site below discriminable three ways: the profile's number is 3,
     // `useAuthStore.getState().vaultKeyVersion` is 2, and a deleted line sends
@@ -1242,7 +1264,7 @@ describe('SettingsPage', () => {
       .mockResolvedValueOnce({
         data: {
           ...backupProfile,
-          data: { ...backupProfile.data, vaultKeyVersion: 3 },
+          data: { ...backupProfile.data, ...COMMITTED_WRAPPER, vaultKeyVersion: 3 },
         },
       });
 
@@ -1321,20 +1343,24 @@ describe('SettingsPage', () => {
       },
     };
 
-    // The SECOND read is the one the rotation takes after it commits, and it
-    // reports a generation that is neither the store's (2) nor absent. That makes
+    // The page load, the read before the rotation, and then the THIRD read, which is
+    // the one the rotation takes after it commits, and it reports a generation that is
+    // neither the store's (2) nor absent. That makes
     // the send site below discriminable three ways: the profile's number is 3,
     // `useAuthStore.getState().vaultKeyVersion` is 2, and a deleted line sends
     // nothing at all. Without that spread this assertion would pass against the
     // wrong source — which matters, because the whole block is wrapped in a
     // `catch` that treats a failure as non-critical, so the server's 409 would be
     // swallowed and the stale BWK-wrapped vault key would simply never be updated.
-    mockGetProfileApi.mockResolvedValueOnce({ data: backupProfile }).mockResolvedValueOnce({
-      data: {
-        ...backupProfile,
-        data: { ...backupProfile.data, vaultKeyVersion: 3 },
-      },
-    });
+    mockGetProfileApi
+      .mockResolvedValueOnce({ data: backupProfile })
+      .mockResolvedValueOnce({ data: backupProfile })
+      .mockResolvedValueOnce({
+        data: {
+          ...backupProfile,
+          data: { ...backupProfile.data, ...COMMITTED_WRAPPER, vaultKeyVersion: 3 },
+        },
+      });
 
     answerConfigWithoutDocuments();
     mockApiPost.mockResolvedValue({ data: { success: true } });
@@ -2716,7 +2742,7 @@ describe('BackupSettingsPage', () => {
     resetCryptoServiceStub();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -3000,6 +3026,8 @@ describe('BackupSettingsPage', () => {
     URL.revokeObjectURL = vi.fn();
     const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 
+    const accountKey = { encryptedVaultKey: 'evk', vaultKeyIv: 'vki', vaultKeyTag: 'vkt' };
+    vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(new ArrayBuffer(32));
     // FULL backup-encryption metadata so handleDownload proceeds PAST the
     // "Backup encryption is not configured" guard and runs the real download +
     // BWK decrypt + HMAC-sign + blob path. Without bwkSalt/encryptedBWK/bwkIv/
@@ -3010,6 +3038,10 @@ describe('BackupSettingsPage', () => {
         success: true,
         data: {
           ...defaultProfile,
+          // The file is signed only when it carries the key this session holds, at the
+          // generation the account still reports.
+          ...accountKey,
+          vaultKeyVersion: useAuthStore.getState().vaultKeyVersion,
           settings: {
             ...defaultProfile.settings,
             backup: {
@@ -3038,7 +3070,19 @@ describe('BackupSettingsPage', () => {
           },
         });
       if (url === '/backup/download')
-        return Promise.resolve({ data: JSON.stringify({ items: [], folders: [] }) });
+        return Promise.resolve({
+          data: JSON.stringify({
+            items: [],
+            folders: [],
+            ...accountKey,
+            backupEncryption: {
+              bwkSalt: 'salt',
+              encryptedBWK: 'ebwk',
+              bwkIv: 'biv',
+              bwkTag: 'btag',
+            },
+          }),
+        });
       return Promise.resolve({ data: {} });
     });
 

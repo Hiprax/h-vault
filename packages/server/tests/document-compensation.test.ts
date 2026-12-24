@@ -32,9 +32,10 @@
  * service in the same class as SMTP; the same contract suite runs it and a real
  * engine in the conformance gate. A storage FAILURE is injected by spying on the
  * double, which is the only honest way to reach a branch that exists for an engine
- * that is misbehaving. The two Mongo failures are injected the same way the
- * existing completion suite already does it, because a datastore that refuses a
- * write is not a state a passing test run can otherwise produce.
+ * that is misbehaving. A completion's document insert is REFUSED for real (Mongoose's
+ * validation, a server-side validator, a taken `_id`), and one whose reply is lost
+ * really lands first (`support/documentWrites.ts`). A spy alone fails init's staging
+ * write, and the one completion insert that reaches no database at all.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
@@ -72,9 +73,16 @@ import app from '../src/app.js';
 import { config } from '../src/config/index.js';
 import { Document } from '../src/models/Document.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
+import { JobLock } from '../src/models/JobLock.js';
 import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
 import { authHeader, createTestUser, getCsrf, type TestUser } from './helpers.js';
+import {
+  UNKNOWN_OUTCOMES,
+  invalidateNextInsert,
+  loseNextInsertReply,
+  whileDatabaseRefusesDocuments,
+} from './support/documentWrites.js';
 
 const BYTES_PER_MB = 1024 * 1024;
 
@@ -587,29 +595,137 @@ describe('document store — compensation and recovery', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // completeUpload: the row could not be written and the object is already stored
+  // completeUpload: the row was refused and the object is already stored
   // ---------------------------------------------------------------------------
 
-  describe('POST /documents/uploads/:id/complete, when the document row fails', () => {
-    it('reports the write failure even when the object cannot be deleted', async () => {
+  describe('POST /documents/uploads/:id/complete, when the document row was certainly not written', () => {
+    it('deletes the object when the database refuses the row (code 121)', async () => {
+      // Nothing was stored and nothing will be: until the collector ran, a day
+      // later, the account would hold bytes for a document that does not exist.
+      const seeded = await seedTransfer(user);
+
+      const res = await whileDatabaseRefusesDocuments(() =>
+        send(user, 'post', completePath(seeded.id), COMPLETION_BODY),
+      );
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(await Document.countDocuments({})).toBe(0);
+      expect(storageRef.current!.storedKeys()).toEqual([]);
+      expect(await JobLock.countDocuments({})).toBe(0);
+    });
+
+    it('reports the refusal even when the object cannot be deleted', async () => {
       // The compensating delete is best-effort: the caller has to hear about the
       // write, and an object left behind is an orphan rather than a lie. What must
       // NOT happen is the delete's failure becoming the answer.
       const seeded = await seedTransfer(user);
-      vi.spyOn(Document, 'create').mockRejectedValueOnce(new Error('write concern failed'));
+      invalidateNextInsert();
       const remove = vi
         .spyOn(storageRef.current!, 'deleteObject')
         .mockRejectedValueOnce(new Error('engine refused the delete'));
 
       const res = await send(user, 'post', completePath(seeded.id), COMPLETION_BODY);
 
-      expect(res.status, JSON.stringify(res.body)).toBe(500);
-      expect(remove).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledExactlyOnceWith(seeded.objectKey);
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
+      expect(String(res.body.message)).toContain('encryptedMeta');
       expect(String(res.body.message)).not.toContain('engine refused the delete');
       expect(await Document.countDocuments({})).toBe(0);
       // The object survives as an orphan, which is the honest outcome: the row that
       // named it was already claimed before the insert was attempted.
       expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // completeUpload: nobody can say whether the row was written
+  // ---------------------------------------------------------------------------
+
+  describe('POST /documents/uploads/:id/complete, when the insert has an unknown outcome', () => {
+    const SHAPES = [
+      ['a single-segment transfer', [1024 + DOCUMENT_TAG_BYTES]],
+      ['a multipart transfer', [DOCUMENT_CIPHERTEXT_CHUNK_BYTES, 2048 + DOCUMENT_TAG_BYTES]],
+    ] as const;
+
+    it.each(
+      SHAPES.flatMap(([shape, partSizes]) =>
+        UNKNOWN_OUTCOMES.map(([name, lost]) => ({ shape, partSizes, name, lost })),
+      ),
+    )(
+      'keeps the bytes of $shape whose insert landed behind a $name, and the retry returns that document',
+      async ({ partSizes, lost }) => {
+        const seeded = await seedTransfer(user, { partSizes: [...partSizes] });
+        const remove = vi.spyOn(storageRef.current!, 'deleteObject');
+        const create = loseNextInsertReply(lost());
+
+        const failed = await send(user, 'post', completePath(seeded.id), COMPLETION_BODY);
+
+        // A 5xx, never a 4xx: it is what makes the browser retry this one request.
+        expect(failed.status, JSON.stringify(failed.body)).toBe(500);
+        const landed = await Document.findById(seeded.id).lean();
+        expect(landed, 'the fixture did not perform the insert').not.toBeNull();
+        expect(remove).not.toHaveBeenCalled();
+        expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+        // Neither the upload's lock nor the account's: either would refuse the retry.
+        expect(await JobLock.countDocuments({})).toBe(0);
+
+        const retried = await send(user, 'post', completePath(seeded.id), COMPLETION_BODY);
+
+        expect(retried.status, JSON.stringify(retried.body)).toBe(201);
+        expect((retried.body.data as { _id: string })._id).toBe(seeded.id);
+        expect((retried.body.data as { createdAt: string }).createdAt).toBe(
+          landed!.createdAt.toISOString(),
+        );
+        // The row that landed is the answer; the retry inserted nothing of its own.
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(await Document.countDocuments({})).toBe(1);
+        for (const [index, bytes] of partSizes.entries()) {
+          const segment = await request(app)
+            .get(`/api/v1/documents/${seeded.id}/segments/${String(index)}`)
+            .set('Authorization', authHeader(user.accessToken));
+          expect(segment.status, `segment ${String(index)}`).toBe(200);
+          expect((segment.body as Buffer).equals(pattern(bytes, index + 1))).toBe(true);
+        }
+        expect(remove).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps the bytes when nothing landed either, since the answer looks the same', async () => {
+      // The same error with no row behind it. The handler cannot tell the two apart,
+      // so it leaves the object to the collector, which can prove nothing names it.
+      const seeded = await seedTransfer(user);
+      vi.spyOn(Document, 'create').mockRejectedValueOnce(UNKNOWN_OUTCOMES[0]![1]());
+      const remove = vi.spyOn(storageRef.current!, 'deleteObject');
+
+      const res = await send(user, 'post', completePath(seeded.id), COMPLETION_BODY);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(500);
+      expect(remove).not.toHaveBeenCalled();
+      expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+      expect(await Document.countDocuments({})).toBe(0);
+      expect(await JobLock.countDocuments({})).toBe(0);
+    });
+
+    it('keeps the bytes when the id is taken by a row the caller cannot be given', async () => {
+      // A duplicate key says a row with this id EXISTS. When it is not the caller's
+      // to return, whose bytes these are is unknown, and unknown never deletes.
+      const seeded = await seedTransfer(user);
+      const stranger = await createTestUser({ email: 'documents-compensation-other@example.com' });
+      await Document.collection.insertOne({
+        _id: new mongoose.Types.ObjectId(seeded.id),
+        userId: new mongoose.Types.ObjectId(stranger.id),
+        objectKey: seeded.objectKey,
+      });
+      const remove = vi.spyOn(storageRef.current!, 'deleteObject');
+
+      const res = await send(user, 'post', completePath(seeded.id), COMPLETION_BODY);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(400);
+      expect(res.body).not.toHaveProperty('data');
+      expect(remove).not.toHaveBeenCalled();
+      expect(storageRef.current!.storedKeys()).toEqual([seeded.objectKey]);
+      expect(await Document.countDocuments({ userId: user.id })).toBe(0);
+      expect(await JobLock.countDocuments({})).toBe(0);
     });
   });
 });

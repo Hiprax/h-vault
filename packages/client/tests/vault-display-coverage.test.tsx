@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import React from 'react';
@@ -478,6 +479,11 @@ afterEach(() => {
 // ==========================================================================
 // 1 - VaultItemDetail
 // ==========================================================================
+
+loadBeforeTests(
+  () => import('../src/pages/GeneratorPage'),
+  () => import('../src/pages/VaultItemPage'),
+);
 
 describe('VaultItemDetail', () => {
   const onEdit = vi.fn();
@@ -1642,9 +1648,28 @@ describe('VaultItemDetail', () => {
       });
 
       expect(mockRestoreItem).toHaveBeenCalledWith('item-1');
-      expect(mockToast).toHaveBeenCalledWith(
-        expect.objectContaining({ title: 'Item restored', type: 'success' }),
+      // The only toast: with no `isShowing` given, going to the list must not fail.
+      expect(mockToast.mock.calls).toEqual([[{ title: 'Item restored', type: 'success' }]]);
+    });
+
+    it('restores the item it shows now, not the one it showed first', async () => {
+      const view = (id: string) => (
+        <MemoryRouter>
+          <VaultItemDetail
+            item={makeDecryptedItem({ id, name: id }) as never}
+            onEdit={onEdit}
+            isTrashed={true}
+          />
+        </MemoryRouter>
       );
+      const { rerender } = render(view('item-1'));
+      rerender(view('item-2'));
+
+      await act(async () => {
+        fireEvent.click(screen.getByText('Restore'));
+      });
+
+      expect(mockRestoreItem.mock.calls).toEqual([['item-2']]);
     });
 
     it('shows error toast when restore fails', async () => {

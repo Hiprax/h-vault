@@ -5,7 +5,7 @@
  * Design notes:
  * - A DEDICATED IndexedDB database (`hvault-health-<userHash>`), separate from
  *   `offlineCache`, so it is NOT wiped by `offlineCache.clear()` on lock/login.
- *   It is cleared only on explicit logout (see `authStore.logout`). Encrypted at
+ *   It is cleared only when a session ends (see `authStore`). Encrypted at
  *   rest under the vault key, so surviving a lock is exactly as safe as the
  *   already-persisted MEK-wrapped vault key.
  * - STATELESS w.r.t. user scope: every call takes `userId` explicitly and derives
@@ -13,9 +13,10 @@
  *   relying on module state would read the wrong DB after a refresh.
  * - Every function SWALLOWS errors and degrades gracefully (load → null, writes →
  *   no-op). A locked vault, a rotated key, IndexedDB being unavailable, or a quota
- *   error must never break the page or block logout. `authStore.logout` AWAITS
- *   `clearHealthResults` and runs three teardown steps after that await, so a
- *   clear that rejected would leave the session half torn down.
+ *   error must never break the page or block logout.
+ * - Opening the database, the queue every change goes through and the clear a
+ *   sign-out runs live in `healthResultsDb`, which is in the initial payload; this
+ *   module is loaded with the Vault Health page. There is ONE queue, that one.
  * - The handlers below read their error the same way the sibling `offlineCache`
  *   does, through the shared `transactionFailureError`, rather than with an
  *   `x.error instanceof Error` test. Two measured reasons: `IDBTransaction.error`
@@ -26,15 +27,10 @@
  *   currently READS these rejection values — every caller swallows — so this is
  *   about the two services not drifting, and about not leaving the exact
  *   construct that was a shipped defect next door alive here.
- * - Every transaction WHOSE COMPLETION IS AWAITED listens for `abort` as well as
- *   `complete` and `error` — which here means the two mutating ones,
- *   {@link putStoredRecord} and the clear inside {@link clearHealthResults}. A
- *   transaction can end with neither of the latter two (a commit-time failure, or
- *   an abort raised while no request is outstanding), and a promise that is never
- *   settled in that case does not merely lose a snapshot: `enqueueWrite` chains
- *   every mutation through one promise, so a single pending op stops ALL later
- *   persistence for the tab's life, and `logout` — which awaits
- *   `clearHealthResults` — never returns.
+ * - {@link putStoredRecord}, whose completion is awaited, listens for `abort` as well
+ *   as `complete` and `error`, for the reason `healthResultsDb` gives: a promise that
+ *   never settles would stop ALL later persistence for the tab's life, since
+ *   `enqueueWrite` chains every change through one promise.
  *
  *   {@link getStoredRecord} attaches nothing to its transaction, and that is not
  *   an omission: it awaits the REQUEST, and the abort algorithm fires `error` at
@@ -44,27 +40,13 @@
  *   the single `get` has already resolved it, and `db.transaction(…)` throwing
  *   synchronously rejects from inside the `new Promise` executor. The same shape,
  *   for the same reason, is `offlineCache`'s three readers.
- * - The database is opened through `offlineCache`'s `openVersionedDatabase`, the
- *   one shared open, so the OPEN always settles as well: an upgrade another tab
- *   on an older bundle is holding up is refused after a grace period, and an open
- *   the engine never answers at all (one queued behind another tab's upgrade) is
- *   given up after `OPEN_RESPONSE_DEADLINE_MS`, rather than either being left
- *   pending, which for this module would wedge the write queue above for the
- *   tab's life. And a saver whose READ is refused writes nothing (see
- *   {@link snapshotToMerge}), since both write the whole record.
+ * - A saver whose READ is refused writes nothing (see {@link snapshotToMerge}), since
+ *   both write the whole record.
  */
 import { cryptoService } from '../crypto/cryptoService';
-import { deriveUserHash, openVersionedDatabase, transactionFailureError } from '../offlineCache';
+import { transactionFailureError } from '../offlineCache';
+import { RESULTS_STORE, enqueueWrite, openDb } from './healthResultsDb';
 
-const DB_NAME_PREFIX = 'hvault-health';
-/**
- * Bumping this runs an upgrade in every tab that opens the database afterwards.
- * Keep whatever that upgrade does FAR inside `OPEN_RESPONSE_DEADLINE_MS`
- * (`services/offlineCache.ts`): a tab whose open is queued behind another tab's
- * upgrade hears nothing until it ends, and gives up once that deadline passes.
- */
-const DB_VERSION = 1;
-const RESULTS_STORE = 'results';
 /** Single-record key: the whole health snapshot lives in one encrypted blob. */
 const RECORD_KEY = 'v1';
 
@@ -119,39 +101,6 @@ function isValidPayload(value: unknown): value is HealthResultsPayload {
   if (!(typeof p.scanCompletedAt === 'number' || p.scanCompletedAt === null)) return false;
   if (typeof p.breachFailedCount !== 'number') return false;
   return true;
-}
-
-/**
- * Serializes ALL mutating operations (both savers + clear) through a single
- * per-tab promise chain, so their read-modify-write against the one health
- * record can never interleave. Without this, a breach save and a strength save
- * that both loaded the pre-update snapshot would have the last-committer clobber
- * the other's contribution; and a logout `clear` could be overtaken by an
- * in-flight save that resurrects the just-cleared snapshot. Queueing clear after
- * any in-flight save closes both windows. Reads (`loadHealthResults`) are NOT
- * queued — a concurrent read just sees the current committed record.
- */
-let writeQueue: Promise<unknown> = Promise.resolve();
-function enqueueWrite(op: () => Promise<void>): Promise<void> {
-  const run = writeQueue.then(op, op);
-  // Keep the chain alive regardless of any op's outcome (ops swallow internally).
-  writeQueue = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
-}
-
-async function openDb(userId: string): Promise<IDBDatabase> {
-  if (typeof indexedDB === 'undefined') {
-    throw new Error('IndexedDB is not available');
-  }
-  const hash = await deriveUserHash(userId);
-  return openVersionedDatabase(`${DB_NAME_PREFIX}-${hash}`, DB_VERSION, (db) => {
-    if (!db.objectStoreNames.contains(RESULTS_STORE)) {
-      db.createObjectStore(RESULTS_STORE, { keyPath: 'key' });
-    }
-  });
 }
 
 function getStoredRecord(db: IDBDatabase): Promise<StoredRecord | undefined> {
@@ -332,31 +281,5 @@ export function saveStrengthScores(
       scanCompletedAt: existing.scanCompletedAt,
       breachFailedCount: existing.breachFailedCount,
     });
-  });
-}
-
-/**
- * Delete this user's health snapshot (called on explicit logout). Queued behind
- * any in-flight save so a persist cannot land after the clear and resurrect a
- * cleared snapshot.
- */
-export function clearHealthResults(userId: string): Promise<void> {
-  return enqueueWrite(async () => {
-    let db: IDBDatabase | undefined;
-    try {
-      db = await openDb(userId);
-      const database = db;
-      await new Promise<void>((resolve, reject) => {
-        const tx = database.transaction(RESULTS_STORE, 'readwrite');
-        tx.objectStore(RESULTS_STORE).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = (event) => reject(transactionFailureError(event, 'IndexedDB clear failed'));
-        tx.onabort = (event) => reject(transactionFailureError(event, 'IndexedDB clear aborted'));
-      });
-    } catch {
-      // Best-effort — a failed clear must never block logout.
-    } finally {
-      db?.close();
-    }
   });
 }

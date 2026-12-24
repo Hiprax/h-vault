@@ -48,6 +48,8 @@ import {
 import type { DocumentMeta, DocumentResponse } from '@hvault/shared';
 import { createHash } from 'node:crypto';
 import { installTestClock } from './clock.js';
+import { accessTokenFor } from './support/accessTokens.js';
+import { MAX_WAIT_MS, realTurn, settleWithBackoff } from './support/realTurns.js';
 
 // ---------------------------------------------------------------------------
 // Mocks: only the two modules that would otherwise reach real browser storage.
@@ -90,6 +92,7 @@ import {
 } from '../src/services/crypto/documentCryptoService.js';
 import { api, clearCsrfToken } from '../src/services/api/client.js';
 import { useAuthStore } from '../src/stores/authStore.js';
+import { advanceSessionEpoch } from '../src/lib/sessionEpoch.js';
 import {
   DOCUMENT_TYPE_LOCKED_MESSAGE,
   DocumentDetailsRefusedError,
@@ -249,6 +252,9 @@ function offline(config: AxiosResponse['config']): Promise<never> {
   );
 }
 
+/** What a refresh answers with, for the account signed in here. */
+const FRESH_TOKEN = accessTokenFor('user-1', 2);
+
 const adapter: AxiosAdapter = (config) => {
   const url = config.url ?? '';
   const method = (config.method ?? 'get').toUpperCase();
@@ -264,7 +270,7 @@ const adapter: AxiosAdapter = (config) => {
   }
   if (url === '/auth/refresh') {
     refreshCount += 1;
-    return Promise.resolve(ok({ success: true, data: { accessToken: 'fresh-token' } }, config));
+    return Promise.resolve(ok({ success: true, data: { accessToken: FRESH_TOKEN } }, config));
   }
   if (url === '/user/profile') {
     if (profileFailsOnce) {
@@ -511,37 +517,6 @@ function isAllZero(bytes: Uint8Array): boolean {
 // Driving the retry backoff
 // ---------------------------------------------------------------------------
 
-/**
- * Yield to the REAL event loop once.
- *
- * `setImmediate` is deliberately not faked by `timers: 'timeouts'`, so this is a
- * turn the WebAssembly instantiation, the Web Crypto calls and `Blob.arrayBuffer()`
- * between two parts can actually make progress on. `vi.advanceTimersByTimeAsync`
- * flushes MICROTASKS between its ticks and nothing more, so advancing ten seconds
- * in one call runs past a `setTimeout` the transfer has not reached yet — the
- * classic shape of a fake-timer test that hangs rather than fails.
- */
-function realTurn(): Promise<void> {
-  return new Promise((resolve) => {
-    setImmediate(resolve);
-  });
-}
-
-/**
- * How long a step may take, in REAL milliseconds.
- *
- * A turn budget is the wrong unit and was measurably wrong here: `setImmediate`
- * costs microseconds, so five hundred turns can elapse in a few milliseconds while
- * the first `hash-wasm` instantiation is still compiling — a step that is making
- * perfectly good progress then "times out". Wall time is what these waits are
- * actually bounded by. `Date` is never faked in this file (`timers: 'timeouts'`
- * fakes `setTimeout` alone), so this reads a real clock.
- *
- * It exists to make a STUCK transfer fail loudly, naming what it was waiting for,
- * rather than hang until the runner's own timeout, which reports nothing.
- */
-const MAX_WAIT_MS = 10_000;
-
 /** Real turns until `condition` holds, or a failure that says what it was waiting for. */
 async function until(condition: () => boolean, what: string): Promise<void> {
   const deadline = Date.now() + MAX_WAIT_MS;
@@ -577,34 +552,6 @@ function untilWaiting(id: string, reason?: string): Promise<void> {
     },
     `the upload to be waiting${reason === undefined ? '' : ` (${reason})`}`,
   );
-}
-
-/**
- * Settles a transfer that sleeps on the 1s/2s/4s backoff.
- *
- * Alternates a real turn (so the awaited crypto and file reads progress) with a
- * one-second advance of the faked `setTimeout` (so the next retry becomes due),
- * which is the only ordering that works when a promise chain contains both.
- */
-async function settleWithBackoff<T>(promise: Promise<T>): Promise<T> {
-  let settled = false;
-  const tracked = promise.finally(() => {
-    settled = true;
-  });
-  // Keeps a rejection from being reported as unhandled while we pump; the caller
-  // still receives it by awaiting the returned promise.
-  const guarded = tracked.catch(() => undefined);
-  const deadline = Date.now() + MAX_WAIT_MS;
-  while (!settled && Date.now() < deadline) {
-    // SEVERAL real turns per advance, not one: the chain between two parts needs a
-    // turn each for the WebAssembly instantiation, the crypto and the file read,
-    // and one turn per faked second starves it.
-    for (let turn = 0; turn < 10 && !settled; turn += 1) await realTurn();
-    if (!settled) await vi.advanceTimersByTimeAsync(1_000);
-  }
-  if (!settled) throw new Error('The transfer never settled within the pump budget');
-  await guarded;
-  return tracked;
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +652,34 @@ function requestsFor(method: string, fragment: string): RecordedRequest[] {
 /** The part uploads seen, in order. */
 function partRequests(): RecordedRequest[] {
   return requests.filter((r) => r.method === 'PUT' && r.url.includes('/parts/'));
+}
+
+/** A key wrap: the only 32 bytes these tests ever seal. */
+const isKeyWrap = (plaintext: BufferSource): boolean => plaintext.byteLength === 32;
+
+/**
+ * Hold the `nth` seal that `matches`, with the real Web Crypto still doing it: what a
+ * lock or a Stop meets when it lands between a request being prepared and being sent.
+ */
+function holdSeal(
+  matches: (plaintext: BufferSource) => boolean,
+  nth = 1,
+): { reached: () => boolean; release: () => void } {
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let seen = 0;
+  const subtle = globalThis.crypto.subtle;
+  const realEncrypt = subtle.encrypt.bind(subtle) as typeof subtle.encrypt;
+  vi.spyOn(subtle, 'encrypt').mockImplementation(async (algorithm, key, data) => {
+    if (matches(data as BufferSource)) {
+      seen += 1;
+      if (seen === nth) await gate;
+    }
+    return realEncrypt(algorithm, key, data);
+  });
+  return { reached: () => seen >= nth, release };
 }
 
 beforeEach(async () => {
@@ -1267,7 +1242,7 @@ describe('documentsStore — uploading', () => {
     expect(partRequests()).toHaveLength(2);
     expect(partRequests()[0]?.url).toBe(partRequests()[1]?.url);
     // And the replay carried the new token, which is what made it succeed.
-    expect(partRequests()[1]?.headers.Authorization).toBe('Bearer fresh-token');
+    expect(partRequests()[1]?.headers.Authorization).toBe(`Bearer ${FRESH_TOKEN}`);
   });
 
   it('retries a 5xx part with the 1s/2s/4s backoff and succeeds', async () => {
@@ -1934,6 +1909,127 @@ describe('documentsStore — uploading', () => {
     // No byte was ever sealed, and the server was told to release the transfer.
     expect(partRequests()).toHaveLength(0);
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+  });
+
+  it.each([
+    // Whoever is signed in now has no such transfer to release; the server drops it.
+    ['sends nothing under the next session about one opened for the last', true, 0],
+    // The sign-out is still waiting for the server, and the account still signed in here:
+    // left alone, the transfer would take up one of its few upload slots for a day.
+    ['releases one that was still being opened when its owner asked to sign out', false, 1],
+  ])('%s', async (_name, someoneElse, releases) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let initRequested = false;
+    api.defaults.adapter = async (config) => {
+      if (config.url === '/documents/uploads' && config.method?.toUpperCase() === 'POST') {
+        initRequested = true;
+        await gate;
+      }
+      return adapter(config);
+    };
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(() => initRequested, 'the init request');
+
+    useDocumentsStore.getState().clearStore();
+    advanceSessionEpoch();
+    if (someoneElse) {
+      useAuthStore.setState({ user: { userId: 'someone-else', email: 'else@example.com' } });
+    }
+    release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+    await realTurn();
+
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(releases);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('is cancelled, not failed, when its opening is refused after the session ended', async () => {
+    // The refusal belongs to a session that is over, so nobody is shown a failure for it.
+    const before = captured32.length;
+    let releaseInit: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    let initRequested = false;
+    api.defaults.adapter = async (config) => {
+      if (config.url === '/documents/uploads' && config.method?.toUpperCase() === 'POST') {
+        initRequested = true;
+        await gate;
+        return offline(config);
+      }
+      return adapter(config);
+    };
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(() => initRequested, 'the init request');
+
+    useDocumentsStore.getState().clearStore();
+    releaseInit();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('opens no upload when a lock lands while its first key is being wrapped', async () => {
+    await primeCommittedRow();
+    const before = captured32.length;
+    const wrap = holdSeal(isKeyWrap);
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(wrap.reached, 'the first key wrap');
+
+    // Sent now, the request would leave under whatever session comes next, and would
+    // open a transfer there that nobody asked for.
+    useDocumentsStore.getState().clearStore();
+    wrap.release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(requestsFor('POST', '/documents/uploads')).toHaveLength(0);
+    // Nothing was opened on the server, so there is nothing to tell it to release.
+    expect(requestsFor('DELETE', '/documents/uploads')).toHaveLength(0);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
+  });
+
+  it.each([
+    ['the upload is stopped', () => useDocumentsStore.getState().cancelUpload(ID_A)],
+    ['the vault locks', () => useDocumentsStore.getState().clearStore()],
+  ])('commits nothing when %s while the final key is being wrapped', async (_what, end) => {
+    await primeCommittedRow();
+    const before = captured32.length;
+    // The first wrap opens the upload; the second is the one the completion carries.
+    const wrap = holdSeal(isKeyWrap, 2);
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    await until(wrap.reached, 'the completion key wrap');
+    expect(partRequests()).toHaveLength(1);
+
+    end();
+    wrap.release();
+    await expect(pending).rejects.toBeInstanceOf(UploadCancelledError);
+
+    expect(completeBodies).toHaveLength(0);
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+    expect(useDocumentsStore.getState().documents).toEqual([]);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
   });
 
   it('starts nothing when a lock lands while the recovery engine is being loaded', async () => {
@@ -3581,6 +3677,36 @@ describe('documentsStore — a transfer that loses its connection', () => {
     for (let turn = 0; turn < 10; turn += 1) await realTurn();
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(2);
   });
+
+  it('does not repeat an unanswered abort once another session has begun', async () => {
+    // The retry waits for the network, which can be longer than the session lasts, and a
+    // request carries whatever token the store holds when it leaves.
+    installTestClock({ timers: 'timeouts' });
+    await primeCommittedRow();
+    partOutcomes = [-1];
+    abortFails = 'offline';
+    const pending = useDocumentsStore.getState().startUpload({
+      source: source(),
+      name: 'a.txt',
+      mime: 'text/plain',
+    });
+    const guarded = pending.catch(() => undefined);
+    await untilWaiting(ID_A);
+    useDocumentsStore.getState().cancelUpload(ID_A);
+    await guarded;
+    await until(
+      () => requestsFor('DELETE', `/documents/uploads/${ID_A}`).length === 1,
+      'the abort',
+    );
+    for (let turn = 0; turn < 10; turn += 1) await realTurn();
+
+    advanceSessionEpoch();
+    abortFails = false;
+    setOnline(true);
+    for (let turn = 0; turn < 10; turn += 1) await realTurn();
+
+    expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+  });
 });
 
 // ===========================================================================
@@ -4144,6 +4270,41 @@ describe('documentsStore — writes on a committed document', () => {
     // No request, no throw: cancelling twice, or cancelling after a lock already
     // ended the session, has to be a no-op rather than an error the UI must catch.
     expect(requestsFor('DELETE', `/documents/uploads/${ID_B}`)).toHaveLength(0);
+  });
+
+  it('sends no edited details when a lock lands while they are being sealed', async () => {
+    committedRow = useDocumentsStore.getState().documents[0]?._raw as DocumentResponse;
+    const seal = holdSeal(() => true);
+    const pending = useDocumentsStore.getState().updateDocumentMeta(ID_A, { name: 'new.txt' });
+    await until(seal.reached, 'the metadata seal');
+
+    useDocumentsStore.getState().clearStore();
+    seal.release();
+
+    await expect(pending).rejects.toMatchObject({ name: 'SessionOwnershipError', kind: 'stale' });
+    expect(requestsFor('PUT', `/documents/${ID_A}`)).toHaveLength(0);
+    expect(useDocumentsStore.getState().documents).toEqual([]);
+  });
+
+  it('still sends edited details when this tab replaces the vault key while they are sealed', async () => {
+    // The details are sealed under the document's own key, which a rotation only
+    // re-wraps, so they stay readable and dropping them would lose the edit.
+    committedRow = {
+      ...(useDocumentsStore.getState().documents[0]?._raw as DocumentResponse),
+      updatedAt: '2026-02-02T00:00:00.000Z',
+    };
+    const seal = holdSeal(() => true);
+    const pending = useDocumentsStore.getState().updateDocumentMeta(ID_A, { name: 'new.txt' });
+    await until(seal.reached, 'the metadata seal');
+
+    useAuthStore.setState({
+      vaultKey: await cryptoService.importVaultKey(cryptoService.generateVaultKey()),
+    });
+    seal.release();
+    await pending;
+
+    expect(requestsFor('PUT', `/documents/${ID_A}`)).toHaveLength(1);
+    expect(useDocumentsStore.getState().documents[0]?.updatedAt).toBe('2026-02-02T00:00:00.000Z');
   });
 
   it('does not repopulate the store with a write that resolves after a teardown', async () => {

@@ -274,9 +274,29 @@ export async function withPortRetry<T>(create: (port: number) => Promise<T>): Pr
   );
 }
 
+/**
+ * The journal every mongod of this suite gets: one 8 MB file and no spare.
+ *
+ * MongoDB's default is a 100 MB file plus a 100 MB preallocated spare, reserved in
+ * full at startup: 201 MB for an empty database. With one mongod per worker that was
+ * 9.5 GB on a 48-CPU host, in an `os.tmpdir()` that is often a memory disk shared
+ * with everything else on the machine, and the suite then failed at an index build
+ * (MongoDB refuses one below 500 MB free) for a reason no test names.
+ *
+ * Only the reservation changes. The journal stays on, a write acknowledged with
+ * `j: true` survives a killed mongod, and a record larger than the file (a 16 MB
+ * document, a 60 MB transaction) still commits: measured on mongod 8.2.6.
+ */
+const TEST_JOURNAL_ARGS: readonly string[] = [
+  '--wiredTigerEngineConfigString',
+  'log=(file_max=8MB,prealloc=false)',
+];
+
 /** The standalone mongod every test file gets by default. */
 export async function createStandaloneMongo(): Promise<MongoMemoryServer> {
-  return withPortRetry((port) => MongoMemoryServer.create({ instance: { port } }));
+  return withPortRetry((port) =>
+    MongoMemoryServer.create({ instance: { port, args: [...TEST_JOURNAL_ARGS] } }),
+  );
 }
 
 /**
@@ -294,7 +314,7 @@ async function createReplicaSet(): Promise<MongoMemoryReplSet> {
     withPortRetry((port) =>
       MongoMemoryReplSet.create({
         replSet: { count: 1, storageEngine: 'wiredTiger' },
-        instanceOpts: [{ port }],
+        instanceOpts: [{ port, args: [...TEST_JOURNAL_ARGS] }],
       }),
     ),
   );

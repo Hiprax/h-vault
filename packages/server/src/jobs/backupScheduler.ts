@@ -13,6 +13,13 @@ import { estimateItemJsonSize, estimateFolderJsonSize } from '../utils/sizeEstim
 import { EXPORTED_ROW_PROJECTION, ROW_CURSOR_BATCH_SIZE, forEachRow } from '../utils/jsonStream.js';
 import { collectDocumentSummary, type DocumentSummary } from '../utils/documentSummary.js';
 import { acquireWithin, heavyResponseSemaphore } from '../utils/heavyResponseBudget.js';
+import {
+  BackupKeyStateError,
+  assertBackupKeyStateUnchanged,
+  captureBackupKeyState,
+  type BackupFileKeys,
+} from '../utils/backupKeyState.js';
+import { vaultKeyVersionOf } from '../utils/controllerHelpers.js';
 import { claimOutboundMail } from '../utils/outboundMailBudget.js';
 import {
   confirmedRecipientsFor,
@@ -26,25 +33,13 @@ import type { IBackupRecipientDoc } from '../models/User.js';
 
 const logger = createModuleLogger('jobs/backup');
 
-interface BackupPayload {
+interface BackupPayload extends BackupFileKeys {
   version: string;
   formatVersion: number;
   timestamp: string;
   encryptionVersion: number;
   items: unknown[];
   folders: unknown[];
-  encryptedVaultKey: string;
-  vaultKeyIv: string;
-  vaultKeyTag: string;
-  backupEncryption: {
-    encryptedBWK: string | undefined;
-    bwkIv: string | undefined;
-    bwkTag: string | undefined;
-    bwkSalt: string | undefined;
-    bwkEncryptedVaultKey: string | undefined;
-    bwkVaultKeyIv: string | undefined;
-    bwkVaultKeyTag: string | undefined;
-  };
   itemCount: number;
   /**
    * The documents this backup does NOT contain — see `utils/documentSummary.ts`.
@@ -55,12 +50,6 @@ interface BackupPayload {
   documentSummary: DocumentSummary;
 }
 
-/**
- * How long one account's scheduled backup waits for a heavy-response slot before it
- * is recorded as failed and the run moves on (5 minutes). Bounded so a burst of
- * downloads cannot stall the whole run past its 30-minute lock. A plain object so a
- * test can shorten it; nothing in production writes to it.
- */
 /** Thrown out of a size walk the moment the estimate passes the limit, to stop it. */
 class BackupTooLargeError extends Error {
   constructor() {
@@ -69,6 +58,12 @@ class BackupTooLargeError extends Error {
   }
 }
 
+/**
+ * How long one account's scheduled backup waits for a heavy-response slot before it
+ * is recorded as failed and the run moves on (5 minutes). Bounded so a burst of
+ * downloads cannot stall the whole run past its 30-minute lock. A plain object so a
+ * test can shorten it; nothing in production writes to it.
+ */
 export const SCHEDULED_BACKUP_SLOT_POLICY = { waitMs: 5 * 60 * 1000 };
 
 type ScheduledUser = Parameters<typeof buildAndMailBackup>[0];
@@ -86,22 +81,18 @@ async function processUserBackup(user: ScheduledUser): Promise<void> {
   if (confirmedRecipientsFor(user).length === 0) {
     const userId = String(user._id);
     logger.info(`Backup for user ${userId} not sent: no recipient has confirmed`);
-    await recordUndeliverable(userId, 'no_confirmed_recipient').catch((err: unknown) => {
-      logger.error(`Could not record the undeliverable backup of user ${userId}: ${String(err)}`);
-    });
+    await recordUndeliverableOrLog(userId, 'no_confirmed_recipient');
     return;
   }
   const release = await acquireWithin(heavyResponseSemaphore, SCHEDULED_BACKUP_SLOT_POLICY.waitMs);
   if (release === null) {
     const userId = String(user._id);
     logger.warn(`Backup for user ${userId} skipped: no heavy-response slot became free in time`);
-    await BackupLog.create({
+    await recordFailedRun(
       userId,
-      status: 'failed',
-      errorMessage: 'The server was busy with other backups; it will retry at the next schedule',
-      sentTo: [],
-      timestamp: new Date(),
-    }).catch((_e: unknown) => {
+      'The server was busy with other backups; it will retry at the next schedule',
+      [],
+    ).catch((_e: unknown) => {
       /* best effort */
     });
     return;
@@ -131,26 +122,37 @@ function recordUndeliverable(userId: string, reason: UndeliverableReason): Promi
   );
 }
 
+/** {@link recordUndeliverable} where nothing further up could report its failure. */
+async function recordUndeliverableOrLog(
+  userId: string,
+  reason: UndeliverableReason,
+): Promise<void> {
+  await recordUndeliverable(userId, reason).catch((err: unknown) => {
+    logger.error(`Could not record the undeliverable backup of user ${userId}: ${String(err)}`);
+  });
+}
+
+/**
+ * The failed history row of a run that ended before its keys were checked a last time,
+ * unless the account's erasure has begun since the run read it: the row names the
+ * recipients and would outlive the account.
+ */
+async function recordFailedRun(
+  userId: string,
+  errorMessage: string,
+  sentTo: string[],
+): Promise<void> {
+  if ((await User.exists({ _id: userId, deletionPending: { $ne: true } })) === null) return;
+  await BackupLog.create({ userId, status: 'failed', errorMessage, sentTo, timestamp: new Date() });
+}
+
 async function buildAndMailBackup(user: {
   _id: unknown;
   email: string;
   emailVerified?: boolean;
-  encryptedVaultKey: string;
-  vaultKeyIv: string;
-  vaultKeyTag: string;
-  settings: {
-    backup: {
-      enabled: boolean;
-      backupRecipients?: IBackupRecipientDoc[];
-      encryptedBWK?: string;
-      bwkIv?: string;
-      bwkTag?: string;
-      bwkSalt?: string;
-      bwkEncryptedVaultKey?: string;
-      bwkVaultKeyIv?: string;
-      bwkVaultKeyTag?: string;
-    };
-  };
+  /** The generation the run read; the key material itself is NOT taken from here. */
+  vaultKeyVersion?: number;
+  settings: { backup: { enabled: boolean; backupRecipients?: IBackupRecipientDoc[] } };
 }): Promise<void> {
   const userId = String(user._id);
   // The ONE recipient rule the manual trigger uses too: confirmed entries only, the
@@ -159,6 +161,15 @@ async function buildAndMailBackup(user: {
   let emails = confirmedRecipientsFor(user);
 
   try {
+    // The keys the file bundles, read now that the slot is held (the account was read
+    // when the run started). A key rotated in between ends this run: the owner is
+    // told, rather than mailed a file the rotation's own re-wrap has not reached yet.
+    // A password change re-wraps the same key and stops nothing.
+    const state = await captureBackupKeyState(userId);
+    if (state.vaultKeyVersion !== vaultKeyVersionOf(user)) {
+      throw new BackupKeyStateError('keys_changed');
+    }
+
     const maxSizeBytes = config.BACKUP_MAX_SIZE_MB * 1024 * 1024;
     const items: unknown[] = [];
     const folders: unknown[] = [];
@@ -178,6 +189,7 @@ async function buildAndMailBackup(user: {
     try {
       await forEachRow(
         Folder.find({ userId })
+          .read('primary')
           .select(EXPORTED_ROW_PROJECTION)
           .batchSize(ROW_CURSOR_BATCH_SIZE)
           .lean()
@@ -191,6 +203,7 @@ async function buildAndMailBackup(user: {
       walking = 'item';
       await forEachRow(
         VaultItem.find({ userId, deletedAt: { $exists: false } })
+          .read('primary')
           .select(EXPORTED_ROW_PROJECTION)
           .batchSize(ROW_CURSOR_BATCH_SIZE)
           .lean()
@@ -204,13 +217,7 @@ async function buildAndMailBackup(user: {
     } catch (error: unknown) {
       if (!(error instanceof BackupTooLargeError)) throw error;
       logger.warn(`Backup for user ${userId} exceeds max size during ${walking} streaming`);
-      await BackupLog.create({
-        userId,
-        status: 'failed',
-        errorMessage: 'Backup file exceeds maximum size limit',
-        sentTo: emails,
-        timestamp: new Date(),
-      });
+      await recordFailedRun(userId, 'Backup file exceeds maximum size limit', emails);
       return;
     }
 
@@ -221,26 +228,20 @@ async function buildAndMailBackup(user: {
       encryptionVersion: 1,
       items,
       folders,
-      // Include encrypted vault key for cross-account restore re-encryption
-      encryptedVaultKey: user.encryptedVaultKey,
-      vaultKeyIv: user.vaultKeyIv,
-      vaultKeyTag: user.vaultKeyTag,
-      // Include backup encryption metadata for self-contained cross-account restore
-      backupEncryption: {
-        encryptedBWK: user.settings.backup.encryptedBWK,
-        bwkIv: user.settings.backup.bwkIv,
-        bwkTag: user.settings.backup.bwkTag,
-        bwkSalt: user.settings.backup.bwkSalt,
-        bwkEncryptedVaultKey: user.settings.backup.bwkEncryptedVaultKey,
-        bwkVaultKeyIv: user.settings.backup.bwkVaultKeyIv,
-        bwkVaultKeyTag: user.settings.backup.bwkVaultKeyTag,
-      },
+      // The wrapped vault key and the backup-key metadata, for a self-contained
+      // cross-account restore: only ever from the capture above.
+      ...state.keys,
       itemCount: items.length,
       documentSummary: await collectDocumentSummary(userId),
     };
 
     const backupJson = JSON.stringify(backupData);
     const backupBuffer = Buffer.from(backupJson, 'utf-8');
+
+    // Every row has been read: the keys beside them must still be the account's. An
+    // erasure that began meanwhile is refused here too, so nothing is mailed or
+    // recorded for it.
+    await assertBackupKeyStateUnchanged(state);
 
     if (backupBuffer.length > maxSizeBytes) {
       logger.warn(
@@ -268,13 +269,6 @@ async function buildAndMailBackup(user: {
       content: backupBuffer,
       contentType: 'application/octet-stream',
     };
-
-    // Re-checked at the last moment: an erasure that began while this backup
-    // was being assembled wins, and nothing is mailed or logged for it.
-    if ((await User.exists({ _id: userId, deletionPending: { $ne: true } })) === null) {
-      logger.info(`Backup for user ${userId} skipped: the account is being erased`);
-      return;
-    }
 
     // Who may receive it NOW, read fresh from the primary: the account was read at
     // the start of the run and the slot may have been waited for, and a recovery
@@ -363,16 +357,15 @@ async function buildAndMailBackup(user: {
       `Backup sent for user ${userId} (${String(items.length)} items, ${String(emailsSentCount)}/${String(emails.length)} emails)`,
     );
   } catch (error: unknown) {
+    if (error instanceof BackupKeyStateError) {
+      logger.warn(`Backup for user ${userId} not made: ${error.reason}`);
+      if (error.reason !== 'account_gone') await recordUndeliverableOrLog(userId, error.reason);
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Unknown error';
     logger.error(`Backup failed for user ${userId}: ${message}`);
 
-    await BackupLog.create({
-      userId,
-      status: 'failed',
-      errorMessage: 'Backup processing failed',
-      sentTo: emails,
-      timestamp: new Date(),
-    }).catch((_e: unknown) => {
+    await recordFailedRun(userId, 'Backup processing failed', emails).catch((_e: unknown) => {
       /* best effort */
     });
 

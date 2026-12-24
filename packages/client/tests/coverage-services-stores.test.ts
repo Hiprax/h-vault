@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { createElement } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import 'fake-indexeddb/auto';
@@ -760,6 +761,8 @@ vi.mock('../src/pages/ConfirmRecipientPage', () => pageStub('confirm-recipient')
 vi.mock('../src/pages/NotFoundPage', () => pageStub('not-found'));
 
 import type { DocumentUploadProgress } from '../src/stores/documentsStore';
+
+loadBeforeTests(() => import('../src/App'));
 
 async function renderAppAt(path: string): Promise<void> {
   window.history.pushState({}, '', path);

@@ -193,7 +193,47 @@ describe('mongoHarness — the retry policy', () => {
   });
 });
 
+/** What the connected mongod itself reports about its journal, read from the server. */
+async function journalStatus() {
+  const { db } = mongoose.connection;
+  if (!db) throw new Error('mongoose is not connected');
+  const { wiredTiger } = (await db.admin().serverStatus()) as {
+    wiredTiger: { log: Record<string, number> };
+  };
+  return {
+    fileBytes: wiredTiger.log['maximum log file size'],
+    spareFiles: wiredTiger.log['number of pre-allocated log files to create'],
+    bytesWritten: wiredTiger.log['log bytes written'] ?? Number.NaN,
+    syncs: wiredTiger.log['log sync operations'] ?? Number.NaN,
+  };
+}
+
+/** The journal before and after one write that is acknowledged only once it is in there. */
+async function journalAcrossOneWrite() {
+  const before = await journalStatus();
+  await mongoose.connection
+    .collection('harness_journal')
+    .insertOne({ written: true }, { writeConcern: { w: 1, j: true } });
+  return { before, after: await journalStatus() };
+}
+
+/**
+ * The size is a literal and not the harness's own setting: the journal is reserved
+ * in full when a mongod starts, so with one mongod per worker MongoDB's default (a
+ * 100 MB file and a 100 MB spare) is gigabytes of a temporary directory that is
+ * often a small memory disk, and the suite then dies at an index build.
+ */
+const JOURNAL_FILE_BYTES = 8 * 1024 * 1024;
+
 describe('mongoHarness — the standalone connection contract', () => {
+  it('reserves one 8 MB journal file per standalone server, and still journals every write', async () => {
+    expect(supportsTransactions(mongoose.connection)).toBe(false);
+    const { before, after } = await journalAcrossOneWrite();
+    expect(before).toMatchObject({ fileBytes: JOURNAL_FILE_BYTES, spareFiles: 0 });
+    expect(after.bytesWritten).toBeGreaterThan(before.bytesWritten);
+    expect(after.syncs).toBeGreaterThan(before.syncs);
+  });
+
   it('knows the URI setup.ts is holding, so a borrowed connection can be returned', () => {
     const uri = getStandaloneUri();
     expect(uri).toMatch(/^mongodb:\/\//);
@@ -236,5 +276,13 @@ describe('mongoHarness — a borrowed connection is handed back', () => {
     // connection that never moved.
     expect(supportsTransactions(mongoose.connection)).toBe(true);
     expect(mongoose.connection.readyState).toBe(1);
+  });
+
+  it('reserves one 8 MB journal file per replica set too, and still journals every write', async () => {
+    expect(supportsTransactions(mongoose.connection)).toBe(true);
+    const { before, after } = await journalAcrossOneWrite();
+    expect(before).toMatchObject({ fileBytes: JOURNAL_FILE_BYTES, spareFiles: 0 });
+    expect(after.bytesWritten).toBeGreaterThan(before.bytesWritten);
+    expect(after.syncs).toBeGreaterThan(before.syncs);
   });
 });

@@ -238,15 +238,19 @@ export function completeDocumentUploadApi(
  * must not be delayed by a stalled connection. A per-call timeout is used
  * deliberately instead of a global Axios timeout, which would abort the
  * legitimately-long part and rotation requests.
+ *
+ * `sessionEpoch` binds a request made later than it was decided to the session it was
+ * decided in (`lib/sessionEpoch.ts`).
  */
 export function abortDocumentUploadApi(
   id: string,
   timeoutMs?: number,
+  sessionEpoch?: number,
 ): Promise<AxiosResponse<ApiResponse<null>>> {
-  return api.delete(
-    `/documents/uploads/${id}`,
-    timeoutMs !== undefined ? { timeout: timeoutMs } : {},
-  );
+  return api.delete(`/documents/uploads/${id}`, {
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
+    ...(sessionEpoch !== undefined ? { _hvEpoch: sessionEpoch } : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------

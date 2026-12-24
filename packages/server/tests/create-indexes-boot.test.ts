@@ -23,14 +23,14 @@
  * is narrower, the application's is not weakened.
  */
 import { describe, it, expect, afterAll } from 'vitest';
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
-import { REPO_ROOT, createTestTempDir } from './tempDir.js';
 import { getStandaloneUri } from './mongoHarness.js';
+import { childBaseEnv, stageServer } from './support/stagedServer.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -46,26 +46,6 @@ interface RunResult {
   output: string;
 }
 
-/** A temporary repository root holding a copy of the server's sources and scripts. */
-function stageServer(): string {
-  const root = createTestTempDir('hv-index-boot-');
-  const server = path.join(root, 'packages', 'server');
-  mkdirSync(server, { recursive: true });
-  for (const dir of ['src', 'scripts']) {
-    cpSync(path.join(REPO_ROOT, 'packages', 'server', dir), path.join(server, dir), {
-      recursive: true,
-    });
-  }
-  symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(root, 'node_modules'), 'junction');
-  writeFileSync(
-    path.join(server, 'package.json'),
-    `${JSON.stringify({ name: '@hvault/server-index-boot', private: true, type: 'module' })}\n`,
-  );
-  // An empty root .env: the configuration must find nothing there.
-  writeFileSync(path.join(root, '.env'), '');
-  return server;
-}
-
 async function run(cwd: string, args: string[], env: Record<string, string>): Promise<RunResult> {
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, ['--import', 'tsx', ...args], {
@@ -73,7 +53,7 @@ async function run(cwd: string, args: string[], env: Record<string, string>): Pr
       timeout: RUN_DEADLINE_MS,
       // Nothing inherited: the worker's environment carries every secret
       // `vitest.config.ts` pins, which is exactly what must be absent here.
-      env: { PATH: process.env['PATH'] ?? '', HOME: cwd, TZ: 'UTC', LANG: 'C.UTF-8', ...env },
+      env: { ...childBaseEnv(cwd), ...env },
       maxBuffer: 8 * 1024 * 1024,
     });
     return { exitCode: 0, output: `${stdout}${stderr}` };
@@ -121,7 +101,7 @@ afterAll(async () => {
 
 describe('F-20: create-indexes with only the index configuration', () => {
   it('builds every index, each TTL index at the retention it was given', async () => {
-    const staged = stageServer();
+    const staged = stageServer('hv-index-boot-');
     const result = await run(staged, ['scripts/create-indexes.ts'], indexOnlyEnv());
 
     expect(result.output).not.toMatch(/\[FAIL\]|Fatal error|Invalid environment configuration/);
@@ -140,6 +120,11 @@ describe('F-20: create-indexes with only the index configuration', () => {
     expect(ttl(await indexesOf('pwned_range_cache'), 'fetchedAt')).toBe(
       RETENTION.breach * 4 * DAY_S,
     );
+    // The proof of a cancelled upload goes at its own deadline, and an erasure finds
+    // an account's by owner.
+    const aborts = await indexesOf('document_upload_aborts');
+    expect(ttl(aborts, 'expiresAt')).toBe(0);
+    expect(aborts.map((index) => index.key)).toContainEqual({ userId: 1 });
     // Not only the TTL indexes: the unique index that refuses a second account.
     expect(
       (await indexesOf('users')).some((index) => index.key['email'] === 1 && index.unique),
@@ -147,7 +132,7 @@ describe('F-20: create-indexes with only the index configuration', () => {
   });
 
   it('still leaves the application configuration refusing to load without its secrets', async () => {
-    const staged = stageServer();
+    const staged = stageServer('hv-index-boot-');
     writeFileSync(
       path.join(staged, 'load-app-config.mts'),
       "await import('./src/config/index.js');\nprocess.stdout.write('APP_CONFIG_LOADED\\n');\n",
@@ -167,7 +152,7 @@ describe('F-20: create-indexes with only the index configuration', () => {
   });
 
   it('refuses an index configuration it cannot use, naming the key', async () => {
-    const staged = stageServer();
+    const staged = stageServer('hv-index-boot-');
     const result = await run(staged, ['scripts/create-indexes.ts'], {
       ...indexOnlyEnv(),
       AUDIT_LOG_RETENTION_DAYS: '0',

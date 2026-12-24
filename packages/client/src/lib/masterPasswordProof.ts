@@ -1,3 +1,4 @@
+import type { IUserProfile } from '@hvault/shared';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { holdsAccountVaultKey, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
 
@@ -47,5 +48,34 @@ export async function proveMasterPasswordForHeldKey(
   } finally {
     cryptoService.clearKey(authKey);
     await cryptoService.clearCryptoKey(masterEncryptionKey);
+  }
+}
+
+/**
+ * Whether `heldKey` is still the account's vault key, opened with `mek` from `account`
+ * as it was just read: `current`, `replaced` by another key, or `unopened`, when `mek`
+ * does not open the account's wrapper at all.
+ *
+ * Asked before a request that stores a wrapper, for what the server cannot see: a
+ * password reset replaces the vault key, and a password change the master key, and
+ * neither moves the version the request names. `rotated` is the case the server does
+ * see: a rotation moved the version, and the request is refused by number.
+ */
+export async function judgeHeldKey(
+  heldKey: CryptoKey,
+  heldVersion: number,
+  account: IUserProfile,
+  mek: CryptoKey,
+): Promise<'current' | 'replaced' | 'unopened' | 'rotated'> {
+  if ((account.vaultKeyVersion ?? 0) !== heldVersion) return 'rotated';
+  const wrapper = {
+    encrypted: account.encryptedVaultKey,
+    iv: account.vaultKeyIv,
+    tag: account.vaultKeyTag,
+  };
+  try {
+    return (await holdsAccountVaultKey(heldKey, wrapper, mek)) ? 'current' : 'replaced';
+  } catch {
+    return 'unopened';
   }
 }

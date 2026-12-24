@@ -17,6 +17,7 @@ import {
 import { offlineCache, offlineCacheErrorType } from '../services/offlineCache.js';
 import { clearScoreCache } from '../services/health/strengthCache.js';
 import { logger } from '../lib/logger.js';
+import { SessionOwnershipError } from '../lib/sessionOwnership.js';
 import { isRateLimited, retryAfterSeconds } from '../services/auth/sessionFailure.js';
 import { useAuthStore } from './authStore.js';
 import { noteStaleVaultKey, useUIStore } from './uiStore.js';
@@ -292,10 +293,9 @@ const inFlightDeletedItemIds = new Set<string>();
 const inFlightDeletedTrashIds = new Set<string>();
 
 /**
- * Edits made while an item walk is in flight, for the rows it has not reloaded yet:
- * a write applied to the list in memory only reaches a row the walk already put
- * back, so if the walk then FAILS and the previous list is carried over (see
- * {@link mergeAfterFailedWalk}), these replay the edits onto the rows they missed.
+ * Edits made while an item walk is in flight: a write applied to the list in memory
+ * only reaches a row the walk already put back, so these replay the edits onto the
+ * rows that arrive later with their old values (see {@link withWalkChanges}).
  * Composed per row in the order they landed; cleared with the delete tracker.
  */
 const inFlightItemPatches = new Map<string, (item: DecryptedVaultItem) => DecryptedVaultItem>();
@@ -310,7 +310,7 @@ const inFlightFolderEffects = new Map<
   { action: 'delete' } | { action: 'move'; parentId: string | undefined }
 >();
 
-/** Records an edit of row `id` for {@link mergeAfterFailedWalk}, while a walk is in flight. */
+/** Records an edit of row `id` for {@link withWalkChanges}, while a walk is in flight. */
 function recordItemPatch(
   id: string,
   patch: (item: DecryptedVaultItem) => DecryptedVaultItem,
@@ -318,6 +318,26 @@ function recordItemPatch(
   if (fetchItemsInFlight === null) return;
   const earlier = inFlightItemPatches.get(id);
   inFlightItemPatches.set(id, earlier ? (item) => patch(earlier(item)) : patch);
+}
+
+/**
+ * `row`, read before some of the changes made during the walk in flight, as it stands
+ * after them; empty when one of them took it out of the list. Used for every row that
+ * enters the list late: a page the server read before a change landed, the offline copy,
+ * and the rows carried over by {@link mergeAfterFailedWalk}.
+ *
+ * A row at least as recent as the edit was read after it and already includes it, and
+ * another device's change as well if there was one, so it stays as read. The edit is
+ * applied before the folder's fate, because it can have moved the row out of that
+ * folder, or into it.
+ */
+function withWalkChanges(row: DecryptedVaultItem): DecryptedVaultItem[] {
+  if (inFlightDeletedItemIds.has(row.id)) return [];
+  const edited = inFlightItemPatches.get(row.id)?.(row) ?? row;
+  const latest = edited.updatedAt <= row.updatedAt ? row : edited;
+  const folderEffect = inFlightFolderEffects.get(latest.folderId ?? '');
+  if (!folderEffect) return [latest];
+  return folderEffect.action === 'move' ? [{ ...latest, folderId: folderEffect.parentId }] : [];
 }
 
 /**
@@ -334,18 +354,7 @@ function mergeAfterFailedWalk(
   previous: DecryptedVaultItem[],
 ): DecryptedVaultItem[] {
   const present = new Set(current.map((item) => item.id));
-  const carried: DecryptedVaultItem[] = [];
-  for (const row of previous) {
-    if (present.has(row.id) || inFlightDeletedItemIds.has(row.id)) continue;
-    const folderEffect =
-      row.folderId === undefined ? undefined : inFlightFolderEffects.get(row.folderId);
-    if (folderEffect?.action === 'delete') continue;
-    const placed =
-      folderEffect?.action === 'move' ? { ...row, folderId: folderEffect.parentId } : row;
-    const patch = inFlightItemPatches.get(row.id);
-    carried.push(patch ? patch(placed) : placed);
-  }
-  return [...current, ...carried];
+  return [...current, ...previous.filter((row) => !present.has(row.id)).flatMap(withWalkChanges)];
 }
 
 /**
@@ -745,6 +754,19 @@ function vaultKeyGeneration(): number {
 }
 
 /**
+ * Refuses to go on with a row sealed under `vaultKey` once the vault was locked or
+ * signed out of, or that key was replaced. Called after the last `await` before a
+ * create is sent, with nothing awaited in between: the request carries whatever
+ * session the store holds when it leaves, and the server derives the row's id from
+ * it, so a row sealed for one account and stored under another opens for nobody.
+ */
+function assertStillOwned(generation: number, vaultKey: CryptoKey): void {
+  if (generation !== mutationGeneration || useAuthStore.getState().vaultKey !== vaultKey) {
+    throw new SessionOwnershipError('stale');
+  }
+}
+
+/**
  * Runs a write that seals ciphertext under the vault key, recording the
  * superseded-key refusal for the application chrome before re-throwing.
  *
@@ -1045,11 +1067,10 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
               .filter(
                 (r): r is PromiseFulfilledResult<DecryptedVaultItem> => r.status === 'fulfilled',
               )
-              .map((r) => r.value)
-              // Filter out items the user deleted while this page was being
-              // fetched/decrypted — without this, a delete that races the
-              // streaming append would briefly reintroduce the deleted row.
-              .filter((item) => !inFlightDeletedItemIds.has(item.id));
+              // Changes made while this page was being fetched and decrypted: without
+              // this, the append would put a deleted row or an edited row's old
+              // values back, and the next edit would start from those.
+              .flatMap((r) => withWalkChanges(r.value));
 
             set((state) => ({
               items: [...state.items, ...decryptedPage],
@@ -1111,7 +1132,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
               .filter(
                 (r): r is PromiseFulfilledResult<DecryptedVaultItem> => r.status === 'fulfilled',
               )
-              .map((r) => r.value);
+              .flatMap((r) => withWalkChanges(r.value));
             // Bail if a lock/logout (or a newer fetch) superseded this run while
             // the cached items were being read/decrypted. Without this guard a
             // slow offline decrypt would write decrypted PLAINTEXT back into a
@@ -1403,6 +1424,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
       { role: 'item.data', rowId: row.rowId, itemType },
       vaultKey,
     );
+    assertStillOwned(myGeneration, vaultKey);
     // Pre-flight size check: the server enforces these via Mongoose validators,
     // so bail out early with a user-friendly error instead of round-tripping
     // to receive a cryptic 400.
@@ -1815,6 +1837,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
       { role: 'folder.name', rowId: row.rowId },
       vaultKey,
     );
+    assertStillOwned(myGeneration, vaultKey);
 
     // Assign a sortOrder higher than any existing folder so new folders appear at the end
     const existingFolders = get().folders;
@@ -1890,7 +1913,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // the local rows needs to know what that parent was.
     const deleted = get().folders.find((f) => f.id === id);
     await deleteFolderApi(id, action);
-    // For `mergeAfterFailedWalk`: rows of this folder the walk in flight has not
+    // For `withWalkChanges`: rows of this folder the walk in flight has not
     // reloaded yet must leave the list (delete) or the folder (move) as well.
     if (fetchItemsInFlight !== null) {
       inFlightFolderEffects.set(

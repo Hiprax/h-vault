@@ -100,6 +100,11 @@ function ok(data: unknown, config: InternalAxiosRequestConfig): AxiosResponse {
 }
 
 function refuse(refusal: Refusal, config: InternalAxiosRequestConfig): Promise<never> {
+  const body = {
+    success: false,
+    message: refusal.message ?? 'nope',
+    statusCode: refusal.status,
+  };
   return Promise.reject(
     new AxiosError(
       `Request failed with status code ${String(refusal.status)}`,
@@ -109,7 +114,8 @@ function refuse(refusal: Refusal, config: InternalAxiosRequestConfig): Promise<n
       {
         status: refusal.status,
         statusText: 'Error',
-        data: { success: false, message: refusal.message ?? 'nope', statusCode: refusal.status },
+        // Axios parses no body of a request that asked for text, a refusal's included.
+        data: config.responseType === 'text' ? JSON.stringify(body) : body,
         headers: refusal.headers ?? {},
         config,
       },
@@ -182,6 +188,13 @@ let vaultKey: CryptoKey;
 let mek: CryptoKey;
 let bwk: ArrayBuffer;
 let signingKey: CryptoKey;
+/** The account's backup-key wrapper as the panel read it when it derived the signer. */
+const SIGNER_WRAPPER = {
+  encryptedBWK: 'account-ebwk',
+  bwkIv: 'account-biv',
+  bwkTag: 'account-btag',
+  bwkSalt: 'account-bsalt',
+};
 let docA: StoredDocument;
 let docB: StoredDocument;
 let docC: StoredDocument;
@@ -201,7 +214,8 @@ async function vaultFor(key: CryptoKey, extra: Record<string, unknown> = {}): Pr
     encryptedVaultKey: wrapped.encrypted,
     vaultKeyIv: wrapped.iv,
     vaultKeyTag: wrapped.tag,
-    backupEncryption: { encryptedBWK: 'x' },
+    // The four fields name the backup key; the copy beside them is a rewrap's to change.
+    backupEncryption: { ...SIGNER_WRAPPER, bwkEncryptedVaultKey: 'copy-1' },
     metadata: { itemCount: 1, folderCount: 1 },
     documentSummary: { count: listedRows.length, totalBytes: 0 },
     ...extra,
@@ -309,7 +323,7 @@ async function run(
   const progress: FullBackupProgress[] = [];
   const result = await createFullBackup(target, {
     signal: controller.signal,
-    signingKey,
+    signer: { key: signingKey, wrapper: SIGNER_WRAPPER },
     wait: instantWaits().wait,
     now: () => new Date('2026-10-23T10:00:00.000Z'),
     onProgress: (p) => progress.push(p),
@@ -493,13 +507,13 @@ describe('createFullBackup — documents it leaves out, with the run going on', 
   });
 });
 
-describe('createFullBackup — every early end saves nothing', () => {
-  async function expectDiscarded(target: MemoryTarget): Promise<void> {
-    expect(target.calls).toContain('discard');
-    expect(target.calls).not.toContain('commit');
-    expect(await target.bytes()).toHaveLength(0);
-  }
+async function expectDiscarded(target: MemoryTarget): Promise<void> {
+  expect(target.calls).toContain('discard');
+  expect(target.calls).not.toContain('commit');
+  expect(await target.bytes()).toHaveLength(0);
+}
 
+describe('createFullBackup — every early end saves nothing', () => {
   it('stops when three documents in a row fail on a server fault', async () => {
     serveDocuments([docA, docB, docC]);
     vaultJson = await vaultFor(vaultKey);
@@ -645,13 +659,28 @@ describe('createFullBackup — every early end saves nothing', () => {
     await expectDiscarded(target);
   });
 
+  it('says why the server refused the vault download, though the refusal came as text', async () => {
+    downloadRefusal = {
+      status: 409,
+      message: 'Finish the interrupted vault key rotation in Settings, then try again.',
+    };
+    const { result, target } = await run();
+    expect(result).toMatchObject({
+      saved: false,
+      message: 'Finish the interrupted vault key rotation in Settings, then try again.',
+    });
+    expect(requests).toEqual(['/backup/download']);
+    await expectDiscarded(target);
+  });
+
   it('refuses, before committing, when the account’s key changed during the run', async () => {
     profile = { ...profile, encryptedVaultKey: 'rotated' };
     const { result, target } = await run();
     expect(result).toEqual({
       saved: false,
       stop: 'key-changed',
-      message: 'Your vault key or master password changed during the backup.',
+      message:
+        'Your vault key or master password changed during the backup. Reload the page and start again.',
     });
     await expectDiscarded(target);
   });
@@ -844,11 +873,80 @@ describe('createFullBackup — the vault part, defensively', () => {
     expect(result).toMatchObject({ saved: false, stop: 'key-changed' });
   });
 
+  // The panel derives the signer at Continue; the server builds the vault part at Save.
+  const changedPassword = {
+    encryptedBWK: 'changed-ebwk',
+    bwkIv: 'changed-biv',
+    bwkTag: 'changed-btag',
+    bwkSalt: 'changed-bsalt',
+  };
+  const { bwkSalt: _salt, ...incomplete } = SIGNER_WRAPPER;
+
+  it.each([
+    ['carries the backup key of a changed password', changedPassword],
+    ...(['encryptedBWK', 'bwkIv', 'bwkTag', 'bwkSalt'] as const).map(
+      (field) =>
+        [
+          `differs from the signer in ${field} alone`,
+          { ...SIGNER_WRAPPER, [field]: 'other' },
+        ] as const,
+    ),
+    ['lacks part of its backup key', incomplete],
+    ['carries no backup key at all', undefined],
+  ] as const)(
+    'saves nothing, and reads no document, when the vault part %s',
+    async (_name, backupEncryption) => {
+      vaultJson = await vaultFor(vaultKey, { backupEncryption });
+      const { result, target } = await run();
+      expect(result).toEqual({
+        saved: false,
+        stop: 'backup-password-changed',
+        message:
+          'Your backup password changed after you entered it. Enter the current one and start again.',
+      });
+      await expectDiscarded(target);
+      // A file whose signature no current password verifies is not worth hours of reading.
+      expect(requests).toEqual(['/backup/download']);
+    },
+  );
+
+  it('saves when only the copy of the vault key was wrapped again under the same backup key', async () => {
+    vaultJson = await vaultFor(vaultKey, {
+      backupEncryption: {
+        ...SIGNER_WRAPPER,
+        bwkEncryptedVaultKey: 'copy-2',
+        bwkVaultKeyIv: 'copy-2-iv',
+        bwkVaultKeyTag: 'copy-2-tag',
+      },
+    });
+    const { result, target } = await run();
+    expect(result).toMatchObject({ saved: true });
+    const opened = await openFullBackupFile(new Blob([await target.bytes()]));
+    expect(await verifyFullBackupManifest(opened.signedPayload, opened.signature, bwk)).toBe(true);
+  });
+
+  it('saves a file its own password still verifies when the password changes after the vault part', async () => {
+    // The file and its signature name the same backup key, so it is an ordinary backup
+    // taken just before the change, not one a restore has to refuse.
+    onRequest = (url) => {
+      if (url !== '/user/profile') return;
+      Object.assign(profile, { settings: { backup: { isConfigured: true, ...changedPassword } } });
+    };
+    const { result, target } = await run();
+    expect(result).toMatchObject({ saved: true });
+    const opened = await openFullBackupFile(new Blob([await target.bytes()]));
+    expect(opened.manifest.vault.backupEncryption).toMatchObject(SIGNER_WRAPPER);
+    expect(await verifyFullBackupManifest(opened.signedPayload, opened.signature, bwk)).toBe(true);
+  });
+
   it('dates the file now and waits on real timers when the caller gives no seam', async () => {
     const before = Date.now();
     const controller = new AbortController();
     const target = memoryTarget();
-    const result = await createFullBackup(target, { signal: controller.signal, signingKey });
+    const result = await createFullBackup(target, {
+      signal: controller.signal,
+      signer: { key: signingKey, wrapper: SIGNER_WRAPPER },
+    });
     expect(result).toMatchObject({ saved: true });
     const createdAt = Date.parse(
       (await openFullBackupFile(new Blob([await target.bytes()]))).manifest.createdAt,

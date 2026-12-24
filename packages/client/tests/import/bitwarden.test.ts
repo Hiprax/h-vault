@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseImportData } from '../../src/services/import';
+import { describeExactCredentialCells, FIXTURE_URL } from './credentialCells';
+import { BITWARDEN_CSV_HEADER } from '../../src/services/export/formats/bitwardenCsv';
 import type { ParsedImportItem } from '../../src/services/import';
 
 const BW_JSON = JSON.stringify({
@@ -335,4 +337,13 @@ describe('Bitwarden SSH keys (type 5)', () => {
     // Notes survive too.
     expect(String(item.data.notes)).toContain('the box in the closet');
   });
+});
+
+describeExactCredentialCells({
+  format: 'bitwarden',
+  headers: BITWARDEN_CSV_HEADER,
+  username: 'login_username',
+  password: 'login_password',
+  cells: { type: 'login', name: 'Example', login_uri: FIXTURE_URL, login_totp: '   ' },
+  nameFor: () => 'Example',
 });

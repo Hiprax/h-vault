@@ -58,7 +58,7 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
   },
 }));
 
-vi.mock('../src/services/health/healthResultsStore', () => ({
+vi.mock('../src/services/health/healthResultsDb', () => ({
   clearHealthResults: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -105,6 +105,8 @@ vi.mock('../src/services/api/userApi', () => ({
 
 import { resumeSession, shouldAttemptResume } from '../src/services/auth/sessionResume';
 import { useAuthStore, REMEMBER_HINT_KEY } from '../src/stores/authStore';
+import { advanceSessionEpoch, sessionEpoch } from '../src/lib/sessionEpoch';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -300,6 +302,72 @@ describe('resumeSession', () => {
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
   });
 
+  it.each([
+    ['cannot be read', () => Promise.reject(axiosError(503))],
+    ['is not a success', () => Promise.resolve({ data: { success: false } })],
+  ])('gives up its token when the profile %s, and keeps the hint', async (_label, profile) => {
+    // The stored account is read back asynchronously and can arrive after the refresh.
+    // Were the token kept, the unlock screen would prove that account's password with
+    // it, and be told a right password is wrong if the token is another account's.
+    setHint();
+    mockRefreshTokenApi.mockImplementation(() => refreshOk());
+    mockGetProfileApi.mockImplementation(profile);
+
+    expect(await resumeSession()).toBe(false);
+
+    expect(useAuthStore.getState().accessToken).toBeNull();
+    expect(getHint()).toBe('1');
+  });
+
+  it('does not lay a late profile over a session that began meanwhile', async () => {
+    setHint();
+    mockRefreshTokenApi.mockImplementation(() => refreshOk());
+    mockGetProfileApi.mockImplementation(() => {
+      // What a sign-in does, in the order it does it.
+      advanceSessionEpoch();
+      useAuthStore.setState({
+        accessToken: 'their-token',
+        user: { userId: 'user-2', email: 'other@example.com' },
+        isAuthenticated: true,
+        isLocked: false,
+      });
+      return Promise.resolve(profileOk());
+    });
+
+    expect(await resumeSession()).toBe(false);
+
+    expect(useAuthStore.getState()).toMatchObject({
+      accessToken: 'their-token',
+      user: { userId: 'user-2' },
+      isLocked: false,
+    });
+  });
+
+  it('leaves the token of a session that began meanwhile when the profile fails', async () => {
+    setHint();
+    mockRefreshTokenApi.mockImplementation(() => refreshOk());
+    mockGetProfileApi.mockImplementation(() => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ accessToken: 'their-token' });
+      return Promise.reject(axiosError(503));
+    });
+
+    expect(await resumeSession()).toBe(false);
+
+    expect(useAuthStore.getState().accessToken).toBe('their-token');
+  });
+
+  it('begins a new session: what the tab was doing before it is out of date', async () => {
+    setHint();
+    mockRefreshTokenApi.mockImplementation(() => refreshOk());
+    mockGetProfileApi.mockResolvedValue(profileOk());
+    const before = sessionEpoch();
+
+    expect(await resumeSession()).toBe(true);
+
+    expect(sessionEpoch()).toBeGreaterThan(before);
+  });
+
   it('clears the hint and returns false on a 403 from the profile fetch', async () => {
     setHint();
     mockRefreshTokenApi.mockImplementation(() => refreshOk());
@@ -461,6 +529,8 @@ vi.mock('../src/pages/VerifyEmailPage', () => pageStub('verify-email'));
 vi.mock('../src/pages/ResetPasswordPage', () => pageStub('reset-password'));
 vi.mock('../src/pages/UnlockAccountPage', () => pageStub('unlock-account'));
 vi.mock('../src/pages/NotFoundPage', () => pageStub('not-found'));
+
+loadBeforeTests(() => import('../src/App'));
 
 async function renderAppAt(path: string): Promise<void> {
   window.history.pushState({}, '', path);

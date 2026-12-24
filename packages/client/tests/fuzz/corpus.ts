@@ -103,7 +103,7 @@ export const CORPUS: readonly CorpusEntry[] = [
   {
     file: 'unicode-surrogates.csv',
     origin: 'firefox',
-    why: "A lone high surrogate, a lone low surrogate, an embedded NUL, an RTL override, a combining-mark stack and an astral-plane pair. Names and usernames reach `normalize('NFC')` and the identity hash, so an unpaired surrogate must not throw there.",
+    why: "A lone high surrogate, a lone low surrogate, an embedded NUL, an RTL override, a combining-mark stack and an astral-plane pair. Usernames reach `normalize('NFC')` in the logical key and every value reaches the content hash, so an unpaired surrogate must not throw in either.",
   },
   {
     file: 'header-edge.csv',

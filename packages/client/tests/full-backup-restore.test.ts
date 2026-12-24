@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import axios, {
   AxiosError,
+  CanceledError,
   type AxiosAdapter,
   type AxiosResponse,
   type InternalAxiosRequestConfig,
@@ -34,6 +35,14 @@ vi.mock('../src/stores/encryptedStorage', () => ({
 }));
 vi.mock('../src/lib/logger', () => ({
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+// Counted, not exercised: the pause itself is `auto-lock-progress.test.ts`'s
+// subject. Here what matters is WHEN the run reports progress.
+const progressNotes = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../src/hooks/useAutoLock', () => ({
+  noteAutoLockProgress: () => {
+    progressNotes.count += 1;
+  },
 }));
 
 import { api } from '../src/services/api/client.js';
@@ -63,6 +72,8 @@ import { UNOPENABLE_DOCUMENT_NAME } from '../src/services/documents/documentName
 import { loadUploadRecovery } from '../src/lib/lazyUploadRecovery.js';
 import { useAuthStore } from '../src/stores/authStore.js';
 import { DocumentDetailsRefusedError, useDocumentsStore } from '../src/stores/documentsStore.js';
+import { realTurn, settleWithBackoff } from './support/realTurns.js';
+import { held } from './support/restoringSession.js';
 import {
   buildStoredDocument,
   memoryTarget,
@@ -369,6 +380,7 @@ beforeEach(async () => {
   documentCountOverride = null;
   requests = [];
   onRequest = null;
+  progressNotes.count = 0;
   advertisedChunkBytes = DOCUMENT_PLAINTEXT_CHUNK_BYTES;
   refusals = { init: [], part: [], complete: [], put: [], restore: [], list: [] };
   api.defaults.adapter = adapter;
@@ -518,6 +530,89 @@ function expectAccounted(report: DocumentRestoreReport): void {
 
 const uploadsStarted = (): number =>
   requests.filter((r) => r.method === 'POST' && r.url === '/documents/uploads').length;
+
+const isPart = (_method: string, url: string): boolean => /\/parts\/\d+$/.test(url);
+const isCompletion = (_method: string, url: string): boolean => url.endsWith('/complete');
+const isResumeRead = (method: string, url: string): boolean =>
+  method === 'GET' && /^\/documents\/uploads\/[a-f0-9]{24}$/.test(url);
+
+/** Every request that would store something, by path. */
+const storingRequests = (): string[] =>
+  requests
+    .filter((r) => isPart(r.method, r.url) || isCompletion(r.method, r.url))
+    .map((r) => r.url);
+
+/** The transfers the server was told to drop. */
+const droppedUploads = (): string[] =>
+  requests
+    .filter((r) => r.method === 'DELETE' && r.url.startsWith('/documents/uploads/'))
+    .map((r) => r.url.slice('/documents/uploads/'.length));
+
+interface HeldRequest {
+  /** Settles once the request is on the wire. */
+  reached: Promise<void>;
+  /** Whether the client has ended it. */
+  aborted: () => boolean;
+  /** Let its answer through. */
+  release: () => void;
+}
+
+/**
+ * Hold the first request `matches` picks, the way a connection that stopped moving
+ * does: it ends when its answer is let through, or when its own signal is aborted,
+ * and in no other way. `'answer'` holds only the ANSWER: the server has already acted
+ * on the request.
+ */
+function holdRequest(
+  matches: (method: string, url: string) => boolean,
+  what: 'request' | 'answer' = 'request',
+): HeldRequest {
+  const next = api.defaults.adapter as AxiosAdapter;
+  const reached = held<undefined>();
+  const released = held<undefined>();
+  let signal: AbortSignal | undefined;
+  let taken = false;
+  api.defaults.adapter = async (config) => {
+    const url = (config.url ?? '').replace(/^\/api\/v1/, '');
+    if (taken || !matches((config.method ?? 'get').toUpperCase(), url)) return next(config);
+    taken = true;
+    signal = config.signal as AbortSignal | undefined;
+    const answer = what === 'answer' ? await next(config) : null;
+    const ended = held<never>();
+    signal?.addEventListener('abort', () => {
+      ended.reject(new CanceledError());
+    });
+    reached.resolve(undefined);
+    await Promise.race([released.promise, ended.promise]);
+    return answer ?? next(config);
+  };
+  return {
+    reached: reached.promise,
+    aborted: () => signal?.aborted === true,
+    release: () => {
+      released.resolve(undefined);
+    },
+  };
+}
+
+/**
+ * Every 32-byte buffer drawn from here on, recorded by reference so a later
+ * `fill(0)` shows. A pass-through: the entropy is real.
+ */
+function watchKeyMaterial(): { zeroed: () => number } {
+  const drawn: Uint8Array[] = [];
+  const real = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((<
+    T extends ArrayBufferView | null,
+  >(
+    array: T,
+  ): T => {
+    const filled = real(array as unknown as Uint8Array<ArrayBuffer>);
+    if (filled.length === 32) drawn.push(filled);
+    return array;
+  }) as typeof globalThis.crypto.getRandomValues);
+  return { zeroed: () => drawn.filter((bytes) => bytes.every((byte) => byte === 0)).length };
+}
 
 // ---------------------------------------------------------------------------
 
@@ -934,15 +1029,18 @@ describe('refusals, decided by where they came from', () => {
     expectAccounted(report);
   });
 
-  it('stops on any other refusal made before a request was sent', async () => {
-    const realStart = useDocumentsStore.getState().startUpload;
-    onTestFinished(() => useDocumentsStore.setState({ startUpload: realStart }));
+  it('stops on any other refusal made before a request was sent, with no transfer to cancel', async () => {
+    const { startUpload, cancelUpload } = useDocumentsStore.getState();
+    onTestFinished(() => useDocumentsStore.setState({ startUpload, cancelUpload }));
+    const cancelled = vi.fn<typeof cancelUpload>();
     useDocumentsStore.setState({
       startUpload: vi.fn().mockRejectedValue(new Error('Vault is locked')),
+      cancelUpload: cancelled,
     });
     const { report } = await restore({ backup: await backupOf([backupB, backupA]) });
     expect(report.stopped).toEqual({ stop: 'failed', message: 'Vault is locked' });
     expect(report.uploaded).toBe(0);
+    expect(cancelled).not.toHaveBeenCalled();
     expectAccounted(report);
   });
 
@@ -1103,6 +1201,304 @@ describe('locks, sign-out and Stop', () => {
   });
 });
 
+describe('a Stop or a departure while a document is being uploaded', () => {
+  it.each([
+    ['stopped', 'You stopped it.'],
+    ['left', 'You left the page.'],
+  ])('ends the part on the wire at once when the page says %s', async (reason, message) => {
+    const backup = await backupOf();
+    const keys = watchKeyMaterial();
+    const controller = new AbortController();
+    const part = holdRequest(isPart);
+    const running = restore({ backup, signal: controller.signal });
+    try {
+      await part.reached;
+      expect(part.aborted()).toBe(false);
+      expect(keys.zeroed()).toBe(0);
+      controller.abort(reason);
+
+      expect(part.aborted()).toBe(true);
+      expect(keys.zeroed()).toBe(1);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: reason, message });
+      expect(report).toMatchObject({ uploaded: 0, notRestored: [], notAttempted: 2 });
+      expectAccounted(report);
+      // Nothing was stored, nothing more was started, and the server was told once.
+      expect(storingRequests()).toEqual([]);
+      expect(uploadsStarted()).toBe(1);
+      expect(rows.size).toBe(0);
+      await vi.waitFor(() => {
+        expect(staging.size).toBe(0);
+      });
+      expect(droppedUploads()).toEqual([MINTED[0]]);
+    } finally {
+      part.release();
+      await running;
+    }
+  });
+
+  it('ends the wait of a transfer that cannot reach the server', async () => {
+    const controller = new AbortController();
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    refusals.part.push(...Array.from({ length: 50 }, (): Refusal => ({ status: 'offline' })));
+    const running = restore({ signal: controller.signal });
+    try {
+      await vi.waitFor(() => {
+        expect(useDocumentsStore.getState().uploads[MINTED[0]!]?.waitReason).toBe('offline');
+      });
+      controller.abort('stopped');
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+      const sent = storingRequests().length;
+
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+      expect(report).toMatchObject({ uploaded: 0, notAttempted: 2 });
+      expectAccounted(report);
+      // Coming back online wakes nothing: the transfer is gone, not waiting.
+      window.dispatchEvent(new Event('online'));
+      for (let turn = 0; turn < 20; turn += 1) await realTurn();
+      expect(storingRequests()).toHaveLength(sent);
+      expect(rows.size).toBe(0);
+    } finally {
+      refusals.part = [];
+      window.dispatchEvent(new Event('online'));
+      await running;
+    }
+  });
+
+  it('ends the wait of a completion the server could not take, and never sends it again', async () => {
+    const controller = new AbortController();
+    refusals.complete.push({ status: 503 });
+    const running = restore({ signal: controller.signal });
+    try {
+      await vi.waitFor(() => {
+        expect(useDocumentsStore.getState().uploads[MINTED[0]!]?.waitReason).toBe('server');
+      });
+      controller.abort('stopped');
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+      expect(report).toMatchObject({ uploaded: 0, notRestored: [], notAttempted: 2 });
+      expectAccounted(report);
+      expect(requests.filter((r) => isCompletion(r.method, r.url))).toHaveLength(1);
+      expect(rows.size).toBe(0);
+    } finally {
+      await running;
+    }
+  });
+
+  it.each([
+    ['while what the server holds is read back', isResumeRead],
+    ['while the part is sent again', isPart],
+  ])('ends a transfer resumed after a rate limit, %s', async (_label, step) => {
+    const keys = watchKeyMaterial();
+    const controller = new AbortController();
+    refusals.part.push({ status: 429, headers: { 'retry-after': '1' } });
+    let resumed: HeldRequest | undefined;
+    const running = restore({
+      backup: await backupOf([backupB]),
+      signal: controller.signal,
+      wait: () => {
+        resumed ??= holdRequest(step);
+        return Promise.resolve();
+      },
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(resumed).toBeDefined();
+      });
+      await resumed!.reached;
+      controller.abort('stopped');
+      expect(resumed!.aborted()).toBe(true);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+      expect(report).toMatchObject({ uploaded: 0, notAttempted: 1 });
+      // Only the part the rate limit refused was ever answered.
+      expect(storingRequests()).toEqual([`/documents/uploads/${MINTED[0]!}/parts/1`]);
+      expect(keys.zeroed()).toBe(1);
+      expect(rows.size).toBe(0);
+    } finally {
+      resumed?.release();
+      await running;
+    }
+  });
+
+  it.each([
+    ['the last document, so nothing was left to stop', () => [backupB], undefined, 0],
+    [
+      'a document with others after it',
+      () => [backupB, backupA],
+      { stop: 'stopped', message: 'You stopped it.' },
+      1,
+    ],
+  ])(
+    'counts a completion already sent for %s',
+    async (_label, documents, stopped, notAttempted) => {
+      const controller = new AbortController();
+      const completion = holdRequest(isCompletion, 'answer');
+      const running = restore({
+        backup: await backupOf(documents()),
+        signal: controller.signal,
+      });
+      try {
+        await completion.reached;
+        controller.abort('stopped');
+        // The server commits from that request either way, so it is never ended.
+        expect(completion.aborted()).toBe(false);
+        completion.release();
+
+        const { report } = await running;
+        expect(report.stopped).toEqual(stopped);
+        expect(report).toMatchObject({ uploaded: 1, notRestored: [], notAttempted });
+        expectAccounted(report);
+        expect(uploadsStarted()).toBe(1);
+        expect((await openStored(MINTED[0]!)).bytes).toEqual([...backupB.plaintext]);
+      } finally {
+        completion.release();
+        await running;
+      }
+    },
+  );
+
+  it('leaves a file the user is uploading themselves alone', async () => {
+    const controller = new AbortController();
+    const mine = holdRequest(isPart);
+    const upload = useDocumentsStore
+      .getState()
+      .startUpload({ source: new Blob([ramp(11)]), name: 'mine.txt', mime: 'text/plain' });
+    await mine.reached;
+    const part = holdRequest(isPart);
+    const running = restore({ signal: controller.signal });
+    try {
+      // The user's part is still held, so the next one is the restore's.
+      await part.reached;
+      controller.abort('stopped');
+      expect(part.aborted()).toBe(true);
+      expect(mine.aborted()).toBe(false);
+      expect(Object.keys(useDocumentsStore.getState().uploads)).toEqual([MINTED[0]]);
+      expect((await running).report.stopped?.stop).toBe('stopped');
+
+      mine.release();
+      expect(await upload).toBe(MINTED[0]);
+      expect((await openStored(MINTED[0]!)).bytes).toEqual([...ramp(11)]);
+      expect(droppedUploads()).toEqual([MINTED[1]]);
+    } finally {
+      mine.release();
+      part.release();
+      await Promise.all([running, upload]);
+    }
+  });
+
+  it('tells the server once when a lock ends the part on the wire', async () => {
+    const keys = watchKeyMaterial();
+    const backup = await backupOf();
+    const part = holdRequest(isPart);
+    const running = restore({ backup });
+    try {
+      await part.reached;
+      useAuthStore.getState().lock();
+      expect(part.aborted()).toBe(true);
+      const { report } = await running;
+      expect(report.stopped).toEqual({
+        stop: 'vault-locked',
+        message: 'The vault locked or you signed out.',
+      });
+      expect(report).toMatchObject({ uploaded: 0, notAttempted: 2 });
+      expect(keys.zeroed()).toBe(1);
+      await vi.waitFor(() => {
+        expect(staging.size).toBe(0);
+      });
+      expect(droppedUploads()).toEqual([MINTED[0]]);
+    } finally {
+      part.release();
+      await running;
+    }
+  });
+});
+
+describe('progress for the auto-lock pause', () => {
+  const steps: [string, () => Promise<void>, (method: string, url: string) => boolean][] = [
+    ['a document stored', () => Promise.resolve(), isCompletion],
+    [
+      'details replaced',
+      async () => {
+        await holdHere(ID_B, { name: 'other.txt' });
+      },
+      (method) => method === 'PUT',
+    ],
+    [
+      'a document taken out of the trash',
+      async () => {
+        await holdHere(ID_B, {
+          name: 'notes.txt',
+          rowOverrides: { deletedAt: '2026-10-22T10:00:00.000Z' },
+        });
+      },
+      (method, url) => method === 'POST' && url.endsWith('/restore'),
+    ],
+  ];
+
+  it.each(steps)('is noted for %s, and never after a Stop', async (_label, prepare, step) => {
+    const notesAfterRelease = async (stop: boolean): Promise<number> => {
+      rows.clear();
+      minted = [...MINTED];
+      await prepare();
+      const controller = new AbortController();
+      const answer = holdRequest(step, 'answer');
+      const running = restore({
+        backup: await backupOf([backupB]),
+        conflictStrategy: 'overwrite',
+        signal: controller.signal,
+      });
+      try {
+        await answer.reached;
+        if (stop) controller.abort('stopped');
+        const before = progressNotes.count;
+        answer.release();
+        await running;
+        return progressNotes.count - before;
+      } finally {
+        answer.release();
+        await running;
+      }
+    };
+    expect(await notesAfterRelease(false)).toBeGreaterThan(0);
+    expect(await notesAfterRelease(true)).toBe(0);
+  });
+
+  it('is noted for a segment read from the backup, before anything is sent', async () => {
+    let notedAtStart = -1;
+    onRequest = (method, url) => {
+      if (method === 'POST' && url === '/documents/uploads') notedAtStart = progressNotes.count;
+    };
+    await restore({ backup: await backupOf([backupB]) });
+    expect(notedAtStart).toBe(1);
+  });
+
+  it('is not noted for a segment whose read a Stop overtook', async () => {
+    const opened = await backupOf([backupB]);
+    const controller = new AbortController();
+    const { report } = await restore({
+      signal: controller.signal,
+      backup: {
+        ...opened,
+        readSegment: (entry, index) => {
+          controller.abort('stopped');
+          return opened.readSegment(entry, index);
+        },
+      },
+    });
+    expect(progressNotes.count).toBe(0);
+    expect(report).toMatchObject({ uploaded: 0, notAttempted: 1 });
+    expect(uploadsStarted()).toBe(0);
+  });
+});
+
 describe('the rest of the paths', () => {
   it('reports nothing missing for a backup whose vault part names no document count', async () => {
     const { report } = await restore({ backup: await backupOf([backupB], {}) });
@@ -1144,6 +1540,24 @@ describe('the rest of the paths', () => {
     };
     const { report } = await restore({ signal: controller.signal });
     expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+    expectAccounted(report);
+  });
+
+  it('cancels no upload for a Stop that lands before it has started one', async () => {
+    const { cancelUpload } = useDocumentsStore.getState();
+    onTestFinished(() => useDocumentsStore.setState({ cancelUpload }));
+    const cancelled = vi.fn<typeof cancelUpload>();
+    useDocumentsStore.setState({ cancelUpload: cancelled });
+    const controller = new AbortController();
+    onRequest = (method, url) => {
+      if (method === 'GET' && url === '/documents/usage') controller.abort('stopped');
+    };
+
+    const { report } = await restore({ signal: controller.signal });
+
+    expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+    expect(uploadsStarted()).toBe(0);
+    expect(cancelled).not.toHaveBeenCalled();
     expectAccounted(report);
   });
 
@@ -1301,23 +1715,6 @@ describe('the rest of the paths', () => {
       vi.useRealTimers();
     });
 
-    async function settle<T>(promise: Promise<T>): Promise<T> {
-      let done = false;
-      const tracked = promise.finally(() => {
-        done = true;
-      });
-      // Real asynchronous work (Web Crypto, Blob reads) completes on the REAL event
-      // loop, so each step also yields one real macrotask before the fake clock
-      // moves again; the engine's 1, 2 and 4 s waits are then advanced as they arm.
-      for (let i = 0; i < 2_000 && !done; i += 1) {
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        });
-        await vi.advanceTimersByTimeAsync(1_000);
-      }
-      return tracked;
-    }
-
     it.each([
       [
         'a server fault on every part',
@@ -1329,7 +1726,7 @@ describe('the rest of the paths', () => {
       ],
     ])('stops on %s, cancelling the transfer', async (_label, list) => {
       refusals.part.push(...(list() as Refusal[]));
-      const { report } = await settle(restore({ backup: await backupOf([backupB]) }));
+      const { report } = await settleWithBackoff(restore({ backup: await backupOf([backupB]) }));
       expect(report.stopped?.stop).toBe('server-unavailable');
       expect(useDocumentsStore.getState().uploads).toEqual({});
     });
@@ -1359,6 +1756,31 @@ describe('the rest of the paths', () => {
       conflictStrategy: 'overwrite',
     });
     expect(report.stopped).toEqual(stopped);
+  });
+
+  it('sends no details when the vault closes while they are being sealed, and reports the lock', async () => {
+    await holdHere(ID_A, { name: 'renamed.pdf', metaOverrides: { ext: 'pdf' } });
+    const backup = await backupOf([backupA]);
+    const subtle = globalThis.crypto.subtle;
+    const realEncrypt = subtle.encrypt.bind(subtle) as typeof subtle.encrypt;
+    let closed = false;
+    const encryptSpy = vi.spyOn(subtle, 'encrypt').mockImplementation((algorithm, key, data) => {
+      // The first seal an overwrite makes is the one of the new details.
+      if (!closed) {
+        closed = true;
+        useDocumentsStore.getState().clearStore();
+      }
+      return realEncrypt(algorithm, key, data);
+    });
+    try {
+      const { report } = await restore({ backup, conflictStrategy: 'overwrite' });
+      expect(closed).toBe(true);
+      expect(report.stopped?.stop).toBe('vault-locked');
+      expect(report.updated).toBe(0);
+    } finally {
+      encryptSpy.mockRestore();
+    }
+    expect(requests.filter((r) => r.method === 'PUT')).toEqual([]);
   });
 
   it('stops when a details write keeps failing with a server fault', async () => {

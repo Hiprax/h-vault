@@ -3,6 +3,7 @@ import { Navigate, Outlet, useLocation } from 'react-router';
 import { useAuthStore } from '../../stores/authStore';
 import { refreshTokenApi } from '../../services/api/authApi';
 import { isSessionGone } from '../../services/auth/sessionFailure';
+import { isSessionOwnershipError } from '../../lib/sessionOwnership';
 import { UnlockScreen } from '../auth/UnlockScreen';
 import { StandalonePage } from './StandalonePage';
 import { Button } from '../ui/Button';
@@ -43,6 +44,9 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
         if (!cancelled) setIsRefreshing(false);
       } catch (error) {
         if (cancelled) return;
+        // The session this page was waiting for is over, and the store says so (with
+        // the reason, when there is one) or is about to: the sign-in page follows.
+        if (isSessionOwnershipError(error)) return;
         // Only an authoritative rejection ends the session. A 429, a 5xx or a
         // dropped connection must NOT log the user out: `logout()` calls
         // `POST /auth/logout` and deletes a refresh token that is still perfectly
@@ -50,7 +54,7 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
         // retry and keep everything intact instead.
         if (isSessionGone(error)) {
           sessionExpiredRef.current = true;
-          await logout();
+          await logout({ sessionGone: true });
           return;
         }
         setIsRefreshing(false);

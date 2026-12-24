@@ -486,8 +486,9 @@ describe('tokenCleanup — expired token with an explicit usedAt: null', () => {
       deviceInfo: { userAgent: 'test-agent', ip: '127.0.0.1', fingerprint: 'fp' },
     };
 
-    // `usedAt: null` is what an explicit un-set writes; the cleanup's $or must
-    // treat it exactly like an absent field, otherwise these never get reaped.
+    // `usedAt: null` is what an explicit un-set writes; the cleanup's own
+    // `usedAt: null` must match it exactly like an absent field, otherwise these
+    // never get reaped.
     // The model types `usedAt` as `Date | undefined`, so the stored-null case
     // this test exists for can only be expressed through a cast.
     const explicitNull = null as unknown as Date;

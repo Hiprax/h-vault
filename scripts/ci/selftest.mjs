@@ -59,7 +59,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { gitConfigScopes, hermeticGitEnv } from './lib/hermetic-git.mjs';
 import { hasExe } from './lib/proc.mjs';
 import { DEFECTS } from './lib/selftest-defects.mjs';
@@ -93,8 +93,6 @@ const fatal = (msg) => {
   console.error(`selftest: ${msg}`);
   process.exit(EXIT_CANNOT_RUN);
 };
-
-const posix = (p) => p.split(sep).join('/');
 
 /**
  * The environment for git in the WORKSPACE copy, and for every gate run there

@@ -118,6 +118,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { offlineCache } from '../src/services/offlineCache';
 import { logoutApi } from '../src/services/api/authApi';
 import type { DecryptedVaultItem, DecryptedFolder } from '../src/stores/vaultStore';
+import { accessTokenFor } from './support/accessTokens.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -194,7 +195,7 @@ describe('Task 1.2: Vault store cleared on lock/logout', () => {
         iv: 'iv',
         tag: 'tag',
       },
-      accessToken: 'mock-token',
+      accessToken: accessTokenFor('u1'),
     });
 
     // Set up vault store with data
@@ -447,7 +448,7 @@ describe('Logout race condition fix: state cleared before key zeroing', () => {
       vaultKey: {} as CryptoKey,
       mek: {} as CryptoKey,
       user: { email: 'test@example.com', userId: 'u1' },
-      accessToken: 'mock-token',
+      accessToken: accessTokenFor('u1'),
       encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag' },
     });
 
@@ -510,7 +511,7 @@ describe('Logout race condition fix: state cleared before key zeroing', () => {
 
     await useAuthStore.getState().logout();
 
-    expect(tokenDuringLogoutApi).toBe('mock-token');
+    expect(tokenDuringLogoutApi).toBe(accessTokenFor('u1'));
     // After logout completes, token should be cleared
     expect(useAuthStore.getState().accessToken).toBeNull();
   });
@@ -664,7 +665,7 @@ describe('API client: skip 401 refresh when logged out', () => {
     // inside a catch, which would let a spurious resolve pass with zero checks).
     await expect(responseInterceptor(mockError)).rejects.toBeDefined();
     // The refresh was actually attempted against the refresh endpoint.
-    expect(postSpy).toHaveBeenCalledWith('/auth/refresh');
+    expect(postSpy).toHaveBeenCalledWith('/auth/refresh', undefined, { _hvEpoch: 0 });
     // The server authoritatively rejected the refresh token → exactly one logout.
     expect(mockLogoutFn).toHaveBeenCalledTimes(1);
 
@@ -718,7 +719,7 @@ describe('API client: skip 401 refresh when logged out', () => {
       }),
     ).rejects.toBeDefined();
 
-    expect(postSpy).toHaveBeenCalledWith('/auth/refresh');
+    expect(postSpy).toHaveBeenCalledWith('/auth/refresh', undefined, { _hvEpoch: 0 });
     // The session survives: no /auth/logout, no destroyed refresh-token row.
     expect(mockLogoutFn).not.toHaveBeenCalled();
 

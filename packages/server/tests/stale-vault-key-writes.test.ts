@@ -1084,7 +1084,11 @@ describe('the two backup writes that also seal the vault key', () => {
     return row?.settings.backup.bwkEncryptedVaultKey;
   }
 
-  /** Puts a wrapper on the account without going through a guarded endpoint. */
+  /**
+   * Puts a wrapper on the account without going through a guarded endpoint. AFTER a
+   * rotation, where there is one: its commit drops the copy of the key it replaces,
+   * and what these cases protect is the one written since.
+   */
   async function seedWrapper(value: string): Promise<void> {
     await User.updateOne(
       { _id: user.id },
@@ -1127,8 +1131,8 @@ describe('the two backup writes that also seal the vault key', () => {
 
   describe('POST /backup/setup', () => {
     it('refuses a generation BEHIND the account and leaves the stored wrapper alone', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await setupBackup({ vaultKeyVersion: current - 1 });
 
@@ -1137,8 +1141,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('refuses a request naming NO generation once the account has rotated', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await setupBackup();
 
@@ -1167,8 +1171,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('still CLEARS a stale wrapper when the body carries none and names the generation', async () => {
-      await seedWrapper('wrapper-made-stale-by-the-rotation');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-made-stale-by-the-rotation');
 
       const res = await send('post', '/api/v1/backup/setup', {
         ...SETUP_BODY,
@@ -1190,8 +1194,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('still answers a wrong master password with 401, not a conflict', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await setupBackup({ authHash: 'not-the-password', vaultKeyVersion: 0 });
 
@@ -1280,8 +1284,8 @@ describe('the two backup writes that also seal the vault key', () => {
 
   describe('PUT /backup/change-password', () => {
     it('refuses a generation BEHIND the account and leaves the stored wrapper alone', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await changeBackupPassword({ vaultKeyVersion: current - 1 });
 
@@ -1290,8 +1294,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('refuses a request naming NO generation once the account has rotated', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await changeBackupPassword();
 
@@ -1311,8 +1315,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('stores the wrapper when the request names the current generation', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await changeBackupPassword({ vaultKeyVersion: current });
 
@@ -1321,8 +1325,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('still CLEARS a stale wrapper when the body carries none and names the generation', async () => {
-      await seedWrapper('wrapper-made-stale-by-the-rotation');
       const current = await rotateVaultKey();
+      await seedWrapper('wrapper-made-stale-by-the-rotation');
 
       const res = await send('put', '/api/v1/backup/change-password', {
         ...CHANGE_BODY,
@@ -1344,8 +1348,8 @@ describe('the two backup writes that also seal the vault key', () => {
     });
 
     it('still answers a wrong master password with 401, not a conflict', async () => {
-      await seedWrapper('wrapper-the-rotation-wrote');
       await rotateVaultKey();
+      await seedWrapper('wrapper-the-rotation-wrote');
 
       const res = await changeBackupPassword({ password: 'not-the-password', vaultKeyVersion: 0 });
 

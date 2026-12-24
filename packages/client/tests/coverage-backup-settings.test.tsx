@@ -17,7 +17,7 @@
  *  - the "no user in store" guards on setup and change-password
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AxiosError } from 'axios';
 import { render, screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router';
@@ -140,7 +140,11 @@ vi.mock('zxcvbn', () => ({
 import { useAuthStore } from '../src/stores/authStore';
 import { useUIStore } from '../src/stores/uiStore';
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
+import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
+import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures / helpers
@@ -174,11 +178,21 @@ const CONFIGURED_BACKUP: BackupSettings = {
   bwkSalt: 'server-bsalt',
 };
 
-function profileWith(backup: BackupSettings) {
+/** The account's vault key sealed under its master key, as the profile and a backup carry it. */
+const ACCOUNT_KEY = {
+  encryptedVaultKey: 'account-evk',
+  vaultKeyIv: 'account-vki',
+  vaultKeyTag: 'account-vkt',
+};
+
+function profileWith(backup: BackupSettings, account: Record<string, unknown> = {}) {
   return {
     data: {
       success: true,
       data: {
+        ...ACCOUNT_KEY,
+        // The generation the session below holds.
+        vaultKeyVersion: 7,
         email: 'test@example.com',
         emailVerified: true,
         twoFactorEnabled: false,
@@ -188,8 +202,29 @@ function profileWith(backup: BackupSettings) {
           theme: 'system' as const,
           backup,
         },
+        ...account,
       },
     },
+  };
+}
+
+/** The four fields that name the account's backup key, as a downloaded backup carries them. */
+const ACCOUNT_BWK_WRAPPER = {
+  encryptedBWK: 'server-ebwk',
+  bwkIv: 'server-biv',
+  bwkTag: 'server-btag',
+  bwkSalt: 'server-bsalt',
+};
+
+/** A backup as the server builds it for this account. */
+function serverBackup(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    items: [SAMPLE_ITEM],
+    folders: [],
+    version: 1,
+    ...ACCOUNT_KEY,
+    backupEncryption: { ...ACCOUNT_BWK_WRAPPER },
+    ...overrides,
   };
 }
 
@@ -368,12 +403,14 @@ function staleVaultKeyRejection(): AxiosError {
 
 // ---------------------------------------------------------------------------
 
+loadBeforeTests(() => import('../src/pages/BackupSettingsPage'));
+
 describe('BackupSettingsPage — emails, download, restore branches', () => {
   beforeEach(() => {
     vi.clearAllMocks();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -949,7 +986,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
   }
 
   it('signs the downloaded backup with an HMAC integrity field computed over the unsigned payload', async () => {
-    const serverBackup = { items: [SAMPLE_ITEM], folders: [], version: 1 };
+    const built = serverBackup();
     mockApiGet.mockImplementation((url: string) => {
       if (url === '/backup/history')
         return Promise.resolve({
@@ -959,8 +996,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
             pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
           },
         });
-      if (url === '/backup/download')
-        return Promise.resolve({ data: JSON.stringify(serverBackup) });
+      if (url === '/backup/download') return Promise.resolve({ data: JSON.stringify(built) });
       return Promise.resolve({ data: {} });
     });
 
@@ -993,7 +1029,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
 
     // The HMAC is computed over the canonical payload WITHOUT the integrity field...
     expect(cryptoService.computeBackupHmac).toHaveBeenCalledWith(
-      JSON.stringify(serverBackup),
+      JSON.stringify(built),
       expect.anything(),
     );
     // ...and the downloaded file is that payload plus the signature.
@@ -1069,7 +1105,8 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
             pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
           },
         });
-      if (url === '/backup/download') return Promise.resolve({ data: '{"items":[]}' });
+      if (url === '/backup/download')
+        return Promise.resolve({ data: JSON.stringify(serverBackup()) });
       return Promise.resolve({ data: {} });
     });
     const origCreate = URL.createObjectURL;
@@ -1126,6 +1163,53 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     expect(screen.getByPlaceholderText('Backup password')).toBeInTheDocument();
   });
 
+  it('says why the server refused a download, and reads the history again', async () => {
+    const sentence = 'Finish the interrupted vault key rotation in Settings, then try again.';
+    const historyReads = () =>
+      mockApiGet.mock.calls.filter(([url]) => url === '/backup/history').length;
+    mockApiGet.mockImplementation((url: string) => {
+      if (url === '/backup/history')
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
+          },
+        });
+      if (url === '/backup/download')
+        // A text download's refusal: the JSON body arrives as an unparsed string.
+        return Promise.reject(
+          Object.assign(new Error('Request failed with status code 409'), {
+            isAxiosError: true,
+            response: { status: 409, data: JSON.stringify({ success: false, message: sentence }) },
+          }),
+        );
+      return Promise.resolve({ data: {} });
+    });
+
+    await openDownloadPrompt();
+    const readsBefore = historyReads();
+    fireEvent.change(screen.getByPlaceholderText('Backup password'), {
+      target: { value: 'BackupPass!' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Download$/ }));
+    });
+
+    await waitFor(() => {
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Failed to download backup',
+        description: sentence,
+        type: 'error',
+      });
+    });
+    // A download cut off part-way leaves a failed row: the list is read again.
+    await waitFor(() => {
+      expect(historyReads()).toBe(readsBefore + 1);
+    });
+    expect(screen.getByPlaceholderText('Backup password')).toBeInTheDocument();
+  });
+
   it('reports a download failure when the profile response is unsuccessful', async () => {
     mockGetProfileApi
       .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
@@ -1143,6 +1227,300 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       expect(mockToast).toHaveBeenCalledWith({ title: 'Failed to download backup', type: 'error' });
     });
     expect(cryptoService.deriveBEK).not.toHaveBeenCalled();
+  });
+
+  // -------------------------------------------------------------------------
+  // The file is checked before it is signed
+  // -------------------------------------------------------------------------
+
+  describe('the downloaded backup is checked before it is signed', () => {
+    const KEY_CHANGED = 'Your vault key changed. Reload the page and start again.';
+    const ACCOUNT_CHANGED =
+      'Your vault key or master password changed during the backup. Reload the page and start again.';
+    const PASSWORD_CHANGED =
+      'Your backup password changed after you entered it. Enter the current one and start again.';
+    const CHANGED_WRAPPER = {
+      encryptedBWK: 'changed-ebwk',
+      bwkIv: 'changed-biv',
+      bwkTag: 'changed-btag',
+      bwkSalt: 'changed-bsalt',
+    };
+
+    let saved: Blob[];
+    let restoreDom: () => void;
+
+    beforeEach(() => {
+      saved = [];
+      const { createObjectURL, revokeObjectURL } = URL;
+      URL.createObjectURL = (blob: Blob) => {
+        saved.push(blob);
+        return 'blob:mock';
+      };
+      URL.revokeObjectURL = vi.fn();
+      const click = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(() => undefined);
+      restoreDom = () => {
+        click.mockRestore();
+        URL.createObjectURL = createObjectURL;
+        URL.revokeObjectURL = revokeObjectURL;
+      };
+      serve(() => Promise.resolve({ data: JSON.stringify(serverBackup()) }));
+    });
+
+    afterEach(() => {
+      restoreDom();
+    });
+
+    /** Answer the download with `answer`, and the history with an empty page. */
+    function serve(answer: () => Promise<unknown>): void {
+      mockApiGet.mockImplementation((url: string) =>
+        url === '/backup/download'
+          ? answer()
+          : Promise.resolve({
+              data: {
+                success: true,
+                data: [],
+                pagination: { page: 1, limit: 10, total: 0, totalPages: 1 },
+              },
+            }),
+      );
+    }
+
+    const downloads = (): number =>
+      mockApiGet.mock.calls.filter(([url]) => url === '/backup/download').length;
+
+    async function download(): Promise<void> {
+      await openDownloadPrompt();
+      fireEvent.change(screen.getByPlaceholderText('Backup password'), {
+        target: { value: 'BackupPass!' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Download$/ }));
+      });
+    }
+
+    /** Refused: no file, no signature, no success, and exactly this said. */
+    function expectRefused(description: string): void {
+      expect(saved).toEqual([]);
+      expect(cryptoService.computeBackupHmac).not.toHaveBeenCalled();
+      expect(mockToast.mock.calls).toEqual([
+        [
+          {
+            title: 'Failed to download backup',
+            description: `${description} Nothing was saved.`,
+            type: 'error',
+          },
+        ],
+      ]);
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+      // The prompt stays for another try.
+      expect(screen.getByPlaceholderText('Backup password')).toBeInTheDocument();
+    }
+
+    it('saves nothing when the file’s own wrapped vault key is not the key this session holds', async () => {
+      // A rotation committed between the profile read and the download: the wrapper
+      // opens, to another key.
+      vi.mocked(cryptoService.vaultKeyEqualsRaw).mockResolvedValue(false);
+      await download();
+      expectRefused(KEY_CHANGED);
+      expect(vi.mocked(cryptoService.decryptVaultKey).mock.calls[0]?.slice(0, 3)).toEqual([
+        'account-evk',
+        'account-vki',
+        'account-vkt',
+      ]);
+    });
+
+    it('saves nothing when the file’s wrapped vault key does not open at all', async () => {
+      vi.mocked(cryptoService.decryptVaultKey).mockRejectedValue(new Error('GCM tag mismatch'));
+      await download();
+      expectRefused(KEY_CHANGED);
+    });
+
+    it.each(['encryptedVaultKey', 'vaultKeyIv', 'vaultKeyTag'])(
+      'saves nothing when the file carries no %s',
+      async (field) => {
+        serve(() =>
+          Promise.resolve({ data: JSON.stringify(serverBackup({ [field]: undefined })) }),
+        );
+        await download();
+        expectRefused(KEY_CHANGED);
+      },
+    );
+
+    it.each(['mek', 'vaultKey'])('saves nothing when this session holds no %s', async (held) => {
+      useAuthStore.setState({ [held]: null });
+      await download();
+      expectRefused(KEY_CHANGED);
+    });
+
+    it('saves nothing when the backup password changed after the signing key was derived', async () => {
+      // The file names the new backup key; the signature would be the old one's, so a
+      // restore would refuse it under either password.
+      serve(() =>
+        Promise.resolve({
+          data: JSON.stringify(serverBackup({ backupEncryption: CHANGED_WRAPPER })),
+        }),
+      );
+      await download();
+      expectRefused(PASSWORD_CHANGED);
+    });
+
+    it('saves nothing when the file names no backup key', async () => {
+      serve(() =>
+        Promise.resolve({ data: JSON.stringify(serverBackup({ backupEncryption: undefined })) }),
+      );
+      await download();
+      expectRefused(PASSWORD_CHANGED);
+    });
+
+    it.each([
+      ['the wrapped vault key', { encryptedVaultKey: 'rewrapped-evk' }],
+      ['the vault key’s generation', { vaultKeyVersion: 8 }],
+      ['the vault key’s generation, no longer reported', { vaultKeyVersion: undefined }],
+    ])('saves nothing when %s moved while the file was being downloaded', async (_name, moved) => {
+      mockGetProfileApi
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValue(profileWith(CONFIGURED_BACKUP, moved));
+      await download();
+      expect(mockGetProfileApi).toHaveBeenCalledTimes(3);
+      expectRefused(ACCOUNT_CHANGED);
+    });
+
+    it('saves nothing when the account cannot be read again before signing', async () => {
+      mockGetProfileApi
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValue({ data: { success: false } });
+      await download();
+      expectRefused(ACCOUNT_CHANGED);
+    });
+
+    it('saves a file whose copy of the vault key was wrapped again under the same backup key', async () => {
+      serve(() =>
+        Promise.resolve({
+          data: JSON.stringify(
+            serverBackup({
+              backupEncryption: {
+                ...ACCOUNT_BWK_WRAPPER,
+                bwkEncryptedVaultKey: 'fresh-copy',
+                bwkVaultKeyIv: 'fresh-iv',
+                bwkVaultKeyTag: 'fresh-tag',
+              },
+            }),
+          ),
+        }),
+      );
+      await download();
+      expect(saved).toHaveLength(1);
+      expect(mockToast.mock.calls).toEqual([
+        [{ title: 'Backup downloaded with integrity signature', type: 'success' }],
+      ]);
+    });
+
+    it('saves a file made just before a password change, signed by the key it names', async () => {
+      mockGetProfileApi
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockResolvedValue(profileWith({ ...CONFIGURED_BACKUP, ...CHANGED_WRAPPER }));
+      await download();
+      expect(saved).toHaveLength(1);
+      expect(JSON.parse(await saved[0]!.text())).toMatchObject({
+        backupEncryption: ACCOUNT_BWK_WRAPPER,
+        integrity: 'hmac-signature',
+      });
+      expect(vi.mocked(cryptoService.computeBackupHmac).mock.calls[0]?.[1]).toBe(ACCOUNT_BWK);
+    });
+
+    // --- a download belongs to the session that asked for it ---
+
+    async function settleTurn(release: () => void): Promise<void> {
+      await act(async () => {
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('asks for no backup once another account signed in while the password was checked', async () => {
+      const unwrap = held<ArrayBuffer>();
+      vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
+      await download();
+      await switchAccount();
+      await settleTurn(() => unwrap.resolve(ACCOUNT_BWK));
+
+      expect(downloads()).toBe(0);
+      expect(saved).toEqual([]);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('says nothing about a wrong password to the account that signed in meanwhile', async () => {
+      const unwrap = held<ArrayBuffer>();
+      vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
+      await download();
+      await switchAccount();
+      await settleTurn(() => unwrap.reject(new Error('GCM tag mismatch')));
+
+      expect(downloads()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('says nothing about unconfigured backups to the account that signed in meanwhile', async () => {
+      const read = held<unknown>();
+      mockGetProfileApi
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockReturnValueOnce(read.promise);
+      await download();
+      await switchAccount();
+      await settleTurn(() => read.resolve(profileWith({ isConfigured: false })));
+
+      expect(downloads()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('says nothing about a failure to the account that signed in meanwhile', async () => {
+      const answer = held<unknown>();
+      serve(() => answer.promise);
+      await download();
+      expect(downloads()).toBe(1);
+      await switchAccount();
+      await settleTurn(() => answer.reject(new Error('network')));
+
+      expect(saved).toEqual([]);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('says nothing about a file it refused to the account that signed in meanwhile', async () => {
+      const answer = held<unknown>();
+      serve(() => answer.promise);
+      await download();
+      await switchAccount();
+      await settleTurn(() =>
+        answer.resolve({
+          data: JSON.stringify(serverBackup({ backupEncryption: CHANGED_WRAPPER })),
+        }),
+      );
+
+      expect(saved).toEqual([]);
+      expect(cryptoService.computeBackupHmac).not.toHaveBeenCalled();
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('saves nothing, and says nothing, when the vault locked while the file was being signed', async () => {
+      const signature = held<string>();
+      vi.mocked(cryptoService.computeBackupHmac).mockReturnValueOnce(signature.promise);
+      await download();
+      expect(cryptoService.computeBackupHmac).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await useAuthStore.getState().lock();
+      });
+      await settleTurn(() => signature.resolve('hmac-signature'));
+
+      expect(saved).toEqual([]);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
   });
 
   it('clears the entered password when the download prompt is cancelled', async () => {
@@ -1793,6 +2171,601 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       );
     });
     expect(mockApiPost).not.toHaveBeenCalledWith('/backup/restore', expect.anything());
+  });
+
+  // =========================================================================
+  // A restore belongs to the session that started it
+  // =========================================================================
+
+  describe('a restore belongs to the session that started it', () => {
+    /**
+     * Signed under the ACCOUNT's own block, so no prompt interrupts it, and sealed under
+     * another vault key, so every row is re-encrypted: the long step a session can end in.
+     */
+    const SIGNED_FILE = {
+      items: [SAMPLE_ITEM],
+      folders: [SAMPLE_FOLDER],
+      encryptedVaultKey: 'evk',
+      vaultKeyIv: 'vkiv',
+      vaultKeyTag: 'vktag',
+      backupEncryption: {
+        encryptedBWK: CONFIGURED_BACKUP.encryptedBWK,
+        bwkIv: CONFIGURED_BACKUP.bwkIv,
+        bwkTag: CONFIGURED_BACKUP.bwkTag,
+        bwkSalt: CONFIGURED_BACKUP.bwkSalt,
+      },
+      integrity: 'sig-from-download',
+    };
+    const RESEALED = { encrypted: 'reenc', iv: 'reiv', tag: 'retag' };
+    const RESTORED = {
+      data: {
+        success: true,
+        data: { itemsRestored: 1, itemsSkipped: 0, foldersRestored: 1, foldersSkipped: 0 },
+      },
+    };
+    const CANCELLED = { title: 'Restore cancelled. Nothing was changed.', type: 'info' };
+
+    /** This account's key: an object, so every comparison below is by identity. */
+    let ownerKey: CryptoKey;
+
+    beforeEach(() => {
+      ownerKey = { kind: 'owner-vault-key' } as unknown as CryptoKey;
+      useAuthStore.setState({ vaultKey: ownerKey });
+      vi.mocked(cryptoService.vaultKeyEqualsRaw).mockResolvedValue(false);
+    });
+
+    const restoresSent = (): number =>
+      mockApiPost.mock.calls.filter(([url]) => url === '/backup/restore').length;
+    const resealKeys = (): unknown[] =>
+      vi.mocked(cryptoService.encryptData).mock.calls.map(([, key]) => key);
+
+    /** Start a restore and leave it in the re-encryption of its first row. */
+    async function holdAtReencryption(): Promise<Held<typeof RESEALED>> {
+      const seal = held<typeof RESEALED>();
+      vi.mocked(cryptoService.encryptData).mockReturnValueOnce(seal.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      expect(resealKeys()).toEqual([ownerKey]);
+      expect(restoresSent()).toBe(0);
+      return seal;
+    }
+
+    /** Start a restore and leave its request on the wire. */
+    async function holdAtRequest(): Promise<Held<unknown>> {
+      const answer = held<unknown>();
+      mockApiPost.mockImplementation((url: string) =>
+        url === '/backup/restore'
+          ? answer.promise
+          : Promise.resolve({ data: { success: true, data: null } }),
+      );
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      expect(restoresSent()).toBe(1);
+      return answer;
+    }
+
+    async function settle(release: () => void): Promise<void> {
+      await act(async () => {
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('sends nothing when another account signed in while the rows were being re-encrypted', async () => {
+      const seal = await holdAtReencryption();
+      await switchAccount();
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      // Said to nobody: the session on screen never asked for it. In particular it is
+      // not reported as a row that would not decrypt.
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(resealKeys()).not.toContain(OTHER_VAULT_KEY);
+      // The restore still reached its `finally`.
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+      expect(cryptoService.clearCryptoKey).toHaveBeenCalled();
+    });
+
+    it('never touches the new session’s key when the account changed while the profile was read', async () => {
+      const read = held<unknown>();
+      mockGetProfileApi
+        .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
+        .mockReturnValueOnce(read.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      expect(mockGetProfileApi).toHaveBeenCalledTimes(2);
+
+      await switchAccount();
+      await settle(() => read.resolve(profileWith(CONFIGURED_BACKUP)));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      // Stopped at the key capture: no key was opened, compared or sealed under.
+      expect(cryptoService.decryptVaultKey).not.toHaveBeenCalled();
+      expect(cryptoService.vaultKeyEqualsRaw).not.toHaveBeenCalled();
+      expect(resealKeys()).toEqual([]);
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('never touches the new session’s key when the account changed while the backup key was opened', async () => {
+      const unwrap = held<ArrayBuffer>();
+      vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      expect(cryptoService.decryptBWK).toHaveBeenCalledTimes(1);
+
+      await switchAccount();
+      await settle(() => unwrap.resolve(ACCOUNT_BWK));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(cryptoService.decryptVaultKey).not.toHaveBeenCalled();
+      expect(cryptoService.vaultKeyEqualsRaw).not.toHaveBeenCalled();
+      expect(resealKeys()).toEqual([]);
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('sends nothing once sign-out has started, while the key and the account are still in place', async () => {
+      // `logout()` waits for the server before it drops the vault key, so for that
+      // whole round trip only the cleared documents store says the session is ending.
+      const signedOut = held<unknown>();
+      mockApiPost.mockImplementation((url: string) =>
+        url === '/auth/logout' ? signedOut.promise : Promise.resolve(RESTORED),
+      );
+      const seal = await holdAtReencryption();
+      const leaving = useAuthStore.getState().logout();
+      expect(useAuthStore.getState()).toMatchObject({
+        vaultKey: ownerKey,
+        user: { userId: 'u1' },
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      await act(async () => {
+        signedOut.resolve({ data: { success: true, data: null } });
+        await leaving;
+      });
+    });
+
+    it('sends nothing, and says nothing, when the vault locked and was unlocked again meanwhile', async () => {
+      const seal = await holdAtReencryption();
+      await act(async () => {
+        await useAuthStore.getState().lock();
+        useAuthStore.setState({
+          isLocked: false,
+          vaultKey: { kind: 'reopened-vault-key' } as unknown as CryptoKey,
+        });
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing for another user id, whatever else matches', async () => {
+      const seal = await holdAtReencryption();
+      await act(async () => {
+        useAuthStore.setState({ user: { userId: 'u2', email: 'other@example.com' } });
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('cancels, saying so once, when this session’s own key was replaced before the request', async () => {
+      const seal = await holdAtReencryption();
+      await act(async () => {
+        useAuthStore.setState({
+          vaultKey: { kind: 'rotated-vault-key' } as unknown as CryptoKey,
+          vaultKeyVersion: 8,
+        });
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast.mock.calls).toEqual([[CANCELLED]]);
+      expect(useUIStore.getState().staleVaultKeyVersion).toBeNull();
+    });
+
+    it('cancels, saying so once, when the page was left before the request', async () => {
+      const seal = await holdAtReencryption();
+      await act(async () => {
+        cleanup();
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast.mock.calls).toEqual([[CANCELLED]]);
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('reports no success to the account that signed in while the request was out', async () => {
+      const answer = await holdAtRequest();
+      await switchAccount();
+      await settle(() =>
+        answer.resolve({
+          data: {
+            success: true,
+            data: {
+              ...RESTORED.data.data,
+              itemSkipReasons: [{ id: SAMPLE_ITEM._id, reason: 'storage_limit' }],
+            },
+          },
+        }),
+      );
+
+      expect(restoresSent()).toBe(1);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('raises neither a failure nor the reload notice over the account that signed in meanwhile', async () => {
+      // The refusal carries the FIRST account's key generation. Recorded, it would put a
+      // "reload to continue" banner nobody can dismiss over a session that saves fine.
+      const answer = await holdAtRequest();
+      await switchAccount();
+      await settle(() => answer.reject(staleVaultKeyRejection()));
+
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(useUIStore.getState().staleVaultKeyVersion).toBeNull();
+    });
+
+    it('still reports a request already sent when the page was left: a refusal', async () => {
+      const answer = await holdAtRequest();
+      await act(async () => {
+        cleanup();
+      });
+      await settle(() => answer.reject(staleVaultKeyRejection()));
+      expect(mockToast.mock.calls).toEqual([
+        [expect.objectContaining({ title: 'Failed to restore backup', type: 'error' })],
+      ]);
+      expect(useUIStore.getState().staleVaultKeyVersion).toBe(9);
+    });
+
+    it('still reports a request already sent when the page was left: a success', async () => {
+      const answer = await holdAtRequest();
+      await act(async () => {
+        cleanup();
+      });
+      await settle(() => answer.resolve(RESTORED));
+      expect(mockToast.mock.calls).toEqual([
+        [{ title: 'Backup restored successfully', type: 'success' }],
+      ]);
+    });
+
+    it('says nothing about a backup key that would not open once another account signed in', async () => {
+      const unwrap = held<ArrayBuffer>();
+      vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+
+      await switchAccount();
+      await settle(() =>
+        unwrap.reject(Object.assign(new Error('refused'), { name: 'OperationError' })),
+      );
+
+      expect(restoresSent()).toBe(0);
+      // Not "Incorrect backup password", which the new session would read as its own.
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('sends and says nothing when a restore waiting for an answer is declined by a sign-out', async () => {
+      const unsigned = { ...SIGNED_FILE, integrity: undefined };
+      await performRestore(unsigned, { unverified: 'leave' });
+      expect(screen.getByText(CONFIRM_UNVERIFIED)).toBeInTheDocument();
+
+      await switchAccount();
+      // The signed-out route is unmounted, which answers the prompt with a no.
+      await settle(() => cleanup());
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('says nothing about a signature that did not match once another account signed in', async () => {
+      const check = held<boolean>();
+      vi.mocked(cryptoService.verifyBackupHmac).mockReturnValueOnce(check.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+
+      await switchAccount();
+      await settle(() => check.resolve(false));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('says nothing when a lock answers the prompt for the user, and still zeroes the keys', async () => {
+      await performRestore({ ...SIGNED_FILE, integrity: undefined }, { unverified: 'leave' });
+      expect(screen.getByText(CONFIRM_UNVERIFIED)).toBeInTheDocument();
+      expect(zeroedKeys()).not.toContain(ACCOUNT_BWK);
+
+      await act(async () => {
+        await useAuthStore.getState().lock();
+      });
+      await settle(() => cleanup());
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(zeroedKeys()).toContain(ACCOUNT_BWK);
+    });
+
+    it('says the restore was cancelled when the page was left with the prompt open', async () => {
+      await performRestore({ ...SIGNED_FILE, integrity: undefined }, { unverified: 'leave' });
+      await settle(() => cleanup());
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast.mock.calls).toEqual([[CANCELLED]]);
+    });
+
+    it('raises no key-recovery warning over the account that signed in meanwhile', async () => {
+      const recovery = held<ArrayBuffer>();
+      vi.mocked(cryptoService.decryptVaultKey).mockReturnValueOnce(recovery.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      expect(cryptoService.decryptVaultKey).toHaveBeenCalledTimes(1);
+
+      await switchAccount();
+      await settle(() => recovery.reject(new Error('MEK mismatch')));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('says nothing about rows that would not decrypt once another account signed in', async () => {
+      const row = held<string>();
+      vi.mocked(cryptoService.decryptData).mockReturnValueOnce(row.promise);
+      await performRestore({ ...SIGNED_FILE, folders: [] }, { unverified: 'leave' });
+      expect(cryptoService.decryptData).toHaveBeenCalledTimes(1);
+
+      await switchAccount();
+      await settle(() => row.reject(new Error('refused')));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when the account changed while a folder was being re-encrypted', async () => {
+      const seal = held<typeof RESEALED>();
+      vi.mocked(cryptoService.encryptData)
+        .mockResolvedValueOnce(RESEALED)
+        .mockResolvedValueOnce(RESEALED)
+        .mockReturnValueOnce(seal.promise);
+      await performRestore(SIGNED_FILE, { unverified: 'leave' });
+      // The item's two fields, then the folder's name.
+      expect(cryptoService.encryptData).toHaveBeenCalledTimes(3);
+
+      await switchAccount();
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(0);
+      expect(mockToast).not.toHaveBeenCalled();
+    });
+
+    it('never claims nothing was changed for a cancellation raised after the request was sent', async () => {
+      const answer = await holdAtRequest();
+      await settle(() => answer.reject(new SessionOwnershipError('stale')));
+      expect(mockToast.mock.calls).toEqual([
+        [expect.objectContaining({ title: 'Failed to restore backup', type: 'error' })],
+      ]);
+    });
+
+    it('still reports a restore that committed before this session replaced its own key', async () => {
+      const answer = await holdAtRequest();
+      await act(async () => {
+        useAuthStore.setState({
+          vaultKey: { kind: 'rotated-vault-key' } as unknown as CryptoKey,
+          vaultKeyVersion: 8,
+        });
+      });
+      await settle(() => answer.resolve(RESTORED));
+      expect(mockToast.mock.calls).toEqual([
+        [{ title: 'Backup restored successfully', type: 'success' }],
+      ]);
+    });
+
+    it('goes on when only the access token was refreshed meanwhile', async () => {
+      const seal = await holdAtReencryption();
+      await act(async () => {
+        useAuthStore.setState({ accessToken: accessTokenFor('u1', 2) });
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restoresSent()).toBe(1);
+      expect(restoreBody()).toMatchObject({ vaultKeyVersion: 7 });
+      expect(restoredPayload().items?.[0]).toMatchObject({ encryptedData: 'reenc' });
+      // Every row sealed under the key of the session that started it.
+      expect(new Set(resealKeys())).toEqual(new Set([ownerKey]));
+      expect(mockToast.mock.calls).toEqual([
+        [{ title: 'Backup restored successfully', type: 'success' }],
+      ]);
+    });
+  });
+
+  // =========================================================================
+  // Every key the file and the session provide
+  // =========================================================================
+
+  describe('a restore opens each row with whichever key fits', () => {
+    const MASTER_RAW = new Uint8Array([0x01, 0x01]).buffer;
+    const COPY_RAW = new Uint8Array([0x02, 0x02]).buffer;
+    const LIVE = { kind: 'live' } as unknown as CryptoKey;
+    const MASTER = { kind: 'master-wrapper' } as unknown as CryptoKey;
+    const COPY = { kind: 'backup-copy' } as unknown as CryptoKey;
+    const WRAPPED = { encryptedVaultKey: 'evk', vaultKeyIv: 'vkiv', vaultKeyTag: 'vktag' };
+
+    /** Which key each ciphertext is under; anything else opens with none. */
+    let sealedUnder: Record<string, CryptoKey>;
+    /** Which raw keys are the live key. */
+    let liveRaw: ArrayBuffer[];
+
+    beforeEach(() => {
+      useAuthStore.setState({ vaultKey: LIVE });
+      sealedUnder = {};
+      liveRaw = [];
+      vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(MASTER_RAW);
+      vi.mocked(cryptoService.decryptVaultKeyWithBWK).mockResolvedValue(COPY_RAW);
+      vi.mocked(cryptoService.importVaultKey).mockImplementation((raw) =>
+        Promise.resolve(raw === MASTER_RAW ? MASTER : COPY),
+      );
+      vi.mocked(cryptoService.vaultKeyEqualsRaw).mockImplementation((_key, raw) =>
+        Promise.resolve(liveRaw.includes(raw)),
+      );
+      vi.mocked(cryptoService.decryptData).mockImplementation((text, _iv, _tag, key) =>
+        sealedUnder[text] === key
+          ? Promise.resolve(`plain ${text}`)
+          : Promise.reject(new Error('GCM tag mismatch')),
+      );
+    });
+
+    function itemUnder(key: CryptoKey, n: number, extra: Record<string, unknown> = {}) {
+      const [data, name] = [`d${String(n)}`, `n${String(n)}`];
+      sealedUnder[data] = key;
+      sealedUnder[name] = key;
+      return {
+        ...SAMPLE_ITEM,
+        _id: String(n).repeat(24),
+        encryptedData: data,
+        encryptedName: name,
+        ...extra,
+      };
+    }
+
+    const file = (rows: Record<string, unknown>, keys: Record<string, unknown> = WRAPPED) => ({
+      items: [],
+      folders: [],
+      ...keys,
+      backupEncryption: FILE_ENCRYPTION_META,
+      ...rows,
+    });
+    const titles = (): unknown[] =>
+      mockToast.mock.calls.map(([message]) => (message as { title: string }).title);
+    const keysTriedOn = (text: string): unknown[] =>
+      vi
+        .mocked(cryptoService.decryptData)
+        .mock.calls.filter(([encrypted]) => encrypted === text)
+        .map(([, , , key]) => key);
+
+    it('tries the wrapper’s key, then the copy’s, then the live one, and seals again only what is not live', async () => {
+      const liveRow = itemUnder(LIVE, 3);
+      await performRestore(file({ items: [itemUnder(MASTER, 1), itemUnder(COPY, 2), liveRow] }));
+      expect(restoredPayload().items).toEqual([
+        expect.objectContaining({ _id: '1'.repeat(24), encryptedData: 'reenc' }),
+        expect.objectContaining({ _id: '2'.repeat(24), encryptedData: 'reenc' }),
+        liveRow,
+      ]);
+      expect(keysTriedOn('d3')).toEqual([MASTER, COPY, LIVE]);
+      expect(vi.mocked(cryptoService.encryptData).mock.calls).toEqual([
+        ['plain d1', LIVE],
+        ['plain n1', LIVE],
+        ['plain d2', LIVE],
+        ['plain n2', LIVE],
+      ]);
+      expect(titles()).toEqual(['Backup restored successfully']);
+    });
+
+    it('sends verbatim a row the wrapper’s key opens when that key IS the live one, trying it once', async () => {
+      liveRaw = [MASTER_RAW, COPY_RAW];
+      const row = itemUnder(MASTER, 1);
+      await performRestore(
+        file({ items: [row, itemUnder({ kind: 'lost' } as unknown as CryptoKey, 2)] }),
+      );
+      expect(restoredPayload().items).toEqual([row]);
+      expect(cryptoService.encryptData).not.toHaveBeenCalled();
+      // One key under three names is one key: neither the copy nor the live handle is
+      // tried after it.
+      expect(keysTriedOn('d2')).toEqual([MASTER]);
+    });
+
+    it('opens the copy with the file’s backup key even when the wrapper opened, and lets every key go', async () => {
+      await performRestore(file({ items: [itemUnder(COPY, 1)] }));
+      expect(vi.mocked(cryptoService.decryptVaultKeyWithBWK).mock.calls[0]?.[3]).toBe(FILE_BWK);
+      expect(zeroedKeys()).toContain(MASTER_RAW);
+      expect(zeroedKeys().filter((key) => key === COPY_RAW)).toHaveLength(1);
+      const cleared = vi.mocked(cryptoService.clearCryptoKey).mock.calls.map(([key]) => key);
+      expect(cleared).toContain(MASTER);
+      expect(cleared).toContain(COPY);
+      expect(cleared).not.toContain(LIVE);
+    });
+
+    it('says nothing about a copy that does not open when the wrapper did', async () => {
+      vi.mocked(cryptoService.decryptVaultKeyWithBWK).mockRejectedValue(new Error('corrupt'));
+      await performRestore(file({ items: [itemUnder(MASTER, 1)] }));
+      expect(titles()).toEqual(['Backup restored successfully']);
+    });
+
+    it('zeroes a raw key it could not import, and goes on with the others', async () => {
+      vi.mocked(cryptoService.importVaultKey).mockRejectedValueOnce(new Error('not a key'));
+      await performRestore(file({ items: [itemUnder(COPY, 1)] }));
+      expect(zeroedKeys()).toContain(MASTER_RAW);
+      expect(restoredPayload().items).toHaveLength(1);
+    });
+
+    it('uses the copy of a file that carries no usable wrapper', async () => {
+      await performRestore(file({ items: [itemUnder(COPY, 1)] }, { encryptedVaultKey: 'evk' }));
+      expect(cryptoService.decryptVaultKey).not.toHaveBeenCalled();
+      expect(restoredPayload().items).toHaveLength(1);
+      // An incomplete wrapper is key material all the same: none of it is sent.
+      expect(String(restoreBody().data)).not.toContain('encryptedVaultKey');
+      expect(titles()).toEqual(['Backup restored successfully']);
+    });
+
+    it('sends nothing from a session that holds no vault key to seal under', async () => {
+      useAuthStore.setState({ vaultKey: null });
+      await performRestore(file({ items: [itemUnder(MASTER, 1)] }));
+      expect(mockApiPost).not.toHaveBeenCalledWith('/backup/restore', expect.anything());
+      expect(titles()).toEqual(['Restore cancelled. Nothing was changed.']);
+    });
+
+    it('never adds a list of previous passwords to a row that carried none', async () => {
+      // Sent with an overwrite, an empty list would erase the ones the account has.
+      await performRestore(
+        file({ items: [itemUnder(COPY, 1), itemUnder(COPY, 2, { passwordHistory: [] })] }),
+      );
+      const [without, empty] = restoredPayload().items ?? [];
+      expect(without).toMatchObject({ encryptedData: 'reenc' });
+      expect(without).not.toHaveProperty('passwordHistory');
+      expect(empty).toMatchObject({ passwordHistory: [] });
+    });
+
+    it('drops only the row, or the previous password, that cannot be sealed again', async () => {
+      const refuse = new Set(['plain n1', 'plain fn-bad', 'plain h-bad']);
+      vi.mocked(cryptoService.encryptData).mockImplementation((plaintext) =>
+        refuse.has(plaintext)
+          ? Promise.reject(new Error('seal failed'))
+          : Promise.resolve({ encrypted: `sealed ${plaintext}`, iv: 'reiv', tag: 'retag' }),
+      );
+      for (const text of ['h-bad', 'h-good', 'fn-bad', 'fn-good']) sealedUnder[text] = COPY;
+      const entry = (encryptedPassword: string) => ({
+        encryptedPassword,
+        iv: 'hi',
+        tag: 'ht',
+        changedAt: '2026-01-01T00:00:00.000Z',
+      });
+      await performRestore(
+        file({
+          items: [
+            itemUnder(COPY, 1),
+            itemUnder(COPY, 2, { passwordHistory: [entry('h-bad'), entry('h-good')] }),
+          ],
+          folders: [
+            { ...SAMPLE_FOLDER, encryptedName: 'fn-bad' },
+            { ...SAMPLE_FOLDER, _id: 'c'.repeat(24), encryptedName: 'fn-good' },
+          ],
+        }),
+      );
+      const { items, folders } = restoredPayload();
+      expect(items).toEqual([
+        expect.objectContaining({
+          _id: '2'.repeat(24),
+          encryptedData: 'sealed plain d2',
+          encryptedName: 'sealed plain n2',
+          passwordHistory: [{ ...entry('sealed plain h-good'), iv: 'reiv', tag: 'retag' }],
+        }),
+      ]);
+      expect(folders).toEqual([
+        expect.objectContaining({ _id: 'c'.repeat(24), encryptedName: 'sealed plain fn-good' }),
+      ]);
+      expect(titles()).toEqual([
+        'Backup restored. 2 undecryptable item(s)/folder(s) were skipped.',
+      ]);
+    });
   });
 
   it('recovers a cross-account vault key from the BWK-wrapped copy and re-encrypts the rows', async () => {
@@ -2486,11 +3459,10 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     expect(body?.newBwkEncryptedVaultKey).toBeDefined();
   });
 
-  it('names the generation even when this session holds no key and the wrapper is CLEARED', async () => {
-    // The `$unset` branch: a body with no wrapper triple clears the stored one,
-    // which is how a client legitimately drops a wrapper a rotation superseded.
-    // It is the same guarded address, so it carries the generation too — and the
-    // guard must not be decided from which fields the body happens to carry.
+  it('configures nothing when this session holds no key to make the backup copy from', async () => {
+    // A body without the copy makes the server remove the stored one. Only a rotation
+    // has a reason to ask for that (`settings-pages.test.tsx` pins its request); from
+    // here it would report success over a backup no other account can restore.
     mockGetProfileApi.mockResolvedValue(
       profileWith({ enabled: false, scheduleHour: 3, backupEmails: [], isConfigured: false }),
     );
@@ -2514,16 +3486,14 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     });
 
     await waitFor(() => {
-      expect(mockApiPost).toHaveBeenCalledWith(
-        '/backup/setup',
-        expect.objectContaining({ vaultKeyVersion: 7 }),
-      );
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Failed to setup backup encryption',
+        description: 'Vault is locked',
+        type: 'error',
+      });
     });
-    const body = mockApiPost.mock.calls.find((call) => call[0] === '/backup/setup')?.[1] as Record<
-      string,
-      unknown
-    >;
-    expect(body).not.toHaveProperty('bwkEncryptedVaultKey');
+    expect(mockApiPost).not.toHaveBeenCalledWith('/backup/setup', expect.anything());
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
   });
 
   /**
@@ -2642,7 +3612,7 @@ describe('BackupSettingsPage — every control has an accessible name', () => {
     vi.clearAllMocks();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor('u1'),
       user: { userId: 'u1', email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,

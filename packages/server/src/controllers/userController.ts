@@ -28,6 +28,7 @@ import {
   assertVaultKeyVersion,
   releaseVaultRotationLock,
   sendStaleVaultKey,
+  assertTenantRowLive,
   assertVaultNotRotating,
   getRequestContext,
   assertMasterPasswordProof,
@@ -38,6 +39,8 @@ import {
 import { canInvite } from '../utils/invitations.js';
 import { vaultQuotaBytes } from '../utils/vaultQuota.js';
 import { readStringCookie } from '../utils/cookies.js';
+import { liveSessionFilter } from '../utils/liveRefreshSessions.js';
+import { clearSessionCookies, isAnothersSession } from '../utils/sessionCookies.js';
 import { lockoutClearUpdate } from '../utils/lockout.js';
 import {
   verifySecondFactor,
@@ -45,7 +48,7 @@ import {
   type SecondFactorVerdict,
 } from '../utils/secondFactor.js';
 import { cryptoManager } from '../utils/cryptoManager.js';
-import { config, isProduction, twoFactorEncryptionKey } from '../config/index.js';
+import { config, twoFactorEncryptionKey } from '../config/index.js';
 import { REFRESH_COOKIE_NAME } from '../constants/index.js';
 import {
   APP_NAME,
@@ -484,25 +487,34 @@ export const updateNotificationPreferences = catchAsync(
 );
 
 /**
- * Thrown inside the transactional branch of {@link changePassword} to ABORT it
- * when the conditional vault-key write matched nothing.
+ * Thrown inside {@link changePassword}'s guarded span when the account the change
+ * was prepared for is no longer the one stored: its credential moved, its vault key
+ * did, or it is being erased.
  *
- * It exists because the refusal has to roll the transaction back rather than
- * return through it: the session revocation that ran a few lines earlier is in
- * the same transaction, and a change that did not happen must not sign the user
- * out of every device. `withTransaction` aborts on any throw and rethrows, so
- * this is caught immediately outside and turned into the recoverable 409.
+ * Two places throw it: the look at the credential before anything is revoked, and
+ * the transactional branch's write when it matched nothing. There the refusal has
+ * to roll the transaction back rather than return through it: the session
+ * revocation that ran a few lines earlier is in the same transaction, and a change
+ * that did not happen must not sign the user out of every device.
  *
- * Deliberately NOT a `StaleVaultKeyError`: the number that refusal has to carry
- * is the account's CURRENT generation, and the only way to learn it is a read
- * taken after the transaction has ended.
+ * It does not say WHICH of the three happened, on purpose. That takes a read of the
+ * account after the span has ended, and one read there answers every refusal.
  */
-class SupersededVaultKeyWrite extends Error {
+class SupersededAccountWrite extends Error {
   constructor() {
-    super('the vault key generation moved between the guard and the write');
-    this.name = 'SupersededVaultKeyWrite';
+    super('the account moved between the proof and the write');
+    this.name = 'SupersededAccountWrite';
   }
 }
+
+/**
+ * What a change is told when a reset or another change replaced the credential it
+ * had proved. NOT the wrong-proof sentence: the proof was right when it was checked,
+ * and the client treats that sentence as a typo.
+ */
+const CREDENTIAL_MOVED_MESSAGE =
+  'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+  'this change was not applied. Sign in with the newer password.';
 
 /**
  * Thrown inside {@link changePassword}'s guarded span when the account carries an
@@ -563,13 +575,12 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     throw httpErrors.unauthorized(MASTER_PASSWORD_PROOF_REFUSED_MESSAGE);
   }
 
-  // Minted BEFORE the guards below, even though a refused request throws both
+  // Minted BEFORE the guards below, even though a refused request throws it
   // away. `bcrypt.hash` has no side effects, so moving it up costs a refusal
   // nothing that matters (the limiter has already spent the caller's slot on
   // arrival) and takes its ~250-500 ms out of the one window neither guard
   // covers — see the guard pair's own note on that window.
   const newHash = await bcrypt.hash(body.newAuthHash, config.BCRYPT_ROUNDS);
-  const passwordChangedAt = new Date();
 
   // ── The vault-key guard pair ───────────────────────────────────────────────
   //
@@ -636,7 +647,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
   // to retry into its own unreleased lock and be told a finished request is
   // "already in progress" — the race `completeUpload` and `importVault` both
   // compute their outcome under the lock and render it afterwards to avoid.
-  let supersededMidWrite = false;
+  let superseded = false;
   let guardedVaultKeyVersion = 0;
   let staleVaultKey: StaleVaultKeyError | null = null;
   let interruptedRotationNotCarried = false;
@@ -689,11 +700,21 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     //   * pending wrapper, request carries its replacement -> move both together.
     //   * pending wrapper, request carries nothing -> refuse. See
     //     {@link InterruptedRotationNotCarried}.
-    const outstanding = await User.findById(userId)
+    //
+    // The same read looks at the credential once more. A reset takes no rotation lock
+    // and moves no generation, so neither guard above can see one that committed since
+    // the proof. Judged before the interrupted rotation, whose answer is about a
+    // credential the caller still has to hold, and before anything is revoked.
+    const outstanding = await User.findOne({
+      _id: userId,
+      authHash: user.authHash,
+      deletionPending: { $ne: true },
+    })
       .read('primary')
       .select('pendingEncryptedVaultKey')
       .lean();
-    const interruptedRotationOutstanding = outstanding?.pendingEncryptedVaultKey !== undefined;
+    if (outstanding === null) throw new SupersededAccountWrite();
+    const interruptedRotationOutstanding = outstanding.pendingEncryptedVaultKey !== undefined;
     if (interruptedRotationOutstanding && rewrappedPendingVaultKey === null) {
       throw new InterruptedRotationNotCarried();
     }
@@ -706,27 +727,39 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // filter would therefore refuse every legacy account for ever, which on THIS
     // endpoint is a master password that can never be changed again. The reason in
     // full, with the measurement, is in that helper's docblock.
+    //
+    // `authHash` and `deletionPending` make the look at the credential above safe the
+    // same way: a reset, or an erasure's claim, landing after it matches nothing.
     const vaultKeyWriteFilter = {
       _id: userId,
+      authHash: user.authHash,
+      deletionPending: { $ne: true },
       vaultKeyVersion: vaultKeyVersionFilter(guardedVaultKeyVersion),
     };
     // `vaultKeyVersion` is deliberately absent from the update: this flow re-wraps
     // the SAME vault key under a new MEK, so the generation names the same key
     // afterwards and must not move (see the field's docblock on `IUser`).
-    const vaultKeyWrite = {
-      $set: {
-        authHash: newHash,
-        encryptedVaultKey: body.newEncryptedVaultKey,
-        vaultKeyIv: body.newVaultKeyIv,
-        vaultKeyTag: body.newVaultKeyTag,
-        passwordChangedAt,
-        // Spread only when the account actually HAS an interrupted rotation, so
-        // the two wrappers move in the same write or not at all — and so an
-        // offered wrapper can never conjure one onto an account with none.
-        ...(interruptedRotationOutstanding && rewrappedPendingVaultKey !== null
-          ? rewrappedPendingVaultKey
-          : {}),
-      },
+    const vaultKeyWrite = () => {
+      // Taken where the write is made, and again for every run of the transaction:
+      // it is what refuses the access tokens already out (Passport compares it with
+      // their `iat`), so one taken earlier would let a token issued to the old
+      // password in between outlive it. `resetPassword` does the same.
+      const passwordChangedAt = new Date();
+      return {
+        $set: {
+          authHash: newHash,
+          encryptedVaultKey: body.newEncryptedVaultKey,
+          vaultKeyIv: body.newVaultKeyIv,
+          vaultKeyTag: body.newVaultKeyTag,
+          passwordChangedAt,
+          // Spread only when the account actually HAS an interrupted rotation, so
+          // the two wrappers move in the same write or not at all — and so an
+          // offered wrapper can never conjure one onto an account with none.
+          ...(interruptedRotationOutstanding && rewrappedPendingVaultKey !== null
+            ? rewrappedPendingVaultKey
+            : {}),
+        },
+      };
     };
 
     // Use a transaction (if supported by the MongoDB topology) so that both the
@@ -764,14 +797,14 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
           // recipient is suspended (its mailed links die) until the owner approves
           // the list again. In the transaction, so it commits with the password.
           suspendedRecipients = await suspendThirdPartyRecipients(userId, session);
-          const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite, { session });
+          const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite(), { session });
           if (result.matchedCount === 0) {
-            throw new SupersededVaultKeyWrite();
+            throw new SupersededAccountWrite();
           }
         });
       } catch (error) {
-        if (!(error instanceof SupersededVaultKeyWrite)) throw error;
-        supersededMidWrite = true;
+        if (!(error instanceof SupersededAccountWrite)) throw error;
+        superseded = true;
         // Aborted: the suspension was rolled back with everything else.
         suspendedRecipients = 0;
       } finally {
@@ -795,18 +828,18 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       // document it holds, which is exactly how a superseded wrapper used to land.
       // It also stops this branch backfilling `vaultKeyVersion: 0` onto a legacy
       // row as a side effect of hydration, which the transactional branch never
-      // did; the two branches now write the same four fields and nothing else.
-      // Validators are not requested, matching the transactional branch: the four
-      // written fields' Zod bounds (100 / 200 / 24 / 32) are exactly the model's,
-      // and `authHash` stores a 60-character bcrypt digest.
-      const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite);
-      supersededMidWrite = result.matchedCount === 0;
+      // did; the two branches now write the same fields and nothing else.
+      // Validators are not requested, matching the transactional branch: the Zod
+      // bounds of the wrapper fields (200 / 24 / 32) are exactly the model's, and
+      // `authHash` stores a 60-character bcrypt digest.
+      const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite());
+      superseded = result.matchedCount === 0;
       // Once more after the new credential is stored: a recipient-list update
       // proving the OLD password could have landed between the first suspension
       // and this write (its own write is conditioned on the credential it proved,
       // so none can land after it). The transactional branch needs no second pass:
       // the list update's write cannot interleave with the transaction's.
-      if (!supersededMidWrite) {
+      if (!superseded) {
         suspendedRecipients += await suspendThirdPartyRecipients(userId);
       }
     }
@@ -818,6 +851,8 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       interruptedRotationNotCarried = true;
     } else if (error instanceof StaleVaultKeyError) {
       staleVaultKey = error;
+    } else if (error instanceof SupersededAccountWrite) {
+      superseded = true;
     } else {
       throw error;
     }
@@ -828,6 +863,17 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // and be refused by a span that has already finished.
     await releaseVaultRotationLock(userId, rotationLockId);
   }
+
+  // Why a change that did not land did not, from ONE read of the primary. Before the
+  // suspension is recorded: for an account being erased nothing is, because a row
+  // written now could outlive it.
+  const current = superseded
+    ? await User.findById(userId)
+        .read('primary')
+        .select('authHash deletionPending vaultKeyVersion')
+        .lean()
+    : null;
+  if (superseded) assertTenantRowLive(current);
 
   if (suspendedRecipients > 0) {
     const suspendCtx = getRequestContext(req);
@@ -861,23 +907,26 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     return;
   }
 
-  if (supersededMidWrite) {
-    // The narrow interleaving the guard's read cannot see: a rotation committed
-    // between it and the write. Nothing about the password or the vault key was
-    // written. The revocation above HAS committed on the sequential branch (it
-    // has no transaction to abort), so the caller is signed out of every device
-    // over a change that did not happen — the same cost that branch's ordering
-    // already accepts for a crash between its two steps, and the reason the
-    // transactional branch aborts instead.
-    const current = vaultKeyVersionOf(
-      await User.findById(userId).read('primary').select('vaultKeyVersion').lean(),
-    );
+  if (current !== null) {
+    // Nothing about the password or the vault key was written. On the sequential
+    // branch the revocation above HAS committed when only the write itself missed (it
+    // has no transaction to abort), so the caller is signed out of every device over a
+    // change that did not happen — the same cost that branch's ordering already
+    // accepts for a crash between its two steps, and the reason the transactional
+    // branch aborts instead.
+    //
+    // The credential before the generation: whoever replaced it ended this session
+    // too, and a number would only send the client round again with a dead password.
+    if (current.authHash !== user.authHash) {
+      throw httpErrors.unauthorized(CREDENTIAL_MOVED_MESSAGE);
+    }
+    const currentVersion = vaultKeyVersionOf(current);
     logger.warn('A master-password change was refused: the vault key was rotated mid-request', {
       userId,
       guarded: guardedVaultKeyVersion,
-      current,
+      current: currentVersion,
     });
-    sendStaleVaultKey(res, new StaleVaultKeyError(current, 'rotated'));
+    sendStaleVaultKey(res, new StaleVaultKeyError(currentVersion, 'rotated'));
     return;
   }
 
@@ -1319,13 +1368,14 @@ export const regenerateBackupCodes = catchAsync(
 export const listSessions = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
 
-  // Only LIVE sessions (`usedAt: null`) are listed. A rotated row is left in
-  // place with `usedAt` set as a reuse-detection tombstone (§1.4), not a
-  // session — including them would inflate the count far past MAX_SESSIONS
-  // (an active session mints hundreds of rows/day) and disagree with the cap
-  // that `enforceSessionCap` enforces over exactly this same filtered set.
-  const tokens = await RefreshToken.find({ userId, usedAt: null })
-    .sort({ createdAt: -1 })
+  // Only LIVE sessions are listed. A rotated row is left in place with `usedAt`
+  // set as a reuse-detection tombstone (§1.4), not a session — including them
+  // would inflate the count far past MAX_SESSIONS (an active session mints
+  // hundreds of rows/day). An expired row can no longer be used, and stays only
+  // until the cleanup job reaches it. The filter is the one `enforceSessionCap`
+  // counts with, so the list and the cap can never disagree.
+  const tokens = await RefreshToken.find(liveSessionFilter(userId, new Date()))
+    .sort({ createdAt: -1, _id: -1 })
     .limit(MAX_SESSIONS)
     .lean();
 
@@ -1561,6 +1611,13 @@ export const deleteAccount = catchAsync(async (req: Request, res: Response): Pro
     verdict = checked;
   }
 
+  // Whose session the browser's cookie is: another tab may have signed in to a second
+  // account since. Asked before anything is marked, so that a read that fails refuses
+  // the deletion instead of reporting a finished one as an error.
+  const refreshToken = readStringCookie(req, REFRESH_COOKIE_NAME);
+  const cookieIsAnothers =
+    refreshToken !== undefined && (await isAnothersSession(hashToken(refreshToken), userId));
+
   // Phase 1: Mark user as pending deletion. If any subsequent step fails,
   // a background cleanup job can detect and complete the deletion. When a code
   // was verified, the mark is conditional on its step being unspent, so the same
@@ -1611,13 +1668,7 @@ export const deleteAccount = catchAsync(async (req: Request, res: Response): Pro
     );
   }
 
-  // Clear the refresh token cookie
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'strict' : 'lax',
-    path: '/api/v1',
-  });
+  if (!cookieIsAnothers) clearSessionCookies(res);
 
   logger.info('Account deleted', { userId });
 

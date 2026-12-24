@@ -11,7 +11,9 @@
  * 8.11 - Loading states for download and favorite operations
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { installTestClock, uninstallTestClock } from './clock';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 
@@ -186,9 +188,6 @@ vi.mock('../src/services/api/client', () => ({
   // only the authenticated /auth/verify-unlock probe.
   performTokenRefresh: vi.fn().mockResolvedValue('mock-access-token'),
   clearCsrfToken: vi.fn(),
-  // Matches the real fallback: with no Web Locks API (jsdom) the refresh runs
-  // directly. Cross-tab serialization is covered by `refresh-multitab.test.ts`.
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../src/stores/authStore', () => ({
@@ -309,6 +308,12 @@ beforeEach(async () => {
 // ==========================================================================
 // 8.1 - Boolean custom field in VaultItemForm
 // ==========================================================================
+
+loadBeforeTests(
+  () => import('../src/pages/AuditLogPage'),
+  () => import('../src/pages/BackupSettingsPage'),
+  () => import('../src/pages/SessionsPage'),
+);
 
 describe('Phase 8.1: VaultItemForm boolean custom field', () => {
   it('renders a checkbox when custom field type is "boolean"', async () => {
@@ -636,6 +641,8 @@ describe('Phase 8.9: UnlockScreen rate limiting feedback', () => {
     UnlockScreen = mod.UnlockScreen;
   });
 
+  afterEach(uninstallTestClock);
+
   it('renders the unlock form without lockout warnings initially', () => {
     renderWithRouter(<UnlockScreen />);
 
@@ -695,6 +702,8 @@ describe('Phase 8.9: UnlockScreen rate limiting feedback', () => {
 
     const input = screen.getByPlaceholderText('Enter your master password');
 
+    // The lockout lasts two seconds of a running clock.
+    installTestClock();
     // Make 5 failed attempts
     for (let i = 0; i < 5; i++) {
       fireEvent.change(input, { target: { value: `wrong${i}` } });
@@ -707,8 +716,9 @@ describe('Phase 8.9: UnlockScreen rate limiting feedback', () => {
 
     // After 5 failures, button should show lockout text
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /locked/i })).toBeInTheDocument();
+      expect(document.body).toHaveTextContent(/Locked \(2s\)/);
     });
+    expect(screen.getByRole('button', { name: /Locked \(2s\)/ })).toBeDisabled();
   });
 });
 

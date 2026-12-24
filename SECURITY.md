@@ -291,6 +291,41 @@ security posture, not a disclaimer.
   remembered for 7 days; one presented later is simply refused, with no entry and nothing revoked.
   An access token already issued to the copy is not revoked: it keeps working until it expires
   (`JWT_ACCESS_EXPIRY`, five minutes by default).
+- **Signing out beside a second account.** All tabs of a browser profile share one refresh cookie,
+  so after a second account signs in from another tab the cookie is that account's session. A
+  sign-out deletes a session only when it belongs to the account signing out; when the cookie is
+  another account's, that session and both cookies are left as they are. The other tabs are told
+  which account signed out by a hash of its id, and only that account's tabs sign out. The first
+  account's own session then stays valid on the server until it expires, although the browser no
+  longer holds its cookie. To end it sooner, sign in to that account again and revoke it on the
+  Sessions page. A tab still open for the first account learns of the switch the next time it
+  renews its access token (they last `JWT_ACCESS_EXPIRY`, five minutes by default): the new token
+  names the other account, so the tab drops it, signs out locally and says why. Until then it
+  works with the token it already has, which is its own. The accounts share one browser profile
+  and its storage, so the other account's tab can still be sent to the sign-in page by a reload.
+  Deleting an account follows the same rule for the cookies: it ends every session of the deleted
+  account and leaves another account's cookies in place.
+- **A sign-out the server never hears of.** Ending a session on the server takes a valid access
+  token, which a page never stores and which lasts `JWT_ACCESS_EXPIRY` (five minutes by
+  default). A page that holds none, after a reload for example, renews it first and then signs
+  out. It waits at most five seconds for the server and then signs out in the browser only: the
+  keys and the vault are gone from the page, but the session stays valid until it expires (7
+  days after its last renewal, or up to 30 days when remembered), for anyone who holds its
+  cookie: a copy of it, or this browser itself, which can still have it (worth knowing on a
+  shared computer). That is what happens when the server cannot be reached or refuses, when a
+  renewal in this tab or another is not answered within a few seconds, when the computer's clock
+  is more than a minute behind, when the page can no longer tell which account it is signed in
+  to, or when another tab of the account signs out at the same moment and is itself not heard.
+  A renewal already on its way is not called back, because its answer may carry the browser's only
+  valid cookie: when the server answers it after those five seconds, the session it renewed goes on
+  as a new one that nothing ended, valid just as long.
+  To end such a session, sign in again and revoke it on the Sessions page. Signing in, signing
+  out and renewing all change the one session cookie, so the tabs of a browser send these
+  requests one at a time. The wait is limited (ten seconds; three for a sign-out that holds a
+  valid token) and then the request goes ahead: a renewal stalled for longer, or a sign-out sent
+  beside a slow sign-in, can still replace or clear the cookie of that sign-in, which then ends
+  when it next has to be renewed. It cannot hand that tab another account's session, because the
+  owner of every renewed token is checked.
 - **The audit log's size.** A rate bounds how fast the log grows, not how large it gets, so the
   log is also bounded by size, and its entries come in two classes. **Activity** entries (what an
   account did to its own items, folders, documents and backups, and each vault lock and unlock) are capped at **100,000 per
@@ -341,7 +376,9 @@ security posture, not a disclaimer.
   offline (see _A weak master or backup password_): a backup file is as strong as the weaker of
   the two. A backup you
   **download from the browser** additionally carries an HMAC-SHA256 integrity signature,
-  computed under a key separated from the backup wrapping key by HKDF. A backup that
+  computed under a key separated from the backup wrapping key by HKDF, and only after the
+  browser has checked that the file carries the vault key the session holds and the backup
+  key block the entered password opened. A backup that
   **arrives by email** — the scheduled one, and the one the Back Up Now button sends — does
   not: it is assembled on the server, which has neither the backup password nor the key
   derived from it, so there is nothing there to sign with. That is why restoring an emailed
@@ -368,7 +405,11 @@ security posture, not a disclaimer.
   material the file itself carried — a backup from another account, or one taken before
   the backup password was changed — are both restored only after an **explicit
   confirmation** that names which of the two it is; until that is answered, nothing is
-  sent. A signature that no available key agrees with is refused outright, and the refusal
+  sent. None of this decides which key opens the rows: once the file is accepted, each row is
+  tried with the vault key from the file's master-key wrapper, then the one from its backup
+  copy, then the session's own, and AES-GCM refuses a wrong one. A key taken from a file only
+  ever opens that file's rows; it never becomes the account's.
+  A signature that no available key agrees with is refused outright, and the refusal
   deliberately does not claim tampering, because a file signed under a backup password
   other than the one entered fails in exactly the same way and nothing in the browser can
   tell those two apart. Two limits, stated rather than implied. The account's key anchors
@@ -1296,8 +1337,12 @@ Two of those writes are worth naming separately, because their remedy differs fr
 
 Uploading a document is the first, because a document's own key is wrapped in the browser under
 the vault key the browser holds. A refused upload is retried after the browser fetches the
-current key and re-wraps the document's key — without re-sending the file. A document is never
-stored under a key the account no longer has.
+current key and re-wraps the document's key — without re-sending the file. The server checks the
+key and saves the entry under a lock that keeps a rotation out, so that a document is not stored under
+a key the account no longer has. Two rare cases escape it: a completion that takes longer than the
+five minutes the lock lasts, usually because the storage service is that slow to join a large file,
+and an entry the database saves late, after its answer was lost (see **An upload whose answer is lost**
+below).
 
 **Changing your master password is the second, and it is the one that could cost the whole
 vault.** That operation does not create a wrapper beside the existing one; it replaces it. It
@@ -1342,7 +1387,9 @@ keeps every byte it has already uploaded; retrying re-reads the staging ledger, 
 re-sends none of them. A document completion takes that lock a step earlier than its key check
 needs, before it measures the account's storage quota, so the quota's read and the insert it
 permits are one decision per account: uploads finishing together can no longer each see room
-for themselves and all be kept past the limit.
+for themselves and all be kept past the limit. The lock lasts five minutes. Only the document
+completion depends on another service for its length, and one that takes longer loses both
+protections: a rotation can then run beside it, and another upload can be counted without it.
 
 For every other write the remedy is deliberately blunter. The refusal carries the generation the
 account is on, but the application does not use it to fetch the current key and carry on: the
@@ -1389,6 +1436,41 @@ so they never refuse a rotation. A page from an earlier release sends no IVs and
 Every read that decides one of these writes, or hands a session the wrapped key it unlocks with,
 is made against the primary of a replica set, so a deployment whose connection string prefers
 secondaries cannot answer it from a node that has not yet seen the latest rotation.
+
+### A rotation while a backup is being made
+
+A backup carries the account's wrapped vault key, and a copy of that key under the backup key, next
+to entries sealed under it. The keys and the entries are read at different moments, so a rotation
+in between used to give a file whose own keys did not open its entries, mailed or saved as a
+success. Every backup (a download, a manual one, a scheduled one) now reads its keys once, from the
+primary database, refuses to start while a rotation is running or unfinished, and reads them again
+after the last entry: if the vault key, the master password or the backup password changed, a
+download is refused, or cut off before its end when it has already begun, and a mailed one is not
+sent. The backup history says why for a backup that was to be mailed and for a download that was cut
+off; a download refused before it began leaves no entry there, only the message.
+
+A rotation also removes the stored copy of the key it replaces, in the write that stores the new
+one. Only the browser can make a copy of the new key, and only with the backup password; it used to
+be the browser's request that replaced the old copy, and when that request failed, every later
+backup carried a copy that opened nothing in it. A rotation made from this version on leaves either
+a copy of the new key or none, and Settings says when it leaves none (unless the page is closed
+before it can, or both the rotation's answer and the check after it are lost). A re-seal keeps the key and so the
+copy, and a password reset keeps the copy of the earlier key on purpose (see
+[After a master password reset](#after-a-master-password-reset)).
+
+**A copy that was already out of date before this version cannot be detected.** The server cannot
+open it, and nothing recorded that the browser's request had failed, so backups go on carrying it:
+they restore to this account while its master password is unchanged, but not to another one. The next rotation removes it, and Change
+Backup Password replaces it with a copy of the current key. If Settings lists unreadable entries,
+recover them first: that copy may be the only key that opens them.
+
+What this does not promise is that every entry in a backup opens. Entries that were already
+unreadable are carried as they are. On a database without transactions, a password reset that
+lands while a rotation is running discards the key that rotation is still moving entries to, and a
+backup made after it can hold entries under either key. A backup can also hold an entry whose
+creation was withdrawn a moment later because a rotation had begun, sealed under a key that is no
+longer the account's. And on a replica set, the primary's answer is not proof against a failover
+that rolls a write back.
 
 ### A rotation stopped part way through
 
@@ -1451,9 +1533,34 @@ being replaced. It mints a new one and keeps every entry, so everything sealed b
 stored but no longer opens: the vault hides those entries, and they still count against the
 storage quota.
 
+**A reset replaces only the password its link was mailed for.** The new password, the new wrapped
+vault key and the end of any unfinished rotation are one write, applied only while the stored
+password is still that one and the account is not being deleted. If the same link is submitted
+twice at once, or a password change finishes first, one of them is applied and the other is refused.
+A master-password change is held to the same condition, and a vault key rotation is applied only
+while the password it proved is still the stored one, so a request that proved the old password can
+put back neither that password nor a wrapped key. With transactions, a refused reset or change
+alters nothing. Without them (a standalone MongoDB), the check is repeated before anything
+is revoked, but one overtaken after that check has already ended every session, a new one included,
+forgotten every trusted device and recognised browser, and suspended the other backup recipients (a
+refused reset leaves no audit entry for that): the owner signs in again and approves the list again.
+
+That does not cover a tab left open since before a reset or a password change, in which the owner
+then types the new password: the vault key's version number has not moved, so the server cannot tell
+that the tab still holds the earlier keys. The browser checks that itself, against the wrapped key
+the account stores at that moment, and sends neither a master-password change nor a rotation that
+would store a wrapped key the account's password does not open, or one holding a vault key the
+account has replaced. It checks the vault key the same way before it sets up backup encryption or
+changes the backup password, since both store a copy of it. The check and the request are two
+steps, so a reset that lands between them is not seen, and a page from an earlier release does not
+check at all. **Ordinary saves are not covered.** A tab that still holds the key from before a reset
+can go on saving entries and documents, importing and restoring under it, until it locks or reads an
+entry saved since; the account's current key does not open what it saves meanwhile. After a reset,
+close or reload every other open tab.
+
 **One copy of the earlier key usually survives.** Setting up backup encryption stores a copy of the
 vault key sealed under the backup wrapping key, which only the backup password opens, and a reset
-does not touch it. Unless a rotation made since then replaced it, that copy is the key in use before
+does not touch it. Unless a rotation made since then removed it, that copy is the key in use before
 the reset. Settings, **Unreadable Entries**, offers to recover with it: the browser opens the copy
 with your backup password, re-seals under your current key exactly the entries only that copy opens
 (for a document, by re-wrapping its key), and sends that as an ordinary re-seal. Your current key does
@@ -1485,8 +1592,9 @@ entry with the counts, also when a later row fails after some were deleted. A st
 no key opens are listed, and deleted, on the Documents page as before.
 
 **What stays lost.** Entries sealed before the reset when no copy was stored, or when a later
-rotation had replaced it (a backup file made before the reset may still restore them, restored with
-Overwrite); and entries a crashed rotation had already re-sealed under the key it was moving to,
+rotation had removed it (a backup file made before the reset, or after it while the copy was still stored,
+may still restore them, restored with Overwrite, which also puts every other matching entry back to
+the backup's version); and entries a crashed rotation had already re-sealed under the key it was moving to,
 because a reset discards that key.
 
 ### Deleting a document, and why it cannot be undone
@@ -1555,7 +1663,27 @@ reset link or a new verification link for such an account mails nothing and answ
 any address, so the answer reveals nothing either. A
 document upload that completes while its own account is being erased (the owner deleting the
 account in another tab) is taken back, its row and its stored file, rather than left behind (a file
-the storage service refuses to delete at that moment is left to the hourly storage clean-up).
+the storage service refuses to delete at that moment is left to the hourly storage clean-up). An
+entry the database saves late is the exception, described next.
+
+**An upload whose answer is lost.** When the database restarts, times out or cannot confirm its
+copies while an upload is being completed, the server cannot know whether the entry was saved. It
+deletes the file only when the entry was certainly not saved, because the file may be the only copy
+of a document that now exists. What follows depends on what the database did:
+
+- **The entry was never saved.** Nothing names the file, and the hourly clean-up removes it once it
+  can prove that, after about a day with the default settings.
+- **The entry was saved.** The browser's next attempt is answered with the document once the entry is
+  there; an attempt that comes before that ends the upload, and the document appears in the list later.
+  If the entry
+  landed only while a vault key rotation was running, or after it, that rotation may not have
+  carried it, and the document can be sealed under a key the account no longer has: it is listed and
+  does not open.
+- **The entry was saved after an erasure of the account had finished.** Nothing removes that entry
+  afterwards, nor its file when the file was stored after the erasure had swept the account's files,
+  because the clean-up never deletes a file an entry names. The contents stay encrypted: the entry
+  holds the document's key only sealed under the vault key, and the erasure deleted the server's
+  sealed copies of that vault key. They are still data the erasure did not remove.
 
 On the server neither deletion is recoverable, and restoring a vault backup undoes neither; a
 full backup saved before it brings back the documents it holds, as new uploads. The same fact
@@ -1681,6 +1809,10 @@ file (`.hvbackup`). It is built in the browser and never emailed. What it is, an
 Residuals, stated so the feature is not trusted for more than it does:
 
 - **The idle auto-lock waits for it** while it runs in a visible tab (see **Auto-lock** below).
+- **A lock or a sign-out while a restore is being sent** cannot take it back: it may still be
+  stored, and nothing reports the result afterwards. Before that, a
+  restore of either kind (vault backup or full backup) checks that the session and the vault key it
+  was started under are still the ones in use, and is not sent when they are not.
 - **Pace.** A restore re-uploads every document, so it spends the account's upload and part
   budgets: roughly sixty documents per fifteen minutes. A large restore waits these out; it can
   stop, and running it again with Skip finishes it.
@@ -1693,6 +1825,15 @@ Residuals, stated so the feature is not trusted for more than it does:
 - **A server that answers with rate limits** can keep a visible job, and so the auto-lock pause,
   going for up to six waits of fifteen minutes per request. That server already serves the code
   this page runs, so it gains nothing it did not have.
+- **Its documents are opened with one key, not with every key the file holds:** the vault key sealed
+  under your master password when that opens, otherwise the copy sealed under the backup password,
+  and the key your session holds only when neither opens.
+  After a password reset that copy can still be the earlier key, and a full backup made then restores
+  its documents only to the same account, and only while its master password stays the same; on
+  another account, or after a password change, none of them opens, and each is reported as not
+  restored. Before making one after a reset, recover the entries listed under Unreadable Entries
+  in Settings, and then use Change Backup Password, in that order: the second step replaces the copy
+  the first one needs.
 - **A full backup made before a permanent delete or an account erasure still holds that
   document,** encrypted, for as long as the file is kept.
 
@@ -1855,8 +1996,15 @@ application on the machine and, on some systems, with clipboard-history tools an
 devices via clipboard sync. H-Vault reduces the exposure window but cannot eliminate it.
 
 - Every copy of secret material goes through one guard, which erases the clipboard after
-  the `clipboardClearTimeout` setting (5 to 300 seconds, default 30) and on vault lock,
-  logout, or the tab being closed for good.
+  the `clipboardClearTimeout` setting (5 to 300 seconds, default 30) and on vault lock or
+  logout. Closing the tab for good also asks for an erase, but only as a best effort: a page
+  that is going away may never get to run it, so lock the vault before closing the tab if a
+  copied secret matters.
+- **A lock or logout during a copy erases that copy too.** If the browser is still writing the
+  secret, or the copy is waiting for an earlier erase to finish, the write completes and the
+  erase follows it at once. One further limit: H-Vault stops waiting for a write the browser
+  has not answered after ten seconds and erases then, so a write that lands even later leaves
+  the secret on the clipboard with nothing scheduled to remove it.
 - **Backgrounding the window deliberately does not erase it.** Switching tabs, minimising,
   or being covered by another window is how you get to the application you are pasting
   into, so the deadline, not the visibility change, decides when the secret goes.
@@ -1877,7 +2025,8 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   Safari — your next click or keypress in H-Vault. In practice that means the erase lands
   the next time you interact with the app. Until then the secret is still on the clipboard.
   Locking or logging out _yourself_ (a real click, or `Ctrl`+`L`) erases it immediately on
-  every engine, because that write happens inside your own keypress. An **idle auto-lock** is
+  every engine, because that write happens inside your own keypress; when a copy is still being
+  written, the erase follows it and may need that next interaction. An **idle auto-lock** is
   timer-driven, so on Firefox and Safari its erase is retried at your next interaction like
   any other.
 - **The erase is unconditional and cannot verify what it is erasing.** Confirming that the

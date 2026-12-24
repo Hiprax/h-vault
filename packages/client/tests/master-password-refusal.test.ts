@@ -43,6 +43,9 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 
 import { useAuthStore } from '../src/stores/authStore';
 import { api, clearCsrfToken } from '../src/services/api/client';
+import { accessTokenFor } from './support/accessTokens';
+
+const USER = { userId: 'user-1', email: 'vault@example.com' };
 
 /** Every request the adapter saw, by URL, in order. */
 let seen: string[] = [];
@@ -86,7 +89,10 @@ const mockAdapter: AxiosAdapter = async (config) => {
   seen.push(url);
   if (url === '/auth/refresh') {
     if (refreshGate !== null) await refreshGate;
-    return ok({ data: { accessToken: `fresh-${String(count('/auth/refresh'))}` } }, config);
+    return ok(
+      { data: { accessToken: accessTokenFor(USER.userId, count('/auth/refresh')) } },
+      config,
+    );
   }
   if (url === '/proof') return proofAnswer(count('/proof'), config);
   if (url === '/expired-then-fine') {
@@ -116,14 +122,14 @@ beforeEach(() => {
   axios.defaults.adapter = mockAdapter;
   useAuthStore.setState({
     accessToken: 'live-token',
-    user: { userId: 'user-1', email: 'vault@example.com' },
+    user: USER,
     isAuthenticated: true,
     isLocked: false,
   });
 });
 
 afterEach(() => {
-  // A refresh left open would keep the interceptor's module-level `isRefreshing`
+  // A refresh left open would keep the interceptor's module-level `refreshInFlight`
   // set and queue every later test's 401 behind it.
   releaseRefresh();
   restoreAdapter(api.defaults, originalApiAdapter);
@@ -190,6 +196,9 @@ describe('every other 401 still refreshes the session and retries', () => {
     `${MASTER_PASSWORD_PROOF_REFUSED_MESSAGE}.`,
     `Unauthorized: ${MASTER_PASSWORD_PROOF_REFUSED_MESSAGE}`,
     'Invalid or expired token',
+    // A password change that lost to a reset: the session may be gone, so it is asked.
+    'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+      'this change was not applied. Sign in with the newer password.',
   ]) {
     it(`a 401 saying "${message}" is refreshed and replayed once`, async () => {
       proofAnswer = (attempt, config) =>
@@ -200,7 +209,7 @@ describe('every other 401 still refreshes the session and retries', () => {
       expect(res.status).toBe(200);
       expect(count('/auth/refresh')).toBe(1);
       expect(count('/proof')).toBe(2);
-      expect(useAuthStore.getState().accessToken).toBe('fresh-1');
+      expect(useAuthStore.getState().accessToken).toBe(accessTokenFor(USER.userId, 1));
     });
   }
 

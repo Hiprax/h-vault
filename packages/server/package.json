@@ -21,7 +21,7 @@
     "test:observability": "vitest run --config vitest.observability.config.ts",
     "type-check": "tsc --noEmit --incremental --tsBuildInfoFile ../../.cache/tsbuildinfo/server.src.tsbuildinfo && tsc -p tsconfig.test.json",
     "create-indexes": "tsx scripts/create-indexes.ts",
-    "seed-breaches": "tsx src/cli/seedBreaches.ts",
+    "seed-breaches": "node --import tsx src/cli/seedBreaches.ts",
     "invite": "tsx src/cli/invite.ts"
   },
   "dependencies": {
@@ -29,7 +29,7 @@
     "@hiprax/crypto": "^1.9.1",
     "@hiprax/errors": "^0.8.1",
     "@hiprax/logger": "^1.3.1",
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",

@@ -75,7 +75,6 @@ vi.mock('../src/services/api/client', () => ({
   // `api.post` here only ever sees the authenticated /auth/verify-unlock probe.
   performTokenRefresh: vi.fn(),
   clearCsrfToken: vi.fn(),
-  withRefreshLock: <T,>(run: () => Promise<T>): Promise<T> => run(),
 }));
 
 vi.mock('../src/services/crypto/cryptoService', () => ({
@@ -144,6 +143,7 @@ import { useVaultStore } from '../src/stores/vaultStore';
 import { api, performTokenRefresh } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { FileTooLargeError } from '../src/services/crypto/fileCryptoService';
+import { installTestClock } from './clock';
 
 /* -------------------------------------------------------------------------- */
 /*  Shared store harness                                                       */
@@ -263,15 +263,9 @@ describe('UnlockScreen — client-side unlock rate limiting', () => {
 
     renderRouted(<UnlockScreen />);
 
-    // Bracket the instant the 5th failure's applyLockout computes `until`
-    // (Date.now() + 2000). `before` is captured just before that final submit
-    // and `after` just after the cooldown renders, so asserting `until` against
-    // these captured bounds — rather than a fresh Date.now() at assertion time —
-    // is robust to however long the async flow takes under load (the old
-    // `until > Date.now()` left only a 2s budget that a slow CI run can blow).
-    let before = 0;
+    // On a running clock "(2s)" stays on the button for a single second.
+    installTestClock();
     for (let i = 1; i <= 5; i++) {
-      if (i === 5) before = Date.now();
       await submitPassword('wrong');
       await waitFor(() => {
         expect(mockUnlock).toHaveBeenCalledTimes(i);
@@ -280,17 +274,14 @@ describe('UnlockScreen — client-side unlock rate limiting', () => {
 
     // 5 attempts => 2^(5-5) * 2 = 2 seconds.
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/Too many failed attempts.*2s/s);
+      expect(document.body).toHaveTextContent(/Locked \(2s\)/);
     });
+    expect(screen.getByRole('alert')).toHaveTextContent(/Too many failed attempts.*2s/s);
     expect(screen.getByRole('button', { name: /Locked \(2s\)/ })).toBeDisabled();
-    const after = Date.now();
 
     // Persisted to localStorage (not sessionStorage) so a new tab cannot bypass it.
     expect(localStorage.getItem(ATTEMPTS_KEY)).toBe('5');
-    // 2s lockout: `until` = T + 2000 for some T in [before, after].
-    const until = Number(localStorage.getItem(LOCKOUT_KEY));
-    expect(until).toBeGreaterThanOrEqual(before + 2000);
-    expect(until).toBeLessThanOrEqual(after + 2000);
+    expect(localStorage.getItem(LOCKOUT_KEY)).toBe(String(Date.now() + 2000));
   });
 
   it('refuses to submit — and hits no endpoint — while a lockout is active', async () => {
@@ -317,6 +308,7 @@ describe('UnlockScreen — client-side unlock rate limiting', () => {
 
   it('restores an in-progress lockout from localStorage across a remount', () => {
     setupUnlock();
+    installTestClock();
     localStorage.setItem(ATTEMPTS_KEY, '7');
     localStorage.setItem(LOCKOUT_KEY, String(Date.now() + 8_000));
 

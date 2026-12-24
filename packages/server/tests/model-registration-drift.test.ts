@@ -45,12 +45,14 @@ describe('model registration drift', () => {
     ).toEqual([]);
   });
 
-  it('names the document-store models specifically, since they are the newest pair', () => {
+  it('names the document-store models specifically, since they are the newest', () => {
     // Called out by name for the same reason `migrations.test.ts` names Migration
     // and TrustedDevice: the loop above is only as good as the list it walks, and
     // a model dropped from BOTH lists at once would pass it in silence.
     expect(registeredByDatabaseConfig.has('Document')).toBe(true);
     expect(registeredByDatabaseConfig.has('DocumentUpload')).toBe(true);
+    expect(registeredByDatabaseConfig.has('DocumentUploadAbort')).toBe(true);
+    expect(indexedModels.map((entry) => entry.name)).toContain('DocumentUploadAbort');
   });
 
   it('snapshots a real set, so the comparison is not passing on an empty one', () => {

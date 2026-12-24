@@ -121,8 +121,9 @@ export default defineConfig({
         'src/server.ts',
         // Process entry point: connects to Mongo, acquires the breach-seed job
         // lock, traps SIGINT/SIGTERM and runs the corpus import as a side effect
-        // of import — the same class as `src/server.ts`. Its testable logic (arg
-        // parsing) lives in `cli/seedBreachesArgs.ts`, which stays MEASURED.
+        // of import — the same class as `src/server.ts`. Everything testable lives
+        // in `cli/seedBreachesArgs.ts` (flag parsing) and `cli/seedBreachesCli.ts`
+        // (validation, connection, lock, signals, exit status), which stay MEASURED.
         'src/cli/seedBreaches.ts',
       ],
       thresholds: {

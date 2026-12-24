@@ -137,7 +137,6 @@ vi.mock('../src/services/health/healthResultsStore', () => ({
   loadHealthResults: vi.fn().mockResolvedValue(null),
   saveBreachResults: vi.fn().mockResolvedValue(undefined),
   saveStrengthScores: vi.fn().mockResolvedValue(undefined),
-  clearHealthResults: vi.fn().mockResolvedValue(undefined),
 }));
 
 // ---------------------------------------------------------------------------

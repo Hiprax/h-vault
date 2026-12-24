@@ -148,6 +148,9 @@ import { useDocumentsStore } from '../src/stores/documentsStore';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { FULL_BACKUP_MAGIC } from '../src/services/backup/fullBackupMagic';
 import type { DocumentRestoreReport } from '../src/services/backup/restoreFullBackupDocuments';
+import { OTHER_VAULT_KEY, held, switchAccount } from './support/restoringSession';
+import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -329,7 +332,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   docsConfig.current = { enabled: true };
   useAuthStore.setState({
-    accessToken: 'test-token',
+    accessToken: accessTokenFor('u1'),
     user: { userId: 'u1', email: 'test@example.com' },
     isAuthenticated: true,
     isLocked: false,
@@ -401,6 +404,8 @@ beforeEach(() => {
 });
 
 // ---------------------------------------------------------------------------
+
+loadBeforeTests(() => import('../src/pages/BackupSettingsPage'));
 
 describe('Backup Configuration explains every option', () => {
   it('lists what each control does, each line its own sentence that names the control first', async () => {
@@ -585,7 +590,9 @@ describe('the Full Backup panel', () => {
     expect(job.openFullBackupTarget).toHaveBeenCalledTimes(1);
 
     await waitFor(() => expect(job.createFullBackup).toHaveBeenCalledTimes(1));
-    expect(job.createFullBackup.mock.calls[0]?.[1]).toMatchObject({ signingKey: SIGNING_KEY });
+    expect(job.createFullBackup.mock.calls[0]?.[1]).toMatchObject({
+      signer: { key: SIGNING_KEY, wrapper: BACKUP_BLOCK },
+    });
     expect(screen.getByTestId('full-backup-status')).toHaveTextContent(
       'Making a full backup. Keep this page open until it finishes.',
     );
@@ -612,6 +619,44 @@ describe('the Full Backup panel', () => {
     expect(screen.queryByTestId('full-backup-panel')).toBeNull();
     // The control that had the focus went with the panel; it comes back here.
     expect(screen.getByRole('button', { name: 'Full Backup' })).toHaveFocus();
+  });
+
+  it('names the backup key it derived the signer from, even when the password changes before Save', async () => {
+    await renderBackup();
+    await openPanelAndContinue();
+    // Changed elsewhere while the panel waits: the run is told what the signer IS, so
+    // it can see that the file the server now builds names another key.
+    mockGetProfileApi.mockResolvedValue(
+      profile({
+        backup: {
+          enabled: false,
+          scheduleHour: 3,
+          backupRecipients: [],
+          isConfigured: true,
+          encryptedBWK: 'changed-ebwk',
+          bwkIv: 'changed-biv',
+          bwkTag: 'changed-btag',
+          bwkSalt: 'changed-bsalt',
+        },
+      }),
+    );
+    job.createFullBackup.mockResolvedValue({
+      saved: false,
+      stop: 'backup-password-changed',
+      message:
+        'Your backup password changed after you entered it. Enter the current one and start again.',
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Save full backup/ }));
+    });
+
+    const options = job.createFullBackup.mock.calls[0]?.[1] as { signer: { key: CryptoKey } };
+    expect(options).toMatchObject({ signer: { wrapper: BACKUP_BLOCK } });
+    expect(options.signer.key).toBe(SIGNING_KEY);
+    expect(screen.getByTestId('full-backup-status')).toHaveTextContent(
+      'Your backup password changed after you entered it. Enter the current one and start again. Nothing was saved.',
+    );
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
   });
 
   it('says backup encryption is not configured when the account no longer has it at Continue', async () => {
@@ -881,6 +926,58 @@ describe('restoring a full backup through the same form', () => {
     expect(screen.queryByLabelText('Backup File')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByTestId('document-restore-status')).toBeNull();
+  });
+
+  describe('gives the documents the one key the file was made with', () => {
+    const MASTER_RAW = new Uint8Array([0x01, 0x01]).buffer;
+    const COPY_RAW = new Uint8Array([0x02, 0x02]).buffer;
+    const FROM_COPY = { kind: 'from-the-copy' } as unknown as CryptoKey;
+
+    beforeEach(() => {
+      job.openFullBackupFile.mockImplementation(() => {
+        const opened = openedBackup();
+        opened.manifest.vault.backupEncryption = {
+          ...BACKUP_BLOCK,
+          bwkEncryptedVaultKey: 'copy',
+          bwkVaultKeyIv: 'copy-iv',
+          bwkVaultKeyTag: 'copy-tag',
+        } as typeof BACKUP_BLOCK;
+        return Promise.resolve(opened);
+      });
+      vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(MASTER_RAW);
+      vi.mocked(cryptoService.decryptVaultKeyWithBWK).mockResolvedValue(COPY_RAW);
+      vi.mocked(cryptoService.importVaultKey).mockImplementation((raw) =>
+        Promise.resolve(raw === MASTER_RAW ? BACKUP_VAULT_KEY : FROM_COPY),
+      );
+      vi.mocked(cryptoService.vaultKeyEqualsRaw).mockImplementation((_key, raw) =>
+        Promise.resolve(raw === MASTER_RAW),
+      );
+      vi.mocked(cryptoService.encryptData).mockResolvedValue({
+        encrypted: 'e',
+        iv: 'i',
+        tag: 't',
+      });
+    });
+
+    async function documentsKey(): Promise<unknown> {
+      await renderBackup();
+      await startRestore(fullBackupFile());
+      expect(job.restoreFullBackupDocuments).toHaveBeenCalledTimes(1);
+      return (job.restoreFullBackupDocuments.mock.calls[0]?.[0] as { backupVaultKey: CryptoKey })
+        .backupVaultKey;
+    }
+
+    it('takes the wrapper’s key when the copy holds another one, as after a password reset', async () => {
+      // Every document in the file was sealed under the wrapper's key; the copy still
+      // holds the key from before the reset, and opens none of them.
+      expect(await documentsKey()).toBe(BACKUP_VAULT_KEY);
+      expect(cryptoService.decryptVaultKeyWithBWK).toHaveBeenCalledTimes(1);
+    });
+
+    it('takes the copy’s key when the wrapper does not open, as for another account’s backup', async () => {
+      vi.mocked(cryptoService.decryptVaultKey).mockRejectedValue(new Error('another master key'));
+      expect(await documentsKey()).toBe(FROM_COPY);
+    });
   });
 
   it('lets go of the password and both wrapping keys before the documents are restored', async () => {
@@ -1219,6 +1316,167 @@ describe('restoring a full backup through the same form', () => {
     });
     expect(restorePostCount()).toBe(0);
     expect(job.restoreFullBackupDocuments).not.toHaveBeenCalled();
+  });
+
+  describe('belongs to the session that started it', () => {
+    const RESEALED = { encrypted: 'reenc', iv: 'reiv', tag: 'retag' };
+    const RESTORED = {
+      data: {
+        success: true,
+        data: {
+          itemsRestored: 1,
+          itemsSkipped: 0,
+          foldersRestored: 0,
+          foldersSkipped: 0,
+          itemSkipReasons: [],
+          folderSkipReasons: [],
+          folderIdMap: FOLDER_MAP,
+        },
+      },
+    };
+
+    beforeEach(() => {
+      // The backup's key is not this account's, so its rows are re-encrypted.
+      vi.mocked(cryptoService.vaultKeyEqualsRaw).mockResolvedValue(false);
+      vi.mocked(cryptoService.encryptData).mockResolvedValue(RESEALED);
+    });
+
+    async function settle(release: () => void): Promise<void> {
+      await act(async () => {
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    /** Nothing at all happened on behalf of the restore after its session ended. */
+    function expectNothingDone(requestsSent: number): void {
+      expect(restorePostCount()).toBe(requestsSent);
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(useVaultStore.getState().fetchFolders).not.toHaveBeenCalled();
+      expect(useVaultStore.getState().fetchItems).not.toHaveBeenCalled();
+      expect(job.restoreFullBackupDocuments).not.toHaveBeenCalled();
+      const sealedUnder = vi.mocked(cryptoService.encryptData).mock.calls.map(([, key]) => key);
+      expect(sealedUnder).not.toContain(OTHER_VAULT_KEY);
+    }
+
+    it('sends nothing and restores no document when the account changed during the re-encryption', async () => {
+      const seal = held<typeof RESEALED>();
+      vi.mocked(cryptoService.encryptData).mockReturnValueOnce(seal.promise);
+      await renderBackup();
+      await startRestore(fullBackupFile());
+      expect(cryptoService.encryptData).toHaveBeenCalledTimes(1);
+
+      await switchAccount();
+      await settle(() => seal.resolve(RESEALED));
+
+      expectNothingDone(0);
+      expect(cryptoService.clearCryptoKey).toHaveBeenCalledWith(BACKUP_VAULT_KEY);
+    });
+
+    it.each([
+      [
+        'its container was opened',
+        () => {
+          const step = held<OpenedBackup>();
+          job.openFullBackupFile.mockReturnValueOnce(step.promise);
+          return () => step.resolve(openedBackup());
+        },
+      ],
+      [
+        'the profile was read',
+        () => {
+          const step = held<unknown>();
+          mockGetProfileApi.mockReturnValueOnce(step.promise);
+          return () => step.resolve(profile());
+        },
+      ],
+      [
+        'the backup key was opened',
+        () => {
+          const step = held<ArrayBuffer>();
+          vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(step.promise);
+          return () => step.resolve(BWK);
+        },
+      ],
+    ])(
+      'never touches the new session’s key when the account changed while %s',
+      async (_label, hold) => {
+        await renderBackup();
+        const release = hold();
+        await startRestore(fullBackupFile());
+        await switchAccount();
+        mockGetProfileApi.mockClear();
+        await settle(release);
+
+        expectNothingDone(0);
+        // The typed backup password is never tried on the new account's backup key.
+        expect(mockGetProfileApi).not.toHaveBeenCalled();
+        expect(cryptoService.decryptVaultKey).not.toHaveBeenCalled();
+        expect(cryptoService.vaultKeyEqualsRaw).not.toHaveBeenCalled();
+        expect(cryptoService.encryptData).not.toHaveBeenCalled();
+      },
+    );
+
+    it('starts no refresh and no document when the account changed while the vault part was being stored', async () => {
+      const answer = held<unknown>();
+      mockApiPost.mockImplementation((url: string) =>
+        url === '/backup/restore'
+          ? answer.promise
+          : Promise.resolve({ data: { success: true, data: null } }),
+      );
+      await renderBackup();
+      await startRestore(fullBackupFile());
+      expect(restorePostCount()).toBe(1);
+
+      await switchAccount();
+      await settle(() => answer.resolve(RESTORED));
+
+      expectNothingDone(1);
+      expect(screen.queryByTestId('document-restore-status')).toBeNull();
+    });
+
+    it('still says how far the documents got when the vault locks while they are being restored', async () => {
+      job.restoreFullBackupDocuments.mockImplementation(async () => {
+        await useAuthStore.getState().lock();
+        return report({
+          uploaded: 1,
+          notAttempted: 1,
+          stopped: { stop: 'vault-locked', message: 'The vault locked or you signed out.' },
+        });
+      });
+      await renderBackup();
+      await startRestore(fullBackupFile());
+      expect(mockToast).toHaveBeenCalledWith({
+        title:
+          'Restoring documents stopped: The vault locked or you signed out. 1 uploaded, 0 taken out of the trash, 0 updated, 0 already here. 1 not reached; run the same restore again with Skip to finish.',
+        type: 'warning',
+      });
+    });
+
+    it('restores everything when only the access token was refreshed meanwhile', async () => {
+      const seal = held<typeof RESEALED>();
+      vi.mocked(cryptoService.encryptData).mockReturnValueOnce(seal.promise);
+      await renderBackup();
+      await startRestore(fullBackupFile());
+      await act(async () => {
+        useAuthStore.setState({ accessToken: accessTokenFor('u1', 2) });
+      });
+      await settle(() => seal.resolve(RESEALED));
+
+      expect(restorePostCount()).toBe(1);
+      const sealedUnder = vi.mocked(cryptoService.encryptData).mock.calls.map(([, key]) => key);
+      expect(sealedUnder.every((key) => key === LIVE_VAULT_KEY)).toBe(true);
+      expect(job.restoreFullBackupDocuments).toHaveBeenCalledTimes(1);
+      expect(
+        (job.restoreFullBackupDocuments.mock.calls[0]?.[0] as { backupVaultKey: CryptoKey })
+          .backupVaultKey,
+      ).toBe(BACKUP_VAULT_KEY);
+      expect(useVaultStore.getState().fetchItems).toHaveBeenCalledTimes(1);
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Backup restored successfully',
+        type: 'success',
+      });
+    });
   });
 
   it('states the auto-lock pause in the restore form', async () => {

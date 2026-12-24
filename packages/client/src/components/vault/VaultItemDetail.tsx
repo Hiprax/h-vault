@@ -670,9 +670,20 @@ interface VaultItemDetailProps {
   item: DecryptedVaultItem;
   onEdit: () => void;
   isTrashed?: boolean | undefined;
+  /**
+   * Whether the reader is still on this item's page, asked when a delete or a
+   * restore finishes. The page answers it and not this component, which is
+   * unmounted when the deleted row leaves the store. Absent means yes.
+   */
+  isShowing?: () => boolean;
 }
 
-export function VaultItemDetail({ item, onEdit, isTrashed = false }: VaultItemDetailProps) {
+export function VaultItemDetail({
+  item,
+  onEdit,
+  isTrashed = false,
+  isShowing,
+}: VaultItemDetailProps) {
   const navigate = useNavigate();
   const { toast } = useToast();
   const folders = useVaultStore((s) => s.folders);
@@ -717,27 +728,27 @@ export function VaultItemDetail({ item, onEdit, isTrashed = false }: VaultItemDe
         await deleteItem(item.id);
         toast({ title: 'Item moved to trash', type: 'success' });
       }
-      void navigate('/vault');
+      if (isShowing?.() !== false) void navigate('/vault');
     } catch {
       toast({ title: 'Failed to delete item', type: 'error' });
     } finally {
       setDeleteLoading(false);
       setShowDeleteConfirm(false);
     }
-  }, [isTrashed, permanentDeleteItem, deleteItem, item.id, navigate, toast]);
+  }, [isShowing, isTrashed, permanentDeleteItem, deleteItem, item.id, navigate, toast]);
 
   const handleRestore = useCallback(async () => {
     setRestoreLoading(true);
     try {
       await restoreItem(item.id);
       toast({ title: 'Item restored', type: 'success' });
-      void navigate('/vault');
+      if (isShowing?.() !== false) void navigate('/vault');
     } catch {
       toast({ title: 'Failed to restore item', type: 'error' });
     } finally {
       setRestoreLoading(false);
     }
-  }, [restoreItem, item.id, navigate, toast]);
+  }, [isShowing, restoreItem, item.id, navigate, toast]);
 
   // Favorite and move are METADATA-ONLY changes, so they go through
   // updateItemMeta, which sends just the changed field and re-encrypts nothing.

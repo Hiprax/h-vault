@@ -2,7 +2,7 @@
  * Phase 3 — cross-tab refresh serialization.
  *
  * The refresh-token cookie is shared by every tab of the origin, but the Axios
- * interceptor's `isRefreshing` single-flight guard is module scope, i.e. per
+ * interceptor's `refreshInFlight` single-flight record is module scope, i.e. per
  * tab. Two tabs that refresh at the same instant therefore present the SAME
  * refresh token; the server claims it once and treats the second presentation
  * as reuse, revoking the whole token family and logging every session out.
@@ -22,14 +22,23 @@ import axios, {
   type AxiosResponse,
 } from 'axios';
 
+import { accessTokenFor } from './support/accessTokens';
+
 const REFRESH_LOCK_NAME = 'hv-token-refresh';
+/** The account signed in here, which every minted token names as its owner. */
+const USER = { userId: 'user-1', email: 'vault@example.com' };
+/** The token the n-th refresh answers with. */
+const minted = (n: number): string => accessTokenFor(USER.userId, n);
 
 // --- auth store mock (the interceptor only uses getState) -------------------
 
 let currentToken: string | null = 'stale-token';
 const mockLogout = vi.fn().mockResolvedValue(undefined);
+const mockEndLocalSession = vi.fn().mockResolvedValue(undefined);
 const mockGetState = vi.fn(() => ({
   accessToken: currentToken,
+  user: USER,
+  endLocalSession: mockEndLocalSession,
   setAccessToken: (token: string) => {
     currentToken = token;
   },
@@ -92,7 +101,7 @@ const mockAdapter: AxiosAdapter = (config) => {
     refreshCount++;
     if (refreshShouldFail) return httpError(refreshFailStatus, config, refreshFailMessage);
     if (refreshReturnsBadEnvelope) return Promise.resolve(ok({ success: true }, config));
-    return Promise.resolve(ok({ data: { accessToken: `tok-${String(refreshCount)}` } }, config));
+    return Promise.resolve(ok({ data: { accessToken: minted(refreshCount) } }, config));
   }
 
   if (url === '/protected') {
@@ -101,7 +110,7 @@ const mockAdapter: AxiosAdapter = (config) => {
     protectedAuth.push(auth);
     // Anything but a freshly minted token looks like an expired access token,
     // so every first attempt 401s and only a post-refresh replay succeeds.
-    return auth?.startsWith('Bearer tok-') === true
+    return auth !== undefined && auth !== 'Bearer stale-token'
       ? Promise.resolve(ok({ ok: true }, config))
       : httpError(401, config);
   }
@@ -262,7 +271,7 @@ describe('cross-tab refresh lock', () => {
     // The lock is released once the callback settles.
     expect(lockHeld).toBe(false);
     // The retry carried the freshly minted access token.
-    expect(protectedAuth).toEqual(['Bearer stale-token', 'Bearer tok-1']);
+    expect(protectedAuth).toEqual(['Bearer stale-token', `Bearer ${minted(1)}`]);
   });
 
   it('does not issue the refresh POST until the lock is granted', async () => {
@@ -297,7 +306,7 @@ describe('cross-tab refresh lock', () => {
     const [a, b] = await Promise.all([api.get('/protected'), api.get('/protected')]);
 
     // Both requests 401 on their first attempt: one drives the refresh, the
-    // other is parked on `pendingRequests` by the per-tab `isRefreshing` guard.
+    // other joins it through the per-tab `refreshInFlight` record.
     // Exactly one refresh cycle — and one lock acquisition — must occur, and
     // both requests must be replayed with the new token.
     expect(a.status).toBe(200);
@@ -308,8 +317,8 @@ describe('cross-tab refresh lock', () => {
     expect(protectedAuth).toEqual([
       'Bearer stale-token',
       'Bearer stale-token',
-      'Bearer tok-1',
-      'Bearer tok-1',
+      `Bearer ${minted(1)}`,
+      `Bearer ${minted(1)}`,
     ]);
   });
 
@@ -319,11 +328,13 @@ describe('cross-tab refresh lock', () => {
     const { api } = await loadClient();
 
     // Both 401 → one drives the (failing) refresh, the other waits in the queue;
-    // `onRefreshFailure` must flush the queue rather than leave it hanging.
+    // its failure must reach both rather than leave one hanging.
     const results = await Promise.allSettled([api.get('/protected'), api.get('/protected')]);
 
     expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
     expect(refreshCount).toBe(1);
+    // The request that asked for the refresh ends the session; the other only waited.
+    expect(mockLogout).toHaveBeenCalledTimes(1);
     expect(lockRequests).toEqual([REFRESH_LOCK_NAME]);
     expect(lockHeld).toBe(false);
   });
@@ -385,7 +396,7 @@ describe('every refresh call site takes the lock', () => {
     // Resolves to the token itself — `performTokenRefresh` owns unwrapping the
     // envelope, so no caller can get that wrong (or skip the `success` check, as
     // two of the four call sites used to).
-    expect(res).toBe('tok-1');
+    expect(res).toBe(minted(1));
   });
 
   it('propagates a refresh failure from refreshTokenApi through the lock', async () => {
@@ -414,7 +425,7 @@ describe('fallback when the Web Locks API is unavailable', () => {
     expect(res.status).toBe(200);
     expect(lockRequests).toEqual([]);
     expect(refreshCount).toBe(1);
-    expect(protectedAuth).toEqual(['Bearer stale-token', 'Bearer tok-1']);
+    expect(protectedAuth).toEqual(['Bearer stale-token', `Bearer ${minted(1)}`]);
   });
 
   it('still logs out on a failed refresh without the Web Locks API', async () => {
@@ -569,6 +580,26 @@ describe('a transient refresh failure must not destroy the session', () => {
 
     await expect(api.get('/protected')).rejects.toBeInstanceOf(AxiosError);
 
+    expect(mockLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it('is over before the sign-out it leads to begins', async () => {
+    // A request the sign-out itself makes must not wait on, or inherit, the refresh that
+    // just failed. Were that refresh still on record here, this one would be handed its
+    // refusal instead of asking for itself.
+    refreshShouldFail = true;
+    installLocks();
+    const { api } = await loadClient();
+    const duringSignOut = vi.fn();
+    mockLogout.mockImplementationOnce(async () => {
+      refreshShouldFail = false;
+      duringSignOut((await api.get('/protected')).status);
+    });
+
+    await expect(api.get('/protected')).rejects.toBeInstanceOf(AxiosError);
+
+    expect(duringSignOut).toHaveBeenCalledExactlyOnceWith(200);
+    expect(refreshCount).toBe(2);
     expect(mockLogout).toHaveBeenCalledTimes(1);
   });
 

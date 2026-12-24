@@ -15,12 +15,14 @@
  *    invalidated
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { AxiosError, AxiosHeaders } from 'axios';
 import { ACCOUNT_LOCKED_MESSAGE } from '../src/services/auth/sessionFailure';
+import { advanceSessionEpoch } from '../src/lib/sessionEpoch';
+import { SESSION_ENDED_MESSAGE, SessionOwnershipError } from '../src/lib/sessionOwnership';
 import React from 'react';
 // Imported rather than written out as a decimal literal. The framing sizes have
 // ONE definition, and `packages/shared/tests/constants.test.ts` scans this whole
@@ -404,6 +406,9 @@ import {
 } from '../src/services/api/vaultApi';
 import { DOCUMENT_PAGE_SIZE, MAX_DOCUMENT_PAGES } from '../src/services/api/documentsApi';
 import { settleImportFlow } from './support/settleImport';
+import { settleBusyPage } from './support/settlePage';
+import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Typed handles on the mocks
@@ -658,6 +663,22 @@ function setProfile(overrides: Record<string, unknown> = {}) {
   });
 }
 
+/**
+ * Answers the rotation, and from then on the profile stores the wrapper it sent, as the
+ * server's commit leaves it. The page writes the backup's copy only while it does.
+ */
+function commitRotation(overrides: Record<string, unknown> = {}): void {
+  mockBulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    setProfile({
+      ...overrides,
+      encryptedVaultKey: body.newEncryptedVaultKey,
+      vaultKeyIv: body.newVaultKeyIv,
+      vaultKeyTag: body.newVaultKeyTag,
+    });
+    return Promise.resolve({ data: { success: true } });
+  });
+}
+
 async function renderSettings() {
   const { default: SettingsPage } = await import('../src/pages/SettingsPage');
   await act(async () => {
@@ -787,7 +808,7 @@ function documentPage(rows: ReturnType<typeof documentRow>[], totalPages = 1) {
   return { data: { success: true, data: rows, pagination: { totalPages } } };
 }
 
-beforeAll(loadSettingsLazyModules);
+loadBeforeTests(loadSettingsLazyModules, () => import('../src/pages/SettingsPage'));
 
 describe('SettingsPage — error paths and branches', () => {
   beforeEach(() => {
@@ -801,7 +822,7 @@ describe('SettingsPage — error paths and branches', () => {
     setProfile();
 
     useAuthStore.setState({
-      accessToken: 'test-token',
+      accessToken: accessTokenFor(USER_ID),
       user: { userId: USER_ID, email: 'test@example.com' },
       isAuthenticated: true,
       isLocked: false,
@@ -824,8 +845,10 @@ describe('SettingsPage — error paths and branches', () => {
 
   afterEach(async () => {
     // An import's tail (summary toast, `fetchItems()`) must run inside the test
-    // that started it, never inside the next one: see `settleImportFlow`.
+    // that started it, never inside the next one: see `settleImportFlow`. So must the
+    // sign-out and the key wipes a password change ends with.
     await settleImportFlow();
+    await settleBusyPage();
     vi.restoreAllMocks();
   });
 
@@ -875,6 +898,88 @@ describe('SettingsPage — error paths and branches', () => {
     expect(cs.encryptVaultKey).toHaveBeenCalledWith(OLD_VAULT_KEY, { mek: 'NewMasterPassword1!' });
   });
 
+  const PASSWORD_CHANGED = 'Password changed. Please log in again with your new password.';
+
+  it('signs out once the password has changed', async () => {
+    mockChangePasswordApi.mockResolvedValue({ data: { success: true } });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(false));
+    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED }));
+  });
+
+  it('leaves alone the account that signed in while the change was on its way', async () => {
+    const theirs = { userId: 'someone-else', email: 'else@example.com' };
+    mockChangePasswordApi.mockImplementation(() => {
+      // Another tab signed this one out, and someone signed in here since.
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: true });
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(cs.clearCryptoKey).toHaveBeenCalledWith({ mek: 'NewMasterPassword1!' }),
+    );
+    expect(useAuthStore.getState()).toMatchObject({ user: theirs, isAuthenticated: true });
+    expect(mockToast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ title: PASSWORD_CHANGED }),
+    );
+  });
+
+  it('says so to someone who asked to sign out while the change was on its way', async () => {
+    // Their sign-out is waiting for the server, so they still look signed in.
+    mockChangePasswordApi.mockImplementation(() => {
+      advanceSessionEpoch();
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+  });
+
+  it('does not break off a sign-in that has reached its two-factor step', async () => {
+    const theirs = { userId: '', email: 'else@example.com' };
+    mockChangePasswordApi.mockImplementation(() => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: false });
+      return Promise.resolve({ data: { success: true } });
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+    expect(useAuthStore.getState().user).toEqual(theirs);
+  });
+
+  it('still says the password changed when another tab signed this one out meanwhile', async () => {
+    // Whoever signs in next here has to know which password to type.
+    mockChangePasswordApi.mockImplementation(async () => {
+      await useAuthStore.getState().endLocalSession('signed-out-elsewhere');
+      localStorage.removeItem('__hv_logout_event');
+      return { data: { success: true } };
+    });
+    await renderSettings();
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: PASSWORD_CHANGED })),
+    );
+    expect(localStorage.getItem('__hv_logout_event')).toBeNull();
+  });
+
   it('re-reads the profile after a failed rotation, so the offer catches up', async () => {
     // A rotation that got far enough to raise the fence has already committed the
     // key it was moving to. The server then refuses every rotation to a DIFFERENT
@@ -882,7 +987,9 @@ describe('SettingsPage — error paths and branches', () => {
     // still showing the pre-rotation `interruptedRotation: false` offers "Rotate
     // Key", mints a fresh key, re-encrypts the whole vault, and is refused again.
     // Only a manual reload broke the loop, and nothing said to perform one.
+    // Neither the page load nor the read before the rotation knows of it yet.
     mockGetProfileApi
+      .mockResolvedValueOnce({ data: { success: true, data: { ...defaultProfile } } })
       .mockResolvedValueOnce({ data: { success: true, data: { ...defaultProfile } } })
       .mockResolvedValue({
         data: { success: true, data: { ...defaultProfile, ...PENDING_WRAPPER } },
@@ -913,9 +1020,10 @@ describe('SettingsPage — error paths and branches', () => {
     expect(mockToast).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'error', title: expect.stringContaining('interrupted') }),
     );
-    // …and exactly one profile read followed it, which is what flips the control.
+    // …and exactly one profile read followed it (the other came before the rotation),
+    // which is what flips the control.
     await waitFor(() => {
-      expect(mockGetProfileApi.mock.calls.length - profileReadsBefore).toBe(1);
+      expect(mockGetProfileApi.mock.calls.length - profileReadsBefore).toBe(2);
     });
     await waitFor(() => {
       expect(screen.getByText(/An interrupted vault key rotation is outstanding/i)).toBeVisible();
@@ -1076,9 +1184,10 @@ describe('SettingsPage — error paths and branches', () => {
     await waitFor(() => {
       expect(mockChangePasswordApi).toHaveBeenCalledTimes(2);
     });
-    // Exactly ONE profile re-read, driven by the refusal — not a poll and not a
-    // second attempt's worth.
-    expect(mockGetProfileApi.mock.calls.length - profileReadsBeforeSubmit).toBe(1);
+    // One read before the change is sent (is the held key from before a reset?) and
+    // exactly ONE re-read, driven by the refusal — not a poll and not a second
+    // attempt's worth.
+    expect(mockGetProfileApi.mock.calls.length - profileReadsBeforeSubmit).toBe(2);
     expect(cs.decryptVaultKey).toHaveBeenCalledWith(
       LIVE_PROFILE_WRAPPER.encryptedVaultKey,
       LIVE_PROFILE_WRAPPER.vaultKeyIv,
@@ -1100,12 +1209,85 @@ describe('SettingsPage — error paths and branches', () => {
       vaultKeyVersion: LIVE_PROFILE_WRAPPER.vaultKeyVersion,
     });
     // The recovered key is plaintext-capable material this handler minted, so it
-    // does not outlive the handler.
+    // does not outlive the handler, which wipes it last, after the sign-out.
+    await settleBusyPage();
     expect(cs.clearCryptoKey).toHaveBeenCalledWith(LIVE_VAULT_KEY);
     // And the change really went through: the session is torn down.
     await waitFor(() => {
       expect(useAuthStore.getState().isAuthenticated).toBe(false);
     });
+  });
+
+  // The next account can have unlocked here by then: its vault key would be wrapped under
+  // the first account's new password, and its re-authentication budget charged for it.
+  it.each([
+    ['while the account is read first', 0, 1, 0],
+    ['before the change is sent', 0, 1, 0],
+    ['with the refusal', 1, 1, 0],
+    ['while the live key is read', 1, 2, 0],
+    ['while the live key is wrapped', 1, 2, 1],
+  ])('sends nothing more once the session ended %s', async (when, sent, reads, opened) => {
+    const theirs = { userId: 'someone-else', email: 'else@example.com' };
+    const switchAccount = (): void => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ user: theirs, isAuthenticated: true });
+    };
+    await renderSettings();
+    const wrapped = {
+      encrypted: 'vk-wrapped-with:NewMasterPassword1!',
+      iv: 'vkIv',
+      tag: 'vkTag',
+    };
+    const wraps = when === 'before the change is sent' ? 1 : 2;
+    cs.encryptVaultKey.mockImplementation(() => {
+      if (when.includes('wrapped') || wraps === 1) {
+        if (cs.encryptVaultKey.mock.calls.length === wraps) switchAccount();
+      }
+      return Promise.resolve(wrapped);
+    });
+    mockChangePasswordApi.mockImplementation(() => {
+      if (when === 'with the refusal') switchAccount();
+      return Promise.reject(staleGenerationRefusal(5));
+    });
+    const profileReads = mockGetProfileApi.mock.calls.length;
+    mockGetProfileApi.mockImplementation(() => {
+      const read = mockGetProfileApi.mock.calls.length - profileReads;
+      if (when === 'while the account is read first' && read === 1) switchAccount();
+      if (when === 'while the live key is read' && read === 2) switchAccount();
+      return Promise.resolve({
+        data: { success: true, data: { ...defaultProfile, ...LIVE_PROFILE_WRAPPER } },
+      });
+    });
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({ title: SESSION_ENDED_MESSAGE, type: 'error' }),
+    );
+    expect(mockChangePasswordApi).toHaveBeenCalledTimes(sent);
+    expect(mockGetProfileApi.mock.calls.length - profileReads).toBe(reads);
+    expect(cs.decryptVaultKey).toHaveBeenCalledTimes(opened);
+    expect(useAuthStore.getState()).toMatchObject({ user: theirs, isAuthenticated: true });
+    // The keys derived from the two passwords never outlive the attempt.
+    expect(cs.clearCryptoKey).toHaveBeenCalledWith({ mek: 'NewMasterPassword1!' });
+    expect(cs.clearCryptoKey).toHaveBeenCalledWith({ mek: 'OldMasterPassword1!' });
+  });
+
+  it('says the session ended, not that the vault is locked, when it ended before the key was read', async () => {
+    await renderSettings();
+    cs.getAuthHash.mockImplementationOnce(() => {
+      advanceSessionEpoch();
+      useAuthStore.setState({ vaultKey: null, mek: null });
+      return 'hash';
+    });
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({ title: SESSION_ENDED_MESSAGE, type: 'error' }),
+    );
+    expect(cs.encryptVaultKey).not.toHaveBeenCalled();
+    expect(mockChangePasswordApi).not.toHaveBeenCalled();
   });
 
   it('stops after the one retry, surfacing the server sentence and logging nobody out', async () => {
@@ -1143,8 +1325,11 @@ describe('SettingsPage — error paths and branches', () => {
     mockChangePasswordApi.mockRejectedValueOnce(staleGenerationRefusal(5));
     await renderSettings();
     // Queued AFTER the render, because the page reads the profile on mount and a
-    // one-shot queued before it would be spent there instead of on the retry.
-    mockGetProfileApi.mockResolvedValueOnce({ data: { success: false } });
+    // one-shot queued before it would be spent there instead of on the retry. The
+    // first is the read before the change is sent.
+    mockGetProfileApi
+      .mockResolvedValueOnce({ data: { success: true, data: { ...defaultProfile } } })
+      .mockResolvedValueOnce({ data: { success: false } });
 
     await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
 
@@ -1161,14 +1346,32 @@ describe('SettingsPage — error paths and branches', () => {
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
   });
 
+  it('sends nothing when the account answers the read before the change with a failure', async () => {
+    await renderSettings();
+    // A failure is one whatever else the answer carries.
+    mockGetProfileApi.mockResolvedValueOnce({
+      data: { success: false, data: { ...defaultProfile } },
+    });
+
+    await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({ title: 'Failed to change password', type: 'error' }),
+    );
+    expect(mockChangePasswordApi).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
   it('gives up when the vault locked itself while the refusal was in flight', async () => {
     // A locked vault has no MEK, and nothing about a retry unlocks it.
     mockChangePasswordApi.mockRejectedValueOnce(staleGenerationRefusal(5));
     await renderSettings();
-    mockGetProfileApi.mockImplementationOnce(() => {
-      useAuthStore.setState({ mek: null });
-      return Promise.resolve({ data: { success: true, data: { ...defaultProfile } } });
-    });
+    mockGetProfileApi
+      .mockResolvedValueOnce({ data: { success: true, data: { ...defaultProfile } } })
+      .mockImplementationOnce(() => {
+        useAuthStore.setState({ mek: null });
+        return Promise.resolve({ data: { success: true, data: { ...defaultProfile } } });
+      });
 
     await openChangePassword('OldMasterPassword1!', 'NewMasterPassword1!');
 
@@ -1442,8 +1645,15 @@ describe('SettingsPage — error paths and branches', () => {
     });
   });
 
-  it('keeps the setup form open and reports "Invalid code" when 2FA verification is rejected', async () => {
-    mockVerify2faApi.mockRejectedValue(new Error('bad code'));
+  it.each([
+    ['"Invalid code" when 2FA verification is rejected', new Error('bad code'), 'Invalid code'],
+    [
+      'the end of the session, not the code, when that is why it failed',
+      new SessionOwnershipError('stale'),
+      SESSION_ENDED_MESSAGE,
+    ],
+  ])('keeps the setup form open and reports %s', async (_label, failure, title) => {
+    mockVerify2faApi.mockRejectedValue(failure);
     await renderSettings();
     await startSetup2fa();
     await act(async () => {
@@ -1457,9 +1667,7 @@ describe('SettingsPage — error paths and branches', () => {
     });
 
     await waitFor(() => {
-      expect(mockToast).toHaveBeenCalledWith(
-        expect.objectContaining({ title: 'Invalid code', type: 'error' }),
-      );
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title, type: 'error' }));
     });
     // No backup codes are revealed and the user can retry.
     expect(screen.queryByText('Save Your Backup Codes')).not.toBeInTheDocument();
@@ -1706,7 +1914,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     ];
 
-    const outcomes: { label: string; error: () => AxiosError; title: (site: Site) => string }[] = [
+    const outcomes: { label: string; error: () => Error; title: (site: Site) => string }[] = [
       {
         label: 'a 429 names the wait from Retry-After',
         error: () => refusal(429, { 'retry-after': '600' }),
@@ -1722,6 +1930,11 @@ describe('SettingsPage — error paths and branches', () => {
         label: 'a wrong password keeps the form wording',
         error: () => refusal(401),
         title: (site) => site.fallback,
+      },
+      {
+        label: 'a session that ended meanwhile blames nothing the person typed',
+        error: () => new SessionOwnershipError('replaced'),
+        title: () => SESSION_ENDED_MESSAGE,
       },
     ];
 
@@ -2888,7 +3101,9 @@ describe('SettingsPage — error paths and branches', () => {
           bwkSalt: 'salt',
         }).filter(([key]) => key !== missing),
       );
-      setProfile({ settings: { ...defaultProfile.settings, backup } });
+      const settings = { ...defaultProfile.settings, backup };
+      setProfile({ settings });
+      commitRotation({ settings });
       await renderSettings();
 
       fireEvent.click(screen.getByText('Rotate Key'));
@@ -2936,7 +3151,10 @@ describe('SettingsPage — error paths and branches', () => {
   it('reports the failure, and adopts nothing, when the profile cannot be re-read either', async () => {
     mockBulkReEncrypt.mockRejectedValue(lostReply());
     await renderSettings();
-    mockGetProfileApi.mockRejectedValue(lostReply());
+    // Readable before the rotation, and not after it.
+    mockGetProfileApi
+      .mockResolvedValueOnce({ data: { success: true, data: { ...defaultProfile } } })
+      .mockRejectedValue(lostReply());
 
     await confirmRotation();
 
@@ -3005,6 +3223,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     };
     setProfile(backupConfigured);
+    commitRotation(backupConfigured);
     let heldWhenBackupPosted: unknown = 'not posted';
     let generationWhenBackupPosted: unknown;
     mockApiPost.mockImplementation((url: string) => {
@@ -4828,6 +5047,9 @@ describe('SettingsPage — error paths and branches', () => {
       );
     });
     expect(mockApiPost).toHaveBeenCalledWith('/backup/setup', expect.anything());
+    // One report. The warning about a copy a ROTATION dropped would be wrong here: a
+    // recovery keeps the key, and the server keeps the copy.
+    expect(mockToast).toHaveBeenCalledTimes(1);
     expectSessionUntouched();
   });
 
@@ -5025,6 +5247,34 @@ describe('SettingsPage — error paths and branches', () => {
   // A rotation must not remove, unasked, the copy that may still recover rows
   // -------------------------------------------------------------------------
 
+  it('stops for a backup copy that was stored elsewhere while the rows were being read', async () => {
+    installRecoveryStubs();
+    setProfile();
+    await renderSettings();
+    mockListItems.mockImplementation(() => {
+      setProfile({ settings: COPY_SETTINGS });
+      return Promise.resolve({
+        data: {
+          success: true,
+          data: [vaultItem('lost-1'), vaultItem('good')],
+          pagination: { totalPages: 1 },
+        },
+      });
+    });
+
+    await confirmRotation();
+
+    await waitFor(() => {
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: expect.stringContaining('Rotation aborted: 1 item cannot be opened in full'),
+          type: 'warning',
+        }),
+      );
+    });
+    expect(mockBulkReEncrypt).not.toHaveBeenCalled();
+  });
+
   it('stops a rotation before sending when rows stay unopened and the backup holds a copy', async () => {
     installRecoveryStubs();
     mockListItems.mockResolvedValue({
@@ -5035,6 +5285,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     });
     setProfile({ settings: COPY_SETTINGS });
+    commitRotation({ settings: COPY_SETTINGS });
     mockApiPost.mockResolvedValue({ data: { success: true } });
     await renderSettings();
 
@@ -5124,6 +5375,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     });
     setProfile({ settings: COPY_SETTINGS });
+    commitRotation({ settings: COPY_SETTINGS });
     mockApiPost.mockResolvedValue({ data: { success: true } });
     await renderSettings();
 
@@ -5156,6 +5408,14 @@ describe('SettingsPage — error paths and branches', () => {
         expect.objectContaining({ title: 'Vault key rotated successfully', type: 'success' }),
       );
     });
+    // And the backup gets a copy of that new key in place of the old one.
+    expect(cs.encryptVaultKeyWithBWK.mock.calls.map(([key]) => key as unknown)).toEqual([
+      NEW_VAULT_KEY,
+    ]);
+    expect(mockApiPost).toHaveBeenCalledWith(
+      '/backup/setup',
+      expect.objectContaining({ bwkEncryptedVaultKey: 'bwkEncVK' }),
+    );
     expect(cs.clearCryptoKey).toHaveBeenCalledWith(BACKUP_COPY_KEY);
   });
 

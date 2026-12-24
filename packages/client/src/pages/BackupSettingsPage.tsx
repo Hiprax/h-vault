@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router';
+import { isAxiosError } from 'axios';
 import type zxcvbnType from 'zxcvbn';
 import { getZxcvbn } from '../lib/lazyZxcvbn';
 import {
@@ -34,13 +35,18 @@ import { useToast } from '../components/ui/Toast';
 import { useBeforeUnloadWarning } from '../hooks/useBeforeUnloadWarning';
 import { getProfileApi } from '../services/api/userApi';
 import { api } from '../services/api/client';
-import { getBackupHistoryApi, updateBackupRecipientsApi } from '../services/api/backupApi';
+import {
+  downloadBackupApi,
+  getBackupHistoryApi,
+  updateBackupRecipientsApi,
+} from '../services/api/backupApi';
 import { Pagination } from '../components/ui/Pagination';
 import { cryptoService } from '../services/crypto/cryptoService';
-import { decryptVaultField, isBoundField } from '../services/crypto/vaultField';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
+import { judgeHeldKey } from '../lib/masterPasswordProof';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
+import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
 import {
   completeBwkWrapper,
   hasBackupKeyCopy,
@@ -49,12 +55,7 @@ import {
   type BwkWrapper,
 } from '../services/crypto/backupKeyCopy';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
-import type {
-  IBackupLogEntry,
-  IBackupRecipient,
-  IRestoreBackupResponse,
-  ItemType,
-} from '@hvault/shared';
+import type { IBackupLogEntry, IBackupRecipient, IRestoreBackupResponse } from '@hvault/shared';
 import { BackupOptionsGuide } from '../components/backup/BackupOptionsGuide';
 import { BackupPasswordPrompt } from '../components/backup/BackupPasswordPrompt';
 import {
@@ -66,26 +67,216 @@ import {
 import { FullBackupPanel } from '../components/backup/FullBackupPanel';
 import { useDocumentsConfig } from '../hooks/useDocumentsConfig';
 import { refreshInBackground } from '../lib/backgroundRefresh';
+import {
+  checkAccountKeys,
+  checkFileKeys,
+  type BackupKeyRefusal,
+} from '../services/backup/backupFileKeys';
 import { isFullBackupFile } from '../services/backup/fullBackupMagic';
 import { loadFullBackupJob } from '../services/backup/loadFullBackupJob';
+import {
+  openRestoreFolders,
+  openRestoreItems,
+  type OpenedItemFields,
+  type RestoreKeyCandidate,
+  type RestoreRow,
+} from '../services/backup/openRestoreRows';
 import type { OpenedFullBackup } from '../services/backup/fullBackupFormat';
+import { documentsMutationGeneration } from '../stores/documentsStore';
 import { useVaultStore } from '../stores/vaultStore';
 
+/** A backup key change refused here, because this tab's vault key predates a reset. */
+const KEY_FROM_BEFORE_RESET_MESSAGE =
+  'This tab still holds the vault key from before a password reset, so nothing was changed. Sign out, sign in again, then try again.';
+
 /**
- * Whether a backup row's retained previous passwords include a format-v2 entry.
+ * This tab's vault key sealed under `bwk`: the copy a restore into another account
+ * opens, with the version of the key it holds. Throws, so that nothing is sent, when
+ * there is no key to copy, when the account cannot be read, or when the account has
+ * another key now.
  *
- * A bound field is sealed to the id of the row it was backed up from, and the
- * server decides the restored row's id (a row this account does not own, or a
- * `keep_both` copy, gets a fresh one). So a row with ANY bound field, this or its
- * name or its data, is re-sealed before it is sent, even when the backup's key IS
- * this account's key. The entries are unvalidated file content, hence the checks.
+ * `mek` comes from the master password just typed, not from the session: a password
+ * changed elsewhere leaves the session's behind but keeps the vault key. A wrong
+ * password, which opens nothing, and a rotation made elsewhere are left to the server,
+ * which refuses both. A reset is the case it cannot see, since that replaces the key and
+ * leaves the version alone.
+ *
+ * Key and version come from ONE `getState()`: the version names the key the copy is made
+ * from, and a pair taken from two reads could name a combination that never existed.
  */
-function historyCarriesBoundEntry(history: unknown): boolean {
-  if (!Array.isArray(history)) return false;
-  return (history as unknown[]).some((entry) => {
-    const iv = typeof entry === 'object' && entry !== null ? (entry as { iv?: unknown }).iv : null;
-    return typeof iv === 'string' && isBoundField(iv);
-  });
+async function sealHeldKeyForBackup(
+  bwk: ArrayBuffer,
+  mek: CryptoKey,
+): Promise<{
+  copy: { encrypted: string; iv: string; tag: string };
+  vaultKeyVersion: number;
+}> {
+  const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
+  if (!vaultKey) throw new Error('Vault is locked');
+  const { data: account } = await getProfileApi();
+  if (!account.success) throw new Error('The account could not be read');
+  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek)) === 'replaced') {
+    throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
+  }
+  return { copy: await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk), vaultKeyVersion };
+}
+
+/**
+ * A vault key a backup carries, or `null` when it does not open. Whether it IS the live
+ * key is decided once, here, from its raw bytes, which are zeroed on every way out.
+ */
+async function backupKeyCandidate(
+  source: RestoreKeyCandidate['source'],
+  open: () => Promise<ArrayBuffer>,
+  liveKey: CryptoKey,
+): Promise<RestoreKeyCandidate | null> {
+  try {
+    const raw = await open();
+    try {
+      const key = await cryptoService.importVaultKey(raw);
+      return { source, key, isLive: await cryptoService.vaultKeyEqualsRaw(liveKey, raw) };
+    } finally {
+      cryptoService.clearKey(raw);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The keys a restore tries on each row, in order: what the file's master-key wrapper
+ * holds, what its backup copy holds, then the live key. A key that is the live one is
+ * listed once, wherever it was found first.
+ */
+function restoreCandidates(
+  masterKey: RestoreKeyCandidate | null,
+  copyKey: RestoreKeyCandidate | null,
+  liveKey: CryptoKey,
+): RestoreKeyCandidate[] {
+  const candidates: RestoreKeyCandidate[] = [];
+  const live: RestoreKeyCandidate = { source: 'live', key: liveKey, isLive: true };
+  for (const candidate of [masterKey, copyKey, live]) {
+    if (candidate === null) continue;
+    if (candidate.isLive && candidates.some((earlier) => earlier.isLive)) continue;
+    candidates.push(candidate);
+  }
+  return candidates;
+}
+
+/**
+ * Seal a restored item under this account's key, unbound: the server may store it under
+ * a fresh id. The row is written only once both fields are sealed, so a failure leaves
+ * it whole for the caller to drop.
+ */
+async function resealRestoredItem(
+  item: Record<string, unknown>,
+  fields: OpenedItemFields,
+  liveKey: CryptoKey,
+): Promise<void> {
+  const data = await cryptoService.encryptData(fields.data, liveKey);
+  const name = await cryptoService.encryptData(fields.name, liveKey);
+  item.encryptedData = data.encrypted;
+  item.dataIv = data.iv;
+  item.dataTag = data.tag;
+  item.encryptedName = name.encrypted;
+  item.nameIv = name.iv;
+  item.nameTag = name.tag;
+  if (fields.history === null) return;
+  const history: Record<string, unknown>[] = [];
+  for (const { password, changedAt } of fields.history) {
+    try {
+      const sealed = await cryptoService.encryptData(password, liveKey);
+      history.push({
+        encryptedPassword: sealed.encrypted,
+        iv: sealed.iv,
+        tag: sealed.tag,
+        changedAt,
+      });
+    } catch {
+      // One previous password must not drop the whole item: only it is left out.
+    }
+  }
+  item.passwordHistory = history;
+}
+
+/** {@link resealRestoredItem} for a folder, whose one sealed field is its name. */
+async function resealRestoredFolder(
+  folder: Record<string, unknown>,
+  name: string,
+  liveKey: CryptoKey,
+): Promise<void> {
+  const sealed = await cryptoService.encryptData(name, liveKey);
+  folder.encryptedName = sealed.encrypted;
+  folder.nameIv = sealed.iv;
+  folder.nameTag = sealed.tag;
+}
+
+/**
+ * The rows to send, sealed again where they must be, and how many were dropped: those no
+ * key opened, and one whose sealing failed. A backup restores what it can.
+ */
+async function restorableRows<Fields>(
+  rows: AsyncIterable<RestoreRow<Fields>>,
+  reseal: (row: Record<string, unknown>, fields: Fields) => Promise<void>,
+): Promise<{ kept: Record<string, unknown>[]; dropped: number }> {
+  const kept: Record<string, unknown>[] = [];
+  let dropped = 0;
+  for await (const { row, opened } of rows) {
+    if (opened === null) {
+      dropped += 1;
+      continue;
+    }
+    try {
+      if (opened.reseal !== null) await reseal(row, opened.reseal);
+      kept.push(row);
+    } catch {
+      dropped += 1;
+    }
+  }
+  return { kept, dropped };
+}
+
+/** The session a restore or a download was started from: who it is for, and its keys. */
+interface OwnerSession {
+  userId: string | undefined;
+  vaultKey: CryptoKey | null;
+  mek: CryptoKey | null;
+  vaultKeyVersion: number;
+  generation: number;
+}
+
+/**
+ * Read the session in ONE snapshot: the generation names the key every row is sealed
+ * under, and a pair taken from two could name a combination that never existed.
+ */
+function captureOwnerSession(): OwnerSession {
+  const { user, vaultKey, mek, vaultKeyVersion } = useAuthStore.getState();
+  return {
+    userId: user?.userId,
+    vaultKey,
+    mek,
+    vaultKeyVersion,
+    generation: documentsMutationGeneration(),
+  };
+}
+
+/**
+ * Whether the session that started the work is still the one on screen.
+ *
+ * The documents store's generation is what says so first: only a lock and a sign-out
+ * move it, and a sign-out moves it BEFORE the request it waits for, while the vault key
+ * and the user id are dropped only after it.
+ */
+function isSameSession(session: OwnerSession): boolean {
+  return (
+    session.generation === documentsMutationGeneration() &&
+    session.userId === useAuthStore.getState().user?.userId
+  );
+}
+
+/** The same session, still holding the very key the restore was started under. */
+function stillOwnsRestore(session: OwnerSession): boolean {
+  return isSameSession(session) && session.vaultKey === useAuthStore.getState().vaultKey;
 }
 
 const MIN_BACKUP_PASSWORD_SCORE = 3;
@@ -265,8 +456,9 @@ export default function BackupSettingsPage() {
   // auto-lock unmounts it through ProtectedRoute. Left unanswered, the awaiting
   // restore would never reach its `finally`, holding the unwrapped backup
   // wrapping key live for the rest of the tab's life and reporting no outcome at
-  // all. The state setter is skipped (there is nothing left to render); the toast
-  // still reaches the user because the toast provider outlives the route.
+  // all. The state setter is skipped (there is nothing left to render). Someone who
+  // only left the page still sees the toast, because the toast provider outlives the
+  // route; after a lock or a sign-out the restore says nothing.
   //
   // The flag is lowered in the SAME cleanup, so a prompt asked for after this
   // point is declined immediately rather than registering a resolver into the
@@ -369,10 +561,12 @@ export default function BackupSettingsPage() {
     let bek: CryptoKey | undefined;
     let bwk: ArrayBuffer | undefined;
     let authKey: ArrayBuffer | undefined;
+    let typedMek: CryptoKey | undefined;
     try {
       // Derive authHash from master password for server-side verification
       const derived = await cryptoService.deriveKeys(setupMasterPassword, user.email);
       authKey = derived.authKey;
+      typedMek = derived.masterEncryptionKey;
       const authHash = cryptoService.getAuthHash(authKey);
 
       // Generate random salt
@@ -384,20 +578,7 @@ export default function BackupSettingsPage() {
       // Encrypt BWK with BEK
       const encryptedBWK = await cryptoService.encryptBWK(bwk, bek);
 
-      // Encrypt vault key with BWK for cross-account restore support.
-      //
-      // ONE `getState()` for the key AND its generation: the number names the key
-      // the wrapper below is built from, and a pair taken from two snapshots
-      // could name a combination that never existed at the same instant. The
-      // generation is sent even when this session holds no key and writes no
-      // wrapper, because the body's `else` branch CLEARS the stored one, and a
-      // check decided from which fields a request happens to carry is one the
-      // sender can step around.
-      const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
-      let bwkVaultKeyData: { encrypted: string; iv: string; tag: string } | undefined;
-      if (vaultKey) {
-        bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk);
-      }
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek);
 
       await api.post('/backup/setup', {
         authHash,
@@ -406,13 +587,9 @@ export default function BackupSettingsPage() {
         bwkTag: encryptedBWK.tag,
         bwkSalt: cryptoService.arrayBufferToBase64(salt),
         vaultKeyVersion,
-        ...(bwkVaultKeyData
-          ? {
-              bwkEncryptedVaultKey: bwkVaultKeyData.encrypted,
-              bwkVaultKeyIv: bwkVaultKeyData.iv,
-              bwkVaultKeyTag: bwkVaultKeyData.tag,
-            }
-          : {}),
+        bwkEncryptedVaultKey: copy.encrypted,
+        bwkVaultKeyIv: copy.iv,
+        bwkVaultKeyTag: copy.tag,
       });
       setIsConfigured(true);
       setBackupPassword('');
@@ -436,6 +613,7 @@ export default function BackupSettingsPage() {
     } finally {
       setSettingUpEncryption(false);
       if (authKey) cryptoService.clearKey(authKey);
+      if (typedMek) await cryptoService.clearCryptoKey(typedMek);
       if (salt) cryptoService.clearKey(salt);
       if (bwk) cryptoService.clearKey(bwk);
       if (bek) await cryptoService.clearCryptoKey(bek);
@@ -565,8 +743,22 @@ export default function BackupSettingsPage() {
       setShowDownloadPassword(true);
       return;
     }
+    // Whose backup this is, before the first `await`: deriving the backup key and building
+    // the file take a while, and the vault can lock, or another account sign in, meanwhile.
+    const owner = captureOwnerSession();
+    const notify = (message: Parameters<typeof toast>[0]): void => {
+      if (isSameSession(owner)) toast(message);
+    };
+    const refuse = (refusal: BackupKeyRefusal): void => {
+      notify({
+        title: 'Failed to download backup',
+        description: `${refusal.message} Nothing was saved.`,
+        type: 'error',
+      });
+    };
     setDownloading(true);
     let decryptedBwk: ArrayBuffer | undefined;
+    let requested = false;
     try {
       // Fetch profile to get backup encryption metadata
       const profileRes = await getProfileApi();
@@ -579,18 +771,22 @@ export default function BackupSettingsPage() {
       // have made that justification false the day it was written.
       const wrapper = backup.isConfigured ? completeBwkWrapper(backup) : null;
       if (!wrapper) {
-        toast({ title: 'Backup encryption is not configured', type: 'error' });
+        notify({ title: 'Backup encryption is not configured', type: 'error' });
         return;
       }
 
       decryptedBwk = (await unwrapBwk(wrapper, downloadBackupPassword)) ?? undefined;
       if (!decryptedBwk) {
-        toast({ title: 'Incorrect backup password', type: 'error' });
+        notify({ title: 'Incorrect backup password', type: 'error' });
         return;
       }
 
+      // The next request answers for whoever is signed in when it is sent.
+      if (!isSameSession(owner)) return;
+
       // Download backup JSON from server
-      const res = await api.get<string>('/backup/download', { responseType: 'text' });
+      requested = true;
+      const res = await downloadBackupApi();
       const backupJson = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
 
       // Canonicalize: parse and re-serialize to ensure the HMAC is computed
@@ -598,14 +794,35 @@ export default function BackupSettingsPage() {
       // delete integrity + JSON.stringify. This prevents mismatches caused by
       // server vs client JSON serialization differences.
       const backupObj = JSON.parse(backupJson) as Record<string, unknown>;
-      const canonicalJson = JSON.stringify(backupObj);
+
+      // Signed only when the keys in the file are the ones this session and this
+      // password hold, and only once the account has been read again: a file that no
+      // restore could open must never be saved as a good one.
+      const fileRefusal = await checkFileKeys(backupObj, owner, wrapper);
+      if (fileRefusal !== null) {
+        refuse(fileRefusal);
+        return;
+      }
+      const accountRefusal = checkAccountKeys(
+        (await getProfileApi()).data,
+        backupObj,
+        owner.vaultKeyVersion,
+      );
+      if (accountRefusal !== null) {
+        refuse(accountRefusal);
+        return;
+      }
 
       // Compute HMAC-SHA256 over the canonical form using BWK
-      const hmac = await cryptoService.computeBackupHmac(canonicalJson, decryptedBwk);
+      const hmac = await cryptoService.computeBackupHmac(JSON.stringify(backupObj), decryptedBwk);
 
       // Add integrity field and re-serialize for download
       backupObj.integrity = hmac;
       const signedJson = JSON.stringify(backupObj);
+
+      // The last moment a lock or a sign-out could have landed: like a full backup, a
+      // download whose session ended saves nothing.
+      if (!isSameSession(owner)) return;
 
       // Download the signed backup file
       downloadText(
@@ -617,15 +834,23 @@ export default function BackupSettingsPage() {
       toast({ title: 'Backup downloaded with integrity signature', type: 'success' });
       setShowDownloadPassword(false);
       setDownloadBackupPassword('');
-      // `GET /backup/download` writes its own `{ status: 'success', sentTo:
-      // ['download'] }` row — the server has always logged downloads, and this
-      // page has never shown one without a full reload.
-      refreshHistory();
-    } catch {
-      toast({ title: 'Failed to download backup', type: 'error' });
+    } catch (err: unknown) {
+      // A 4xx is shown as the server wrote it: it names what to do next (finish an
+      // interrupted rotation, wait for one that is running). Nothing else says why.
+      const status = isAxiosError(err) ? err.response?.status : undefined;
+      notify({
+        title: 'Failed to download backup',
+        ...(status !== undefined && status >= 400 && status < 500
+          ? { description: getApiErrorMessage(err) }
+          : {}),
+        type: 'error',
+      });
     } finally {
       if (decryptedBwk) cryptoService.clearKey(decryptedBwk);
       setDownloading(false);
+      // The server writes its own history row for a download, a failed one when it
+      // was cut off part-way, so the list is read again whatever came back.
+      if (requested) refreshHistory();
     }
   }, [downloadBackupPassword, refreshHistory, toast]);
 
@@ -633,6 +858,15 @@ export default function BackupSettingsPage() {
     if (!restoreFile || !restorePassword) return;
     if (restoreBusyRef.current) return;
     restoreBusyRef.current = true;
+
+    // Whose restore this is, before the first `await`: everything below takes seconds,
+    // and the vault can lock, or another account sign in, during any of it.
+    const owner = captureOwnerSession();
+    // What the restore has to say is said to its own session only.
+    const notify = (message: Parameters<typeof toast>[0]): void => {
+      if (isSameSession(owner)) toast(message);
+    };
+    let requestSent = false;
 
     setRestoring(true);
     try {
@@ -653,7 +887,7 @@ export default function BackupSettingsPage() {
       // Client-side file size validation (25MB max, matching server BACKUP_MAX_SIZE_MB default)
       const MAX_RESTORE_FILE_SIZE = 25 * 1024 * 1024;
       if (!full && restoreFile.size > MAX_RESTORE_FILE_SIZE) {
-        toast({
+        notify({
           title: 'Backup file too large',
           description: `Maximum file size is 25 MB. Selected file is ${String(Math.ceil(restoreFile.size / (1024 * 1024)))} MB.`,
           type: 'error',
@@ -711,6 +945,10 @@ export default function BackupSettingsPage() {
       // the one 600k-iteration PBKDF2 it has always cost.
       const fileWrapper = completeBwkWrapper(backupData.backupEncryption);
 
+      // Reading a large file takes a while too. Past this point the account on screen
+      // is asked for its backup key, and the password typed above is tried on it.
+      if (!stillOwnsRestore(owner)) throw new SessionOwnershipError('stale');
+
       let accountWrapper: BwkWrapper | null = null;
       try {
         const profileRes = await getProfileApi();
@@ -730,7 +968,7 @@ export default function BackupSettingsPage() {
       }
 
       if (!accountWrapper && !fileWrapper) {
-        toast({
+        notify({
           title: 'Backup encryption is not configured and backup file has no encryption metadata',
           type: 'error',
         });
@@ -741,11 +979,9 @@ export default function BackupSettingsPage() {
       // on every exit. The raw password never leaves the client (zero-knowledge).
       let accountBwk: ArrayBuffer | null = null;
       let fileBwk: ArrayBuffer | null = null;
-      // The vault key the backup's rows are encrypted under. Recovered from the
-      // backup (via MEK for same-account, or the BWK-wrapped copy for
-      // cross-account) and used ONLY to decrypt-then-re-encrypt the rows to this
-      // account's current key. Declared out here so `finally` can zero it.
-      let backupVaultKey: CryptoKey | undefined;
+      // The vault keys the backup carries, used ONLY to open its rows and documents.
+      // Declared out here so `finally` lets go of every one of them.
+      const backupKeys: RestoreKeyCandidate[] = [];
       try {
         accountBwk = accountWrapper ? await unwrapBwk(accountWrapper, restorePassword) : null;
         fileBwk = !fileWrapper
@@ -762,7 +998,7 @@ export default function BackupSettingsPage() {
         // where the two are the same key anyway.
         const decryptedBwk = fileBwk ?? accountBwk;
         if (!decryptedBwk) {
-          toast({ title: 'Incorrect backup password', type: 'error' });
+          notify({ title: 'Incorrect backup password', type: 'error' });
           return;
         }
 
@@ -812,7 +1048,7 @@ export default function BackupSettingsPage() {
           // Deliberately NOT an accusation of tampering. A signature no available
           // key agrees with is equally a file signed under a backup password other
           // than the one entered, and nothing here can tell those two apart.
-          toast({
+          notify({
             title: 'This backup’s integrity signature does not match its contents.',
             description:
               'It may have been modified after it was downloaded, or it may be signed under a different backup password than the one you entered. Nothing was restored.',
@@ -833,15 +1069,15 @@ export default function BackupSettingsPage() {
           const vaultKeyAtPrompt = useAuthStore.getState().vaultKey;
           const confirmed = await requestUnverifiedRestoreConfirmation(verdict.reason);
           if (!confirmed) {
-            toast({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
+            notify({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
             return;
           }
           // The answer has no time limit, so re-check the key before acting on one
           // that may be minutes old. A lock unmounts this page (which answers the
-          // prompt for the user), but a rotation in another tab does not, and every
-          // row below is re-encrypted to the key captured after this point.
+          // prompt for the user), but a rotation started on the Settings page and
+          // finishing here does not, and it deserves its own sentence.
           if (useAuthStore.getState().vaultKey !== vaultKeyAtPrompt) {
-            toast({
+            notify({
               title: 'Your vault key changed while the restore was waiting to be confirmed.',
               description: 'Nothing was restored. Reload the page and start the restore again.',
               type: 'error',
@@ -850,92 +1086,68 @@ export default function BackupSettingsPage() {
           }
         }
 
-        // Recover the vault key the backup's rows are encrypted under, then
-        // RE-ENCRYPT those rows to THIS account's current vault key. We never
-        // adopt (replace) the account's vault key — doing so would render the
-        // account's own pre-existing items (encrypted under the current key, and
+        // Recover the vault keys the backup carries, then open each row with the first
+        // one that fits and RE-ENCRYPT what is not under THIS account's current vault
+        // key. We never adopt (replace) the account's vault key: doing so would render
+        // the account's own pre-existing items (encrypted under the current key, and
         // not present in the backup) permanently undecryptable. Re-encryption
         // touches only the backup rows, so existing data is never endangered and
         // no privileged key-replacement / master-password re-auth is required.
-        // ONE read for all three: the generation names the key the rows below
-        // are re-encrypted to, and a pair taken from two snapshots could name a
-        // combination that never existed at the same instant.
-        const {
-          mek,
-          vaultKey: currentVaultKey,
-          vaultKeyVersion: currentVaultKeyVersion,
-        } = useAuthStore.getState();
-        // Whether the backup rows must be re-encrypted: true when the backup's
-        // key differs from the current key (cross-account, or a same-account
-        // backup taken before a vault-key rotation). When the keys match the
-        // rows are already under the current key and are sent unchanged.
-        let needsReEncryption = false;
+        //
+        // The keys are the ones captured when Restore was pressed, never a second
+        // read: after an account change, a second read would re-seal this backup
+        // under the NEW account's key, readable there. If they are no longer the
+        // session's, or it holds none to seal under, the restore stops here.
+        const { mek, vaultKey: liveKey, vaultKeyVersion: currentVaultKeyVersion } = owner;
+        if (liveKey === null || !stillOwnsRestore(owner)) throw new SessionOwnershipError('stale');
 
-        if (
-          backupData.encryptedVaultKey &&
-          backupData.vaultKeyIv &&
-          backupData.vaultKeyTag &&
-          mek
-        ) {
-          try {
-            // Same account / same MEK: the current MEK decrypts the backup's VK.
-            const rawBackupVK = await cryptoService.decryptVaultKey(
-              backupData.encryptedVaultKey,
-              backupData.vaultKeyIv,
-              backupData.vaultKeyTag,
-              mek,
-            );
-            try {
-              backupVaultKey = await cryptoService.importVaultKey(rawBackupVK);
-              // Compare BEFORE zeroing rawBackupVK. Different key ⇒ re-encrypt.
-              needsReEncryption = currentVaultKey
-                ? !(await cryptoService.vaultKeyEqualsRaw(currentVaultKey, rawBackupVK))
-                : false;
-            } finally {
-              cryptoService.clearKey(rawBackupVK);
-            }
-          } catch {
-            // MEK mismatch (cross-account). Recover the backup VK from its
-            // BWK-wrapped copy, unwrapped with the BWK we already decrypted.
-            const bwkVK = backupData.backupEncryption;
-            if (bwkVK?.bwkEncryptedVaultKey && bwkVK.bwkVaultKeyIv && bwkVK.bwkVaultKeyTag) {
-              try {
-                const rawBackupVK = await cryptoService.decryptVaultKeyWithBWK(
-                  bwkVK.bwkEncryptedVaultKey,
-                  bwkVK.bwkVaultKeyIv,
-                  bwkVK.bwkVaultKeyTag,
-                  decryptedBwk,
-                );
-                try {
-                  backupVaultKey = await cryptoService.importVaultKey(rawBackupVK);
-                  needsReEncryption = currentVaultKey
-                    ? !(await cryptoService.vaultKeyEqualsRaw(currentVaultKey, rawBackupVK))
-                    : false;
-                } finally {
-                  cryptoService.clearKey(rawBackupVK);
-                }
-              } catch {
-                toast({
-                  title: 'Could not recover the backup’s vault key. Items may fail to decrypt.',
-                  type: 'warning',
-                });
-              }
-            } else {
-              toast({
-                title:
-                  'Could not recover the backup’s vault key. If restoring another account’s backup, items may fail to decrypt.',
-                type: 'warning',
-              });
-            }
-          }
-
-          // These server-only fields are never part of the restore request.
-          delete backupData.encryptedVaultKey;
-          delete backupData.vaultKeyIv;
-          delete backupData.vaultKeyTag;
+        // The same account under the same master password: its master key opens the
+        // wrapper. Not so for another account's backup, or one from before a password
+        // change or a reset.
+        const { encryptedVaultKey, vaultKeyIv, vaultKeyTag } = backupData;
+        const wrapped = Boolean(mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag);
+        const masterKey =
+          mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag
+            ? await backupKeyCandidate(
+                'master-wrapper',
+                () =>
+                  cryptoService.decryptVaultKey(encryptedVaultKey, vaultKeyIv, vaultKeyTag, mek),
+                liveKey,
+              )
+            : null;
+        // The copy under the FILE's backup key, opened whether or not the wrapper was:
+        // after a reset the two hold different keys, and the rows need both.
+        const { bwkEncryptedVaultKey, bwkVaultKeyIv, bwkVaultKeyTag } =
+          backupData.backupEncryption ?? {};
+        const copyKey =
+          bwkEncryptedVaultKey && bwkVaultKeyIv && bwkVaultKeyTag
+            ? await backupKeyCandidate(
+                'backup-copy',
+                () =>
+                  cryptoService.decryptVaultKeyWithBWK(
+                    bwkEncryptedVaultKey,
+                    bwkVaultKeyIv,
+                    bwkVaultKeyTag,
+                    decryptedBwk,
+                  ),
+                liveKey,
+              )
+            : null;
+        if (masterKey) backupKeys.push(masterKey);
+        if (copyKey) backupKeys.push(copyKey);
+        if (wrapped && backupKeys.length === 0) {
+          notify({
+            title: bwkEncryptedVaultKey
+              ? 'Could not recover the backup’s vault key. Items may fail to decrypt.'
+              : 'Could not recover the backup’s vault key. If restoring another account’s backup, items may fail to decrypt.',
+            type: 'warning',
+          });
         }
 
-        // Never needed by the server.
+        // Key material is never part of the restore request, whatever could be opened.
+        delete backupData.encryptedVaultKey;
+        delete backupData.vaultKeyIv;
+        delete backupData.vaultKeyTag;
         delete backupData.backupEncryption;
 
         // The wrapping keys have no job left: the signature is judged and the
@@ -946,148 +1158,34 @@ export default function BackupSettingsPage() {
         accountBwk = null;
         fileBwk = null;
 
-        // Key used to DECRYPT the backup rows: the recovered backup key when we
-        // have it, else the current key (same-account/no-rotation, where they are
-        // identical). When re-encryption is needed the target is the current key.
-        const decryptKey = backupVaultKey ?? currentVaultKey ?? undefined;
-
-        // Re-encrypt (or, when keys already match, validate) items. Rows that
-        // fail to decrypt are dropped, so a partial/foreign backup restores what
-        // it can rather than failing wholesale.
+        // Open each row, and seal again those that are not already as they must be
+        // stored. Rows no key opens are dropped, so a partial or foreign backup restores
+        // what it can rather than failing wholesale.
+        const candidates = restoreCandidates(masterKey, copyKey, liveKey);
         let filteredCount = 0;
         if (Array.isArray(backupData.items)) {
-          const validItems: Record<string, unknown>[] = [];
-          for (const item of backupData.items) {
-            const enc = item.encryptedData as string | undefined;
-            const iv = item.dataIv as string | undefined;
-            const tag = item.dataTag as string | undefined;
-            const encName = item.encryptedName as string | undefined;
-            const nameIv = item.nameIv as string | undefined;
-            const nameTag = item.nameTag as string | undefined;
-            if (!enc || !iv || !tag || !encName || !nameIv || !nameTag || !decryptKey) {
-              filteredCount++;
-              continue;
-            }
-            // The row's OWN recorded id and type: a bound field was sealed to the
-            // row it was backed up from, whichever account that was.
-            const rowId = typeof item._id === 'string' ? item._id : '';
-            try {
-              const data = await decryptVaultField(
-                { encrypted: enc, iv, tag },
-                { role: 'item.data', rowId, itemType: item.itemType as ItemType },
-                decryptKey,
-              );
-              const name = await decryptVaultField(
-                { encrypted: encName, iv: nameIv, tag: nameTag },
-                { role: 'item.name', rowId },
-                decryptKey,
-              );
-              // Re-sealed under this account's key when the keys differ, AND
-              // whenever the row carries a format-v2 field: the server may store
-              // a restored row under a fresh id (a row this account does not own,
-              // or `keep_both`), and a bound field sent verbatim would be kept
-              // under an id it can never open under again.
-              const bound =
-                isBoundField(nameIv) ||
-                isBoundField(iv) ||
-                historyCarriesBoundEntry(item.passwordHistory);
-              if ((needsReEncryption || bound) && currentVaultKey) {
-                const reData = await cryptoService.encryptData(data, currentVaultKey);
-                const reName = await cryptoService.encryptData(name, currentVaultKey);
-                item.encryptedData = reData.encrypted;
-                item.dataIv = reData.iv;
-                item.dataTag = reData.tag;
-                item.encryptedName = reName.encrypted;
-                item.nameIv = reName.iv;
-                item.nameTag = reName.tag;
-                // Password history entries are encrypted under the backup key too.
-                if (Array.isArray(item.passwordHistory)) {
-                  const reHistory: Record<string, unknown>[] = [];
-                  for (const rawEntry of item.passwordHistory) {
-                    const entry = rawEntry as {
-                      encryptedPassword?: unknown;
-                      iv?: unknown;
-                      tag?: unknown;
-                      changedAt?: unknown;
-                    };
-                    if (
-                      typeof entry.encryptedPassword !== 'string' ||
-                      typeof entry.iv !== 'string' ||
-                      typeof entry.tag !== 'string'
-                    ) {
-                      continue;
-                    }
-                    try {
-                      const plain = await decryptVaultField(
-                        { encrypted: entry.encryptedPassword, iv: entry.iv, tag: entry.tag },
-                        { role: 'item.password-history', rowId },
-                        decryptKey,
-                      );
-                      const reEnc = await cryptoService.encryptData(plain, currentVaultKey);
-                      reHistory.push({
-                        encryptedPassword: reEnc.encrypted,
-                        iv: reEnc.iv,
-                        tag: reEnc.tag,
-                        changedAt: entry.changedAt,
-                      });
-                    } catch {
-                      // A single corrupt/undecryptable history entry must not drop
-                      // the whole item (which still carries a valid current
-                      // password) — skip just this entry, mirroring the type-guard
-                      // `continue` above.
-                      continue;
-                    }
-                  }
-                  item.passwordHistory = reHistory;
-                }
-              }
-              validItems.push(item);
-            } catch {
-              filteredCount++;
-            }
-          }
-          backupData.items = validItems;
+          const items = await restorableRows(
+            openRestoreItems(backupData.items, candidates),
+            (item, fields) => resealRestoredItem(item, fields, liveKey),
+          );
+          backupData.items = items.kept;
+          filteredCount = items.dropped;
         }
-
-        // Re-encrypt (or validate) folders.
         let filteredFolderCount = 0;
         if (Array.isArray(backupData.folders)) {
-          const validFolders: Record<string, unknown>[] = [];
-          for (const folder of backupData.folders) {
-            const encName = folder.encryptedName as string | undefined;
-            const nameIv = folder.nameIv as string | undefined;
-            const nameTag = folder.nameTag as string | undefined;
-            if (!encName || !nameIv || !nameTag || !decryptKey) {
-              filteredFolderCount++;
-              continue;
-            }
-            try {
-              const name = await decryptVaultField(
-                { encrypted: encName, iv: nameIv, tag: nameTag },
-                { role: 'folder.name', rowId: typeof folder._id === 'string' ? folder._id : '' },
-                decryptKey,
-              );
-              // Same rule as the items: a bound name is re-sealed, because a
-              // restored folder can land under a fresh id.
-              if ((needsReEncryption || isBoundField(nameIv)) && currentVaultKey) {
-                const reName = await cryptoService.encryptData(name, currentVaultKey);
-                folder.encryptedName = reName.encrypted;
-                folder.nameIv = reName.iv;
-                folder.nameTag = reName.tag;
-              }
-              validFolders.push(folder);
-            } catch {
-              filteredFolderCount++;
-            }
-          }
-          backupData.folders = validFolders;
+          const folders = await restorableRows(
+            openRestoreFolders(backupData.folders, candidates),
+            (folder, name) => resealRestoredFolder(folder, name, liveKey),
+          );
+          backupData.folders = folders.kept;
+          filteredFolderCount = folders.dropped;
         }
 
         // Abort if everything was filtered out
         const hasValidItems = Array.isArray(backupData.items) && backupData.items.length > 0;
         const hasValidFolders = Array.isArray(backupData.folders) && backupData.folders.length > 0;
         if (!hasValidItems && !hasValidFolders && filteredCount + filteredFolderCount > 0) {
-          toast({
+          notify({
             title: `All items and folders failed decryption. The backup may use a different encryption key.`,
             type: 'error',
           });
@@ -1098,6 +1196,16 @@ export default function BackupSettingsPage() {
         // re-encrypted to the current key above), so no vault-key adoption and no
         // master-password re-auth are sent — restore is a plain, unprivileged
         // add of rows already under this account's key.
+        //
+        // The last moment this can still be stopped, so ownership is checked once
+        // more with nothing awaited before the send: re-encrypting a large backup
+        // takes long enough for a lock, a sign-out or a departure to land in it. The
+        // request carries whatever bearer the store holds when it is dispatched, and
+        // rows sealed for one account but stored under another open for nobody.
+        if (!stillOwnsRestore(owner) || !mountedRef.current) {
+          throw new SessionOwnershipError('stale');
+        }
+        requestSent = true;
         const restoreResponse = await api.post<{
           success: boolean;
           data: Partial<Pick<IRestoreBackupResponse, 'itemSkipReasons' | 'folderSkipReasons'>> &
@@ -1112,13 +1220,19 @@ export default function BackupSettingsPage() {
         }>('/backup/restore', {
           conflictStrategy: restoreConflictStrategy,
           data: JSON.stringify(backupData),
-          // Every row above was re-encrypted to `currentVaultKey`, captured at
-          // the top of this handler. The server checks this immediately before
+          // Every row above is sealed under the live key, captured when
+          // the restore started. The server checks this immediately before
           // its first write, so a rotation that commits while a large backup is
           // being re-encrypted refuses the restore instead of storing rows
           // sealed under a key the account has already replaced.
           vaultKeyVersion: currentVaultKeyVersion,
         });
+
+        // The rows are stored. If the session that sent them ended meanwhile, nothing
+        // more is done for it: no result shown, no list re-read, no document uploaded
+        // under whichever session is on screen now. A page that was merely left goes
+        // on, so the documents phase can report that it was.
+        if (!isSameSession(owner)) return;
 
         const trashedAutoRestoredCount = (restoreResponse.data.data.itemSkipReasons ?? []).filter(
           (r) => r.reason === 'trashed_auto_restored',
@@ -1185,7 +1299,7 @@ export default function BackupSettingsPage() {
           });
         }
 
-        if (opened && documentsController && job && decryptKey) {
+        if (opened && documentsController && job) {
           // The vault rows are in: the folders the documents are filed into exist
           // now, and the Documents page's rail reads them from the vault store.
           const vault = useVaultStore.getState();
@@ -1195,7 +1309,11 @@ export default function BackupSettingsPage() {
           setDocumentRestore({ kind: 'running', progress: null });
           const report = await job.restoreFullBackupDocuments({
             backup: opened,
-            backupVaultKey: decryptKey,
+            // ONE key for every document, unlike the rows: the file's own, from its
+            // wrapper, else from its copy. A full backup holds only documents that opened
+            // under the vault key its wrapper carried, so a copy of another key opens
+            // none of them; they are then reported as not restored.
+            backupVaultKey: (masterKey ?? copyKey)?.key ?? liveKey,
             folderIdMap: restoreResponse.data.data.folderIdMap,
             conflictStrategy: restoreConflictStrategy,
             signal: documentsController.signal,
@@ -1226,9 +1344,19 @@ export default function BackupSettingsPage() {
         // that legible rather than relying on a second zeroing being harmless.
         if (accountBwk) cryptoService.clearKey(accountBwk);
         if (fileBwk && fileBwk !== accountBwk) cryptoService.clearKey(fileBwk);
-        if (backupVaultKey) await cryptoService.clearCryptoKey(backupVaultKey);
+        for (const { key } of backupKeys) await cryptoService.clearCryptoKey(key);
       }
     } catch (err) {
+      // The session that asked has ended. Neither the failure nor the generation it may
+      // carry is about the session now on screen: recorded below, that number would
+      // put a "reload to continue" notice over a session that saves fine.
+      if (!isSameSession(owner)) return;
+      // Stopped before anything was sent, in a session that is still here: the page was
+      // left, or this session's own key was replaced.
+      if (!requestSent && isSessionOwnershipError(err)) {
+        toast({ title: 'Restore cancelled. Nothing was changed.', type: 'info' });
+        return;
+      }
       // A vault-key rotation committed elsewhere while this restore was being
       // prepared. Raise the app-wide notice, then report the failure as usual:
       // nothing was restored, nothing is retried, and no key is re-derived —
@@ -1281,10 +1409,12 @@ export default function BackupSettingsPage() {
     let newBek: CryptoKey | undefined;
     let newBwk: ArrayBuffer | undefined;
     let authKey: ArrayBuffer | undefined;
+    let typedMek: CryptoKey | undefined;
     try {
       // Derive authHash from master password (same as login/change-password flow)
       const derived = await cryptoService.deriveKeys(changeBackupCurrentPassword, user.email);
       authKey = derived.authKey;
+      typedMek = derived.masterEncryptionKey;
       const authHash = cryptoService.getAuthHash(authKey);
 
       // Generate new salt
@@ -1296,14 +1426,7 @@ export default function BackupSettingsPage() {
       // Encrypt new BWK with new BEK
       const encryptedBWK = await cryptoService.encryptBWK(newBwk, newBek);
 
-      // Re-encrypt vault key with new BWK for cross-account restore support. One
-      // `getState()` for the key and its generation, for the reason the setup
-      // driver above gives.
-      const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
-      let bwkVaultKeyData: { encrypted: string; iv: string; tag: string } | undefined;
-      if (vaultKey) {
-        bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(vaultKey, newBwk);
-      }
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek);
 
       await api.put('/backup/change-password', {
         password: authHash,
@@ -1312,13 +1435,9 @@ export default function BackupSettingsPage() {
         newBwkTag: encryptedBWK.tag,
         newBwkSalt: cryptoService.arrayBufferToBase64(newSalt),
         vaultKeyVersion,
-        ...(bwkVaultKeyData
-          ? {
-              newBwkEncryptedVaultKey: bwkVaultKeyData.encrypted,
-              newBwkVaultKeyIv: bwkVaultKeyData.iv,
-              newBwkVaultKeyTag: bwkVaultKeyData.tag,
-            }
-          : {}),
+        newBwkEncryptedVaultKey: copy.encrypted,
+        newBwkVaultKeyIv: copy.iv,
+        newBwkVaultKeyTag: copy.tag,
       });
       toast({ title: 'Backup password changed', type: 'success' });
       setShowChangePassword(false);
@@ -1335,6 +1454,7 @@ export default function BackupSettingsPage() {
     } finally {
       setChangingBackupPassword(false);
       if (authKey) cryptoService.clearKey(authKey);
+      if (typedMek) await cryptoService.clearCryptoKey(typedMek);
       if (newSalt) cryptoService.clearKey(newSalt);
       if (newBwk) cryptoService.clearKey(newBwk);
       if (newBek) await cryptoService.clearCryptoKey(newBek);

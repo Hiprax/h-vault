@@ -20,9 +20,9 @@
  * because rejecting with `null` is wrong on its own terms; the branch stays
  * uncovered because nothing can assert it.
  *
- * The sharpest of these is `clearHealthResults`. `authStore.logout` AWAITS it
- * and three teardown steps run after that await, so a clear
- * that rejected — or hung — would leave the session half torn down. "A failed
+ * The sharpest of these is `clearHealthResults`. It is the last step of a
+ * sign-out and `authStore.logout` AWAITS it, so a clear that rejected — or hung —
+ * would leave whoever waits for the sign-out without an answer. "A failed
  * clear never blocks logout" is the property, and it is asserted from both ends:
  * here, that the clear resolves rather than rejecting; and in
  * `authStore-functional.test.ts`, that logout's remaining teardown still runs
@@ -33,11 +33,11 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { BLOCKED_OPEN_GRACE_MS, deriveUserHash } from '../src/services/offlineCache';
+import { clearHealthResults, enqueueWrite, openDb } from '../src/services/health/healthResultsDb';
 import {
   loadHealthResults,
   saveBreachResults,
   saveStrengthScores,
-  clearHealthResults,
 } from '../src/services/health/healthResultsStore';
 import {
   createDoomedRequestFactory,
@@ -46,6 +46,7 @@ import {
   outlastGracePeriod,
   replaceIndexedDB,
   watchBlockedOpens,
+  withIndexedDB,
   type BlockWatch,
 } from './indexeddbFailures.js';
 
@@ -122,6 +123,34 @@ describe('healthResultsStore — a database that will not open', () => {
     await blockDatabaseWithNewerVersion(userId);
 
     await expect(clearHealthResults(userId)).resolves.toBeUndefined();
+  });
+});
+
+describe('healthResultsStore — a browser with no IndexedDB at all', () => {
+  it('says so instead of opening anything, before the account is even hashed', async () => {
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+
+    await withIndexedDB(undefined, async () => {
+      await expect(openDb(nextUser())).rejects.toThrow(/^IndexedDB is not available$/);
+    });
+
+    expect(digest).not.toHaveBeenCalled();
+  });
+
+  it('is a cache miss to a load and nothing to a save or a clear', async () => {
+    const userId = nextUser();
+    const key = await makeKey();
+
+    await withIndexedDB(undefined, async () => {
+      await expect(
+        saveBreachResults(userId, key, [{ id: 'a', v: 'v1', breach: 3 }], 0, 1),
+      ).resolves.toBeUndefined();
+      await expect(loadHealthResults(userId, key)).resolves.toBeNull();
+      await expect(clearHealthResults(userId)).resolves.toBeUndefined();
+    });
+
+    // Nothing was kept anywhere for a later, working database to serve.
+    await expect(loadHealthResults(userId, key)).resolves.toBeNull();
   });
 });
 
@@ -266,6 +295,26 @@ describe('healthResultsStore — a write transaction that fails', () => {
       strength: 2,
       breach: 1,
     });
+  });
+});
+
+describe('healthResultsDb — the write queue itself', () => {
+  it('hands a failed write to its caller only, and runs the next one', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const failure = new Error('disk full');
+      await expect(enqueueWrite(() => Promise.reject(failure))).rejects.toBe(failure);
+      // The queue holds its own copy of that outcome, with nobody waiting on it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).not.toHaveBeenCalled();
+
+      const next = vi.fn().mockResolvedValue(undefined);
+      await enqueueWrite(next);
+      expect(next).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   });
 });
 

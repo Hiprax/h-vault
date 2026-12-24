@@ -498,9 +498,12 @@ const VAULT_LIST_BUDGET = `Rate limited: 3,100 req/user per 15 min, one budget s
  */
 const HEAVY_RESPONSE_ADMISSION =
   ' Admitted through a per-process budget of two such responses at once (downloads, exports, backups mailed on demand and scheduled backups share it) and one per account: a further request waits for a slot, while a second one from the same account is refused with 409.';
-const HEAVY_RESPONSE_BUSY = errorResponse(
-  'This account already has a backup download, a mailed backup or an export in progress. No `data`. Wait for it to finish and retry.',
-);
+const HEAVY_RESPONSE_BUSY_TEXT =
+  'This account already has a backup download, a mailed backup or an export in progress. No `data`. Wait for it to finish and retry.';
+const HEAVY_RESPONSE_BUSY = errorResponse(HEAVY_RESPONSE_BUSY_TEXT);
+/** The refusal every backup shares while the keys it would bundle are not settled. */
+const BACKUP_KEYS_UNSETTLED =
+  'a vault key rotation is running, or was left unfinished (finish it in Settings), or the vault key, the master password or the backup password changed while the backup was being made';
 
 /**
  * The re-authentication budget, as every route that re-checks the master password
@@ -2661,7 +2664,7 @@ export const swaggerSpec: JsonObject = {
           ...DOCUMENT_ITEM_WRITE_ERRORS,
           409: {
             description:
-              "The completion cannot proceed yet. A vaultKeyVersion that is not the account's current one carries the current one in `data`, so the client rewraps the document key it still holds and retries this request alone rather than re-sending the file; the message distinguishes a key superseded by a rotation from a version the account has never had, which no rotation can explain. A rotation in progress or a completion already in flight carry no data and are retried unchanged." +
+              "The completion cannot proceed yet. A vaultKeyVersion that is not the account's current one carries the current one in `data`, so the client rewraps the document key it still holds and retries this request alone rather than re-sending the file; the message distinguishes a key superseded by a rotation from a version the account has never had, which no rotation can explain. A rotation in progress, a completion already in flight, and a transfer that another request finished, refused or cancelled while this one was at work carry no data and are retried unchanged; the retry is answered with the document when there is one." +
               RESEAL_LOCK_BUSY,
             content: {
               'application/json': {
@@ -3084,7 +3087,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'logout',
         tags: ['Auth'],
         summary: 'Logout current session',
-        description: 'Revokes the current refresh token and clears the cookie.',
+        description:
+          "Ends the caller's own session: deletes the refresh token named by the cookie and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('Logged out'),
@@ -3229,7 +3233,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Reset password with token',
         description:
-          'Resets the master password using a valid reset token. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients), and cancels every open two-factor challenge. An account whose deletion has begun is answered 400 `TOKEN_INVALID`, like a dead link, before anything is written (and, when the deletion begins between the read and the write, nothing further is written: no audit entry and no email). Rate limited: 20 req/IP per 15 min.',
+          'Resets the master password using a valid reset token. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients), and cancels every open two-factor challenge. An account whose deletion has begun is answered 400 `TOKEN_INVALID`, like a dead link, before anything is written (and, when the deletion begins between the read and the write, nothing further is written: no audit entry and no email). A link replaces only the password it was mailed for: of several requests carrying it at once, one is applied and the others are answered 400 `TOKEN_INVALID`. Rate limited: 20 req/IP per 15 min.',
         requestBody: jsonRequestBody('ResetPasswordRequest'),
         responses: {
           200: successResponse('Password reset successful'),
@@ -3398,7 +3402,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Vault'],
         summary: 'Bulk re-encrypt vault items',
         description:
-          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
+          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) A rotation that succeeds also removes the copy of the replaced vault key stored with the backup settings (`bwkEncryptedVaultKey`, `bwkVaultKeyIv`, `bwkVaultKeyTag`); send a copy of the new key through POST /backup/setup or POST /backup/change-password. With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key and removes no copy. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
           PASSWORD_VERIFY_LARGE_BODY_BUDGET +
           ' Each server process admits at most one restore or key rotation per account at a time, and a few in total; a request past the process budget waits for a slot before its body is read.',
         security: [{ bearerAuth: [], csrfToken: [] }],
@@ -3691,7 +3695,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Delete the account',
         description:
-          'Permanently deletes the account and everything it owns: vault items, folders, documents and their stored objects, uploads in progress, sessions, trusted devices, and its own audit and backup logs. Requires the password, and a current TOTP code (not a backup code) when two-factor authentication is enabled. Cannot be undone. ' +
+          'Permanently deletes the account and everything it owns: vault items, folders, documents and their stored objects, uploads in progress, sessions, trusted devices, and its own audit and backup logs. Requires the password, and a current TOTP code (not a backup code) when two-factor authentication is enabled. Cannot be undone. The refresh and CSRF cookies are cleared, unless the refresh cookie is the session of another account signed in on the same browser. ' +
           PASSWORD_VERIFY_BUDGET,
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('ReauthenticateWithCodeRequest'),
@@ -3777,7 +3781,9 @@ export const swaggerSpec: JsonObject = {
         requestBody: jsonRequestBody('ChangePasswordRequest'),
         responses: {
           200: successResponse('Password changed'),
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: errorResponse(
+            'Not signed in, a wrong current password, an account that is gone or being deleted, or a master password that a reset or another change replaced while this request was being handled. In every case the password and the wrapped vault key are left as they were. Only the wrong-password answer leaves the session known to be good.',
+          ),
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
             'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with all three of those fields.' +
@@ -3924,7 +3930,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'listSessions',
         tags: ['User'],
         summary: 'List active sessions',
-        description: 'Returns all active sessions for the authenticated user.',
+        description:
+          'Returns the live sessions of the authenticated user, newest first: a session that has expired is not listed.',
         security: [{ bearerAuth: [] }],
         responses: {
           200: {
@@ -4370,7 +4377,9 @@ export const swaggerSpec: JsonObject = {
           400: errorResponse('Backup encryption has not been set up yet.'),
           404: { $ref: '#/components/responses/NotFound' },
           409: errorResponse(
-            'A backup is already in progress for this account, or this account already has a backup download, a mailed backup or an export in progress (no `data`); or nothing was sent because no recipient has confirmed yet (the run is recorded as failed and the account address is told, at most once until the recipients change or a backup is delivered, within the daily limit), or because sending to every confirmed recipient would go over the daily limit of 30 backup emails (a run is claimed whole, never part-sent).',
+            'A backup is already in progress for this account, or this account already has a backup download, a mailed backup or an export in progress (no `data`); or nothing was sent because no recipient has confirmed yet (the run is recorded as failed and the account address is told, at most once until the recipients change or a backup is delivered, within the daily limit), or because sending to every confirmed recipient would go over the daily limit of 30 backup emails (a run is claimed whole, never part-sent); or ' +
+              BACKUP_KEYS_UNSETTLED +
+              ' (the run is recorded as failed, nothing is mailed, no `data`).',
           ),
           413: errorResponse('The backup would exceed BACKUP_MAX_SIZE_MB. Nothing is sent.'),
           200: successResponse('Backup triggered'),
@@ -4384,12 +4393,14 @@ export const swaggerSpec: JsonObject = {
         operationId: 'downloadBackup',
         tags: ['Backup'],
         summary: 'Download backup',
-        description: `Downloads the account's encrypted backup. Its rows never carry the account id (\`userId\`) or the version counter (\`__v\`); each keeps the \`_id\` a restore matches on. Streamed as it is read from the database (chunked; no \`Content-Length\`). The size is decided before the first byte, so an oversized backup is a whole 413. A client that has not taken the file by an absolute deadline (its estimated size at 128 KiB/s, plus 30 s) is cut off, and a failure after the first byte ends the connection rather than appending an error, so a truncated file is never mistaken for a whole one. The download is recorded (\`backup_download\` with \`completed\`) whether or not it finished. It carries no document: a browser-built full backup reads this download first and adds every document's stored ciphertext to it. Rate limited: 10 req/user per 15 min.${HEAVY_RESPONSE_ADMISSION}`,
+        description: `Downloads the account's encrypted backup. Its rows never carry the account id (\`userId\`) or the version counter (\`__v\`); each keeps the \`_id\` a restore matches on. Streamed as it is read from the database (chunked; no \`Content-Length\`). The size is decided before the first byte, so an oversized backup is a whole 413. A client that has not taken the file by an absolute deadline (its estimated size at 128 KiB/s, plus 30 s) is cut off, and a failure after the first byte ends the connection rather than appending an error, so a truncated file is never mistaken for a whole one. The keys in the file are read before its first row and checked again after its last: if they changed meanwhile, the file is refused with 409 while nothing has been sent, and cut off before its end afterwards. The download is recorded (\`backup_download\` with \`completed\`) whether or not it finished. It carries no document: a browser-built full backup reads this download first and adds every document's stored ciphertext to it. Rate limited: 10 req/user per 15 min.${HEAVY_RESPONSE_ADMISSION}`,
         security: [{ bearerAuth: [] }],
         responses: {
           400: errorResponse('Backup encryption has not been set up yet.'),
           404: { $ref: '#/components/responses/NotFound' },
-          409: HEAVY_RESPONSE_BUSY,
+          409: errorResponse(
+            `${HEAVY_RESPONSE_BUSY_TEXT} Or ${BACKUP_KEYS_UNSETTLED} (no \`data\`, nothing is recorded).`,
+          ),
           413: errorResponse('The backup would exceed BACKUP_MAX_SIZE_MB. Nothing is sent.'),
           200: {
             description:
