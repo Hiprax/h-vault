@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-24
+
 ### Changed
 
 - **Behaviour change: a tab whose shared sign-in now belongs to another account signs itself out, and says why (client).** All tabs of a browser share one sign-in. When a second account signed in from another tab, the first tab could go on showing its own account while acting for the second one. The first tab now signs out, in that tab only, the next time it makes a signed-in request after its access has expired (five minutes by default), and the sign-in page says that another account signed in. The other account's session is left alone.
@@ -1224,7 +1226,8 @@ First public release.
 - Progressive Web App with offline read access via IndexedDB, dark/light/system themes, keyboard shortcuts, virtualized lists and WAI-ARIA-conformant components.
 - Local CI pipeline (`npm run ci`) running eleven gates — including container builds with Trivy scanning and CodeQL — from the `pre-push` hook.
 
-[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.23.2...HEAD
+[0.23.2]: https://github.com/Hiprax/h-vault/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Hiprax/h-vault/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/Hiprax/h-vault/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/Hiprax/h-vault/compare/v0.21.0...v0.22.0

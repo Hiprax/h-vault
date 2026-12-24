@@ -2,6 +2,102 @@ import type { ReleaseNote } from '@hvault/shared';
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: '0.23.2',
+    date: '2026-12-24',
+    title: 'Safer sign-outs, backups and imports',
+    summary:
+      'Tabs, backups, restores and imports now keep to the account and the keys they belong to. Signing out ends your session on the server in more cases, a backup is checked against your keys before it is saved, and imports no longer lose a password made of spaces or, when overwriting, a changed accented one.',
+    highlights: [
+      {
+        icon: 'lock',
+        title: 'Signing out reaches the server',
+        body: 'After a page reload, or when you had been idle for some minutes, signing out could end your session in the browser only. It now ends it on the server too, unless the server refuses or cannot be reached within a few seconds.',
+      },
+      {
+        icon: 'key',
+        title: 'Backups that match your keys',
+        body: 'A backup is now checked against your current keys before it is saved or emailed, and none is made while a vault key rotation is running or unfinished. A restore now tries every key the file holds, so it can also open entries from before a password reset when the file carries their key.',
+      },
+      {
+        icon: 'upload',
+        title: 'Imports keep your passwords exact',
+        body: 'An import set to overwrite no longer treats a changed password as up to date when only the way an accented letter is stored differs. A CSV username or password made only of spaces or tabs is now kept instead of becoming empty.',
+      },
+      {
+        icon: 'file',
+        title: 'Uploaded documents are kept',
+        body: 'A document could stay in your list without its file when the database had a problem, or finishing took too long, just as an upload was completing. The file is now kept, and retrying the upload returns the document if it was saved.',
+      },
+    ],
+    changes: [
+      {
+        kind: 'changed',
+        text: 'Signing out in one tab now signs out only the tabs of that account. A tab whose browser sign-in now belongs to another account signs itself out and says why.',
+      },
+      {
+        kind: 'changed',
+        text: 'Leaving Settings during an import, or the Backup page while a restore is still being prepared, now stops it, and a message says what was done. Entries already sent are kept; the rest of a large import is not sent.',
+      },
+      {
+        kind: 'changed',
+        text: 'Rotating the vault key without entering your backup password now removes the old copy of the key kept for your backups. Until you use Change Backup Password, your backups restore to this account only.',
+      },
+      {
+        kind: 'changed',
+        text: 'A note, card, identity, secret, or login without a site or username that differs from a stored one only in how an accented letter is stored is now imported as a separate entry. A login with both is still matched as the same account.',
+      },
+      {
+        kind: 'fixed',
+        text: 'A vault key rotation now warns you if it could not save the new key for your backups. If you rotated with an earlier version and restore to another account, use Change Backup Password once, after recovering any Unreadable Entries in Settings.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Jumping through the browser history from one item or document to another no longer carries over an open editor or dialog, which could save or delete the wrong one.',
+      },
+      {
+        kind: 'fixed',
+        text: 'An open item editor keeps what you typed when the vault is read again. If that read shows the item was changed elsewhere, saving is refused instead of overwriting the newer version.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Locking or signing out while a password is still being copied now clears the clipboard as soon as the copy is done.',
+      },
+      {
+        kind: 'fixed',
+        text: 'A tab left open since before a password reset can no longer make entries unreadable when you change your password, rotate the vault key or set up backups in it. It asks you to sign in again or reload.',
+      },
+      {
+        kind: 'fixed',
+        text: 'An edit, rename, favorite, tag or folder change to a single item, saved while the vault is still loading, no longer shows its old version.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Stopping a full restore now cancels the document being uploaded at once.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Expired sessions no longer count toward your session limit or show as active.',
+      },
+      {
+        kind: 'security',
+        text: "A restore, import, upload, new item or folder, or change to a document's details that is still being prepared when you lock or sign out is no longer sent, so it cannot reach the account that signs in next in the same tab.",
+      },
+      {
+        kind: 'security',
+        text: 'A password reset, a password change and a vault key rotation that happen at the same moment no longer undo one another.',
+      },
+      {
+        kind: 'security',
+        text: 'Updated libraries fix several published security issues, one of them in the preview of HTML and Markdown documents.',
+      },
+      {
+        kind: 'improved',
+        text: 'Loading the breach data stops cleanly after an error, an interruption or a server restart. An interrupted seed-breaches command now exits with status 130 or 143 instead of 0.',
+        audience: 'administrators',
+      },
+    ],
+  },
+  {
     version: '0.23.1',
     date: '2026-11-25',
     title: 'Steadier scrolling and a folder panel button you can reach',
