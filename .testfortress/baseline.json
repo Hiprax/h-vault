@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "recordedAt": "2026-12-22",
-  "commit": "5440a67",
+  "recordedAt": "2026-12-24",
+  "commit": "a708e83",
   "tests": {
-    "count": 15133
+    "count": 15996
   },
   "coverage": {
     "diff": 100
@@ -57,16 +57,18 @@
     },
     "packages/server": {
       "coverage": {
-        "line": 99.41,
-        "branch": 94.96,
-        "function": 99,
-        "linesTotal": 6768,
-        "branchesTotal": 3767,
+        "line": 99.47,
+        "branch": 95.39,
+        "function": 99.13,
+        "linesTotal": 6987,
+        "branchesTotal": 3926,
         "filesMeasured": [
           "src/app.ts",
+          "src/cli/cliIo.ts",
           "src/cli/invite.ts",
           "src/cli/inviteCli.ts",
           "src/cli/seedBreachesArgs.ts",
+          "src/cli/seedBreachesCli.ts",
           "src/config/clientArtifacts.ts",
           "src/config/database.ts",
           "src/config/envFile.ts",
@@ -118,6 +120,7 @@
           "src/models/DeviceProof.ts",
           "src/models/Document.ts",
           "src/models/DocumentUpload.ts",
+          "src/models/DocumentUploadAbort.ts",
           "src/models/Folder.ts",
           "src/models/Invitation.ts",
           "src/models/JobLock.ts",
@@ -145,6 +148,7 @@
           "src/services/storage/s3Provider.ts",
           "src/services/storage/types.ts",
           "src/utils/accountStatus.ts",
+          "src/utils/backupKeyState.ts",
           "src/utils/backupRecipients.ts",
           "src/utils/breachMissBudget.ts",
           "src/utils/breachRangeCap.ts",
@@ -168,6 +172,7 @@
           "src/utils/jobTracker.ts",
           "src/utils/jsonStream.ts",
           "src/utils/listenAddress.ts",
+          "src/utils/liveRefreshSessions.ts",
           "src/utils/lockout.ts",
           "src/utils/logger.ts",
           "src/utils/loginThrottle.ts",
@@ -179,6 +184,7 @@
           "src/utils/rowIds.ts",
           "src/utils/secondFactor.ts",
           "src/utils/securityNotifications.ts",
+          "src/utils/sessionCookies.ts",
           "src/utils/sizeEstimator.ts",
           "src/utils/storageBreaker.ts",
           "src/utils/storageHealth.ts",
@@ -195,16 +201,16 @@
         ]
       },
       "tests": {
-        "count": 6234
+        "count": 6511
       }
     },
     "packages/client": {
       "coverage": {
-        "line": 99.49,
-        "branch": 95.3,
-        "function": 99.19,
-        "linesTotal": 13896,
-        "branchesTotal": 10268,
+        "line": 99.51,
+        "branch": 95.61,
+        "function": 99.24,
+        "linesTotal": 14209,
+        "branchesTotal": 10607,
         "filesMeasured": [
           "src/App.tsx",
           "src/components/auth/ForgotPasswordPage.tsx",
@@ -230,6 +236,7 @@
           "src/components/layout/AppLayout.tsx",
           "src/components/layout/ErrorBoundary.tsx",
           "src/components/layout/OnboardingGuide.tsx",
+          "src/components/layout/OnboardingGuideDialog.tsx",
           "src/components/layout/ProtectedRoute.tsx",
           "src/components/layout/PublicOnlyRoute.tsx",
           "src/components/layout/RailLayout.tsx",
@@ -310,11 +317,13 @@
           "src/hooks/useUserSettings.ts",
           "src/hooks/useVaultFolderScope.ts",
           "src/hooks/useVaultFolders.ts",
+          "src/hooks/useViewLifetime.ts",
           "src/lib/accessToken.ts",
           "src/lib/accountEmail.ts",
           "src/lib/address.ts",
           "src/lib/backgroundRefresh.ts",
           "src/lib/backupSignature.ts",
+          "src/lib/beforeAbort.ts",
           "src/lib/cardExpiry.ts",
           "src/lib/cardExpiryDismissal.ts",
           "src/lib/documentBulk.ts",
@@ -339,6 +348,8 @@
           "src/lib/sandboxRefusals.ts",
           "src/lib/secureRandom.ts",
           "src/lib/serviceWorkerUpdate.ts",
+          "src/lib/sessionEpoch.ts",
+          "src/lib/sessionOwnership.ts",
           "src/lib/textDiff.ts",
           "src/lib/totp.ts",
           "src/lib/updateNoticeDismissal.ts",
@@ -387,6 +398,7 @@
           "src/services/api/client.ts",
           "src/services/api/configApi.ts",
           "src/services/api/documentsApi.ts",
+          "src/services/api/refreshLock.ts",
           "src/services/api/releaseNotesApi.ts",
           "src/services/api/releaseStatusApi.ts",
           "src/services/api/staleVaultKey.ts",
@@ -395,12 +407,14 @@
           "src/services/auth/sessionFailure.ts",
           "src/services/auth/sessionResume.ts",
           "src/services/auth/unlockFailures.ts",
+          "src/services/backup/backupFileKeys.ts",
           "src/services/backup/createFullBackup.ts",
           "src/services/backup/fullBackupFormat.ts",
           "src/services/backup/fullBackupJob.ts",
           "src/services/backup/fullBackupMagic.ts",
           "src/services/backup/jobRetry.ts",
           "src/services/backup/loadFullBackupJob.ts",
+          "src/services/backup/openRestoreRows.ts",
           "src/services/backup/restoreFullBackupDocuments.ts",
           "src/services/clipboard/clipboardService.ts",
           "src/services/crypto/accountVaultKey.ts",
@@ -429,6 +443,7 @@
           "src/services/export/nativeExport.ts",
           "src/services/export/portableItem.ts",
           "src/services/health/breachCheck.ts",
+          "src/services/health/healthResultsDb.ts",
           "src/services/health/healthResultsStore.ts",
           "src/services/health/passwordStrength.ts",
           "src/services/health/strengthAnalyzer.ts",
@@ -455,6 +470,7 @@
           "src/services/offlineCache.ts",
           "src/services/totpImport/batch.ts",
           "src/services/totpImport/camera.ts",
+          "src/services/totpImport/heldSecrets.ts",
           "src/services/totpImport/migrationReader.ts",
           "src/services/totpImport/migrationUri.ts",
           "src/services/totpImport/qrSandbox.ts",
@@ -474,12 +490,12 @@
         ]
       },
       "tests": {
-        "count": 7015
+        "count": 7598
       }
     },
     "e2e": {
       "tests": {
-        "count": 257
+        "count": 260
       }
     }
   },
@@ -678,9 +694,9 @@
     ]
   },
   "duplication": {
-    "percentage": 0.93,
-    "clones": 92,
-    "duplicatedLines": 1121,
+    "percentage": 0.88,
+    "clones": 89,
+    "duplicatedLines": 1084,
     "totalLines": 52849,
     "ceiling": 2.89,
     "sources": 190
@@ -714,7 +730,7 @@
       "spectral": 1
     }
   },
-  "reason": "pre-launch security update: three accepted advisories fixed, suppression ledger reduced, tighter viewer chunk budgets, server test listener reuse",
+  "reason": "Ownership, fidelity and lifetime fixes F1-F14 across sessions, imports, documents, backups and the breach seeder, plus the backup-key check from a stale tab: new regressions raise the test counts and coverage",
   "bundle": {
     "budgetKb": {
       "VaultItemForm": 230,

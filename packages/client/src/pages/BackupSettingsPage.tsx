@@ -44,6 +44,7 @@ import { Pagination } from '../components/ui/Pagination';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
+import { judgeHeldKey } from '../lib/masterPasswordProof';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
 import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
 import {
@@ -83,6 +84,42 @@ import {
 import type { OpenedFullBackup } from '../services/backup/fullBackupFormat';
 import { documentsMutationGeneration } from '../stores/documentsStore';
 import { useVaultStore } from '../stores/vaultStore';
+
+/** A backup key change refused here, because this tab's vault key predates a reset. */
+const KEY_FROM_BEFORE_RESET_MESSAGE =
+  'This tab still holds the vault key from before a password reset, so nothing was changed. Sign out, sign in again, then try again.';
+
+/**
+ * This tab's vault key sealed under `bwk`: the copy a restore into another account
+ * opens, with the version of the key it holds. Throws, so that nothing is sent, when
+ * there is no key to copy, when the account cannot be read, or when the account has
+ * another key now.
+ *
+ * `mek` comes from the master password just typed, not from the session: a password
+ * changed elsewhere leaves the session's behind but keeps the vault key. A wrong
+ * password, which opens nothing, and a rotation made elsewhere are left to the server,
+ * which refuses both. A reset is the case it cannot see, since that replaces the key and
+ * leaves the version alone.
+ *
+ * Key and version come from ONE `getState()`: the version names the key the copy is made
+ * from, and a pair taken from two reads could name a combination that never existed.
+ */
+async function sealHeldKeyForBackup(
+  bwk: ArrayBuffer,
+  mek: CryptoKey,
+): Promise<{
+  copy: { encrypted: string; iv: string; tag: string };
+  vaultKeyVersion: number;
+}> {
+  const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
+  if (!vaultKey) throw new Error('Vault is locked');
+  const { data: account } = await getProfileApi();
+  if (!account.success) throw new Error('The account could not be read');
+  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek)) === 'replaced') {
+    throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
+  }
+  return { copy: await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk), vaultKeyVersion };
+}
 
 /**
  * A vault key a backup carries, or `null` when it does not open. Whether it IS the live
@@ -524,10 +561,12 @@ export default function BackupSettingsPage() {
     let bek: CryptoKey | undefined;
     let bwk: ArrayBuffer | undefined;
     let authKey: ArrayBuffer | undefined;
+    let typedMek: CryptoKey | undefined;
     try {
       // Derive authHash from master password for server-side verification
       const derived = await cryptoService.deriveKeys(setupMasterPassword, user.email);
       authKey = derived.authKey;
+      typedMek = derived.masterEncryptionKey;
       const authHash = cryptoService.getAuthHash(authKey);
 
       // Generate random salt
@@ -539,20 +578,7 @@ export default function BackupSettingsPage() {
       // Encrypt BWK with BEK
       const encryptedBWK = await cryptoService.encryptBWK(bwk, bek);
 
-      // Encrypt vault key with BWK for cross-account restore support.
-      //
-      // ONE `getState()` for the key AND its generation: the number names the key
-      // the wrapper below is built from, and a pair taken from two snapshots
-      // could name a combination that never existed at the same instant. The
-      // generation is sent even when this session holds no key and writes no
-      // wrapper, because the body's `else` branch CLEARS the stored one, and a
-      // check decided from which fields a request happens to carry is one the
-      // sender can step around.
-      const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
-      let bwkVaultKeyData: { encrypted: string; iv: string; tag: string } | undefined;
-      if (vaultKey) {
-        bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk);
-      }
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek);
 
       await api.post('/backup/setup', {
         authHash,
@@ -561,13 +587,9 @@ export default function BackupSettingsPage() {
         bwkTag: encryptedBWK.tag,
         bwkSalt: cryptoService.arrayBufferToBase64(salt),
         vaultKeyVersion,
-        ...(bwkVaultKeyData
-          ? {
-              bwkEncryptedVaultKey: bwkVaultKeyData.encrypted,
-              bwkVaultKeyIv: bwkVaultKeyData.iv,
-              bwkVaultKeyTag: bwkVaultKeyData.tag,
-            }
-          : {}),
+        bwkEncryptedVaultKey: copy.encrypted,
+        bwkVaultKeyIv: copy.iv,
+        bwkVaultKeyTag: copy.tag,
       });
       setIsConfigured(true);
       setBackupPassword('');
@@ -591,6 +613,7 @@ export default function BackupSettingsPage() {
     } finally {
       setSettingUpEncryption(false);
       if (authKey) cryptoService.clearKey(authKey);
+      if (typedMek) await cryptoService.clearCryptoKey(typedMek);
       if (salt) cryptoService.clearKey(salt);
       if (bwk) cryptoService.clearKey(bwk);
       if (bek) await cryptoService.clearCryptoKey(bek);
@@ -1386,10 +1409,12 @@ export default function BackupSettingsPage() {
     let newBek: CryptoKey | undefined;
     let newBwk: ArrayBuffer | undefined;
     let authKey: ArrayBuffer | undefined;
+    let typedMek: CryptoKey | undefined;
     try {
       // Derive authHash from master password (same as login/change-password flow)
       const derived = await cryptoService.deriveKeys(changeBackupCurrentPassword, user.email);
       authKey = derived.authKey;
+      typedMek = derived.masterEncryptionKey;
       const authHash = cryptoService.getAuthHash(authKey);
 
       // Generate new salt
@@ -1401,14 +1426,7 @@ export default function BackupSettingsPage() {
       // Encrypt new BWK with new BEK
       const encryptedBWK = await cryptoService.encryptBWK(newBwk, newBek);
 
-      // Re-encrypt vault key with new BWK for cross-account restore support. One
-      // `getState()` for the key and its generation, for the reason the setup
-      // driver above gives.
-      const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
-      let bwkVaultKeyData: { encrypted: string; iv: string; tag: string } | undefined;
-      if (vaultKey) {
-        bwkVaultKeyData = await cryptoService.encryptVaultKeyWithBWK(vaultKey, newBwk);
-      }
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek);
 
       await api.put('/backup/change-password', {
         password: authHash,
@@ -1417,13 +1435,9 @@ export default function BackupSettingsPage() {
         newBwkTag: encryptedBWK.tag,
         newBwkSalt: cryptoService.arrayBufferToBase64(newSalt),
         vaultKeyVersion,
-        ...(bwkVaultKeyData
-          ? {
-              newBwkEncryptedVaultKey: bwkVaultKeyData.encrypted,
-              newBwkVaultKeyIv: bwkVaultKeyData.iv,
-              newBwkVaultKeyTag: bwkVaultKeyData.tag,
-            }
-          : {}),
+        newBwkEncryptedVaultKey: copy.encrypted,
+        newBwkVaultKeyIv: copy.iv,
+        newBwkVaultKeyTag: copy.tag,
       });
       toast({ title: 'Backup password changed', type: 'success' });
       setShowChangePassword(false);
@@ -1440,6 +1454,7 @@ export default function BackupSettingsPage() {
     } finally {
       setChangingBackupPassword(false);
       if (authKey) cryptoService.clearKey(authKey);
+      if (typedMek) await cryptoService.clearCryptoKey(typedMek);
       if (newSalt) cryptoService.clearKey(newSalt);
       if (newBwk) cryptoService.clearKey(newBwk);
       if (newBek) await cryptoService.clearCryptoKey(newBek);

@@ -116,7 +116,7 @@ import {
   unwrapDekUnderAnyKey,
   type RotationLeg,
 } from '../services/vault/vaultRows';
-import { proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
+import { judgeHeldKey, proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
 import {
   SESSION_ENDED_MESSAGE,
   SessionOwnershipError,
@@ -553,35 +553,6 @@ const CHANGE_REFUSED_SESSION_ENDED_MESSAGE =
 /** What a rotation or a re-seal says when this tab's keys are not the account's. */
 const STALE_KEY_ABORT =
   'this page holds a vault key that is no longer the account’s. Reload the app and try again.';
-
-/**
- * Whether `heldKey` is still the account's vault key, opened with `mek` from `account`
- * as it was just read: `current`, `replaced` by another key, or `unopened`, when `mek`
- * does not open the account's wrapper at all.
- *
- * Asked before a request that stores a wrapper, for what the server cannot see: a
- * password reset replaces the vault key, and a password change the master key, and
- * neither moves the version the request names. `rotated` is the case the server does
- * see: a rotation moved the version, and the request is refused by number.
- */
-async function judgeHeldKey(
-  heldKey: CryptoKey,
-  heldVersion: number,
-  account: IUserProfile,
-  mek: CryptoKey,
-): Promise<'current' | 'replaced' | 'unopened' | 'rotated'> {
-  if ((account.vaultKeyVersion ?? 0) !== heldVersion) return 'rotated';
-  const wrapper = {
-    encrypted: account.encryptedVaultKey,
-    iv: account.vaultKeyIv,
-    tag: account.vaultKeyTag,
-  };
-  try {
-    return (await holdsAccountVaultKey(heldKey, wrapper, mek)) ? 'current' : 'replaced';
-  } catch {
-    return 'unopened';
-  }
-}
 
 /** Whether `err` is the server refusing to renew the session, not the request itself. */
 function isRefusedRefresh(err: unknown): boolean {

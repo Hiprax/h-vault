@@ -1550,7 +1550,13 @@ then types the new password: the vault key's version number has not moved, so th
 that the tab still holds the earlier keys. The browser checks that itself, against the wrapped key
 the account stores at that moment, and sends neither a master-password change nor a rotation that
 would store a wrapped key the account's password does not open, or one holding a vault key the
-account has replaced. A page from an earlier release does not check.
+account has replaced. It checks the vault key the same way before it sets up backup encryption or
+changes the backup password, since both store a copy of it. The check and the request are two
+steps, so a reset that lands between them is not seen, and a page from an earlier release does not
+check at all. **Ordinary saves are not covered.** A tab that still holds the key from before a reset
+can go on saving entries and documents, importing and restoring under it, until it locks or reads an
+entry saved since; the account's current key does not open what it saves meanwhile. After a reset,
+close or reload every other open tab.
 
 **One copy of the earlier key usually survives.** Setting up backup encryption stores a copy of the
 vault key sealed under the backup wrapping key, which only the backup password opens, and a reset

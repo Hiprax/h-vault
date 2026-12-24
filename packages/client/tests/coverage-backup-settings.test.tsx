@@ -3459,11 +3459,10 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     expect(body?.newBwkEncryptedVaultKey).toBeDefined();
   });
 
-  it('names the generation even when this session holds no key and the wrapper is CLEARED', async () => {
-    // The `$unset` branch: a body with no wrapper triple clears the stored one,
-    // which is how a client legitimately drops a wrapper a rotation superseded.
-    // It is the same guarded address, so it carries the generation too — and the
-    // guard must not be decided from which fields the body happens to carry.
+  it('configures nothing when this session holds no key to make the backup copy from', async () => {
+    // A body without the copy makes the server remove the stored one. Only a rotation
+    // has a reason to ask for that (`settings-pages.test.tsx` pins its request); from
+    // here it would report success over a backup no other account can restore.
     mockGetProfileApi.mockResolvedValue(
       profileWith({ enabled: false, scheduleHour: 3, backupEmails: [], isConfigured: false }),
     );
@@ -3487,16 +3486,14 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     });
 
     await waitFor(() => {
-      expect(mockApiPost).toHaveBeenCalledWith(
-        '/backup/setup',
-        expect.objectContaining({ vaultKeyVersion: 7 }),
-      );
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Failed to setup backup encryption',
+        description: 'Vault is locked',
+        type: 'error',
+      });
     });
-    const body = mockApiPost.mock.calls.find((call) => call[0] === '/backup/setup')?.[1] as Record<
-      string,
-      unknown
-    >;
-    expect(body).not.toHaveProperty('bwkEncryptedVaultKey');
+    expect(mockApiPost).not.toHaveBeenCalledWith('/backup/setup', expect.anything());
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
   });
 
   /**
