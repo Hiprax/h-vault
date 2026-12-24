@@ -2529,8 +2529,10 @@ look at it before a run and empty it when it has grown.
 
 **Then give the run a `TMPDIR` on a real disk, and check it rather than assuming.** Two
 more large things go to `os.tmpdir()` instead: the clean room's worktree with its
-~600 MB of `node_modules`, and the data path of every `mongod` the test harness spawns,
-at roughly 200 MB each. On many hosts `/tmp` is a **tmpfs sized at half of RAM**, so
+~600 MB of `node_modules`, and the data path of every `mongod` a gate spawns. The server
+suite starts one per worker, about 10 MB each while empty (570 MB for the whole suite at
+its peak with 47 workers); the browser and smoke gates start one each, at roughly 200 MB.
+On many hosts `/tmp` is a **tmpfs sized at half of RAM**, so
 that is a RAM budget wearing a disk's clothes, and it fails late and in disguise: the
 datastore suites die at their first index build, which the runner reports as ordinary
 test failures rather than as a machine that ran out of room.
@@ -3138,7 +3140,8 @@ a timeout lifted to win a race stops being a deadline.
 **Scratch space is full, or the datastore gates die for no stated reason.** A killed run
 strands its `mongod` data paths: `mongodb-memory-server` deliberately keeps them "for
 investigation" when a start fails, and after a `SIGKILL` nothing is left that can reach
-them. Each is roughly 200 MB, and on a tmpfs each is 200 MB of RAM. They live under
+them. Each is about 10 MB when the server suite left it and roughly 200 MB when a browser
+or smoke gate did, and on a tmpfs all of it is RAM. They live under
 `os.tmpdir()`, so they follow the `TMPDIR` the launcher exported — look there, not
 reflexively in `/tmp`:
 

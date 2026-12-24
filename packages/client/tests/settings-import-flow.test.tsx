@@ -259,6 +259,7 @@ import { useUIStore } from '../src/stores/uiStore';
 import { useVaultStore } from '../src/stores/vaultStore';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
 import { settleImportFlow } from './support/settleImport';
+import { WORK_END_LIMIT_MS } from './support/settlePage';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { accessTokenFor } from './support/accessTokens.js';
 import { loadBeforeTests } from './support/loadBeforeTests';
@@ -1990,11 +1991,23 @@ describe('an import whose session changes while it runs', () => {
     (mockImportVaultApi.mock.calls[request]?.[0] as ReturnType<typeof lastImportBody>).operations
       .inserts.length;
 
-  /** Let everything the released import still had to do run to its end. */
-  const settled = () =>
-    act(async () => {
+  /**
+   * Waits for the released import to END, then lets anything it should not have left
+   * behind show itself. The end is waited for and never counted in turns: each row it
+   * sent costs a real WebCrypto digest, which takes as long as the machine needs.
+   */
+  const settled = async () => {
+    if (screen.queryByText('Settings') === null) {
+      // A page that was left has no label to watch, but in a session that goes on its
+      // import ends by saying what became of it.
+      await waitFor(() => expect(mockToast).toHaveBeenCalled(), { timeout: WORK_END_LIMIT_MS });
+    } else {
+      await settleImportFlow();
+    }
+    await act(async () => {
       for (let turn = 0; turn < 20; turn++) await new Promise((r) => setTimeout(r, 0));
     });
+  };
 
   const lock = () =>
     act(async () => {

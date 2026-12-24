@@ -21,6 +21,17 @@ vi.mock('virtual:pwa-register/react', () => ({
   },
 }));
 
+// These tests set the auth store, which the real storage would persist with WebCrypto:
+// a write that ends after the file's last test finds no `localStorage` any more.
+vi.mock('../../src/stores/encryptedStorage', () => ({
+  encryptedStorage: {
+    getItem: vi.fn().mockResolvedValue(null),
+    setItem: vi.fn().mockResolvedValue(undefined),
+    removeItem: vi.fn(),
+  },
+  isStorageDegraded: vi.fn().mockReturnValue(false),
+}));
+
 const releaseApi = vi.hoisted(() => ({ status: vi.fn() }));
 vi.mock('../../src/services/api/releaseStatusApi', () => ({
   getReleaseStatusApi: releaseApi.status,

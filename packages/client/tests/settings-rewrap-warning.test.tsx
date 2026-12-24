@@ -314,6 +314,61 @@ describe('a rotation whose backup copy could not be written again', () => {
   });
 });
 
+describe('a rotation that another browser follows with its own before the account is read again', () => {
+  // The account then stores the other rotation's key under a newer generation, and
+  // perhaps its copy for the backups. This page's key is the one that was replaced.
+  let theirs: { wrapper: Wrapper; copy: Record<string, string> };
+
+  beforeEach(async () => {
+    const key = await cryptoService.importVaultKey(cryptoService.generateVaultKey());
+    const copy = await cryptoService.encryptVaultKeyWithBWK(key, rawBwk);
+    theirs = {
+      wrapper: await cryptoService.encryptVaultKey(key, mek),
+      copy: {
+        bwkEncryptedVaultKey: copy.encrypted,
+        bwkVaultKeyIv: copy.iv,
+        bwkVaultKeyTag: copy.tag,
+      },
+    };
+  });
+
+  /** The other browser's rotation, committed right after this page's own. */
+  function followWith(part: Partial<Wrapper>): void {
+    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+      commit(body);
+      stored.wrapper = { ...stored.wrapper, ...part };
+      stored.vaultKeyVersion += 1;
+      stored.backup = { ...stored.backup, ...theirs.copy };
+      return Promise.resolve({ data: { success: true } });
+    });
+  }
+
+  it('stores no copy of its replaced key over the newer one, and warns', async () => {
+    followWith(theirs.wrapper);
+    const shown = await rotate({ backupPassword: BACKUP_PASSWORD });
+    // The server would take it: it names the generation the account has now.
+    expect(setupCalls()).toEqual([]);
+    expectNotWrittenWarning(shown);
+  });
+
+  it('does not clear the copy the other rotation stored, when no backup password was given', async () => {
+    followWith(theirs.wrapper);
+    const shown = await rotate();
+    expect(setupCalls()).toEqual([]);
+    expect(shown.map(({ title }) => title)).toEqual([NOT_GIVEN, ROTATED]);
+  });
+
+  it.each(['encrypted', 'iv', 'tag'] as const)(
+    'takes the account for another key’s when only %s differs from what it sent',
+    async (field) => {
+      followWith({ [field]: theirs.wrapper[field] });
+      const shown = await rotate({ backupPassword: BACKUP_PASSWORD });
+      expect(setupCalls()).toEqual([]);
+      expectNotWrittenWarning(shown);
+    },
+  );
+});
+
 describe('a rotation without the backup password', () => {
   it.each([
     ['answers', () => Promise.resolve({ data: { success: true } })],

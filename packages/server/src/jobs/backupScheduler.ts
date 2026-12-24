@@ -50,12 +50,6 @@ interface BackupPayload extends BackupFileKeys {
   documentSummary: DocumentSummary;
 }
 
-/**
- * How long one account's scheduled backup waits for a heavy-response slot before it
- * is recorded as failed and the run moves on (5 minutes). Bounded so a burst of
- * downloads cannot stall the whole run past its 30-minute lock. A plain object so a
- * test can shorten it; nothing in production writes to it.
- */
 /** Thrown out of a size walk the moment the estimate passes the limit, to stop it. */
 class BackupTooLargeError extends Error {
   constructor() {
@@ -64,6 +58,12 @@ class BackupTooLargeError extends Error {
   }
 }
 
+/**
+ * How long one account's scheduled backup waits for a heavy-response slot before it
+ * is recorded as failed and the run moves on (5 minutes). Bounded so a burst of
+ * downloads cannot stall the whole run past its 30-minute lock. A plain object so a
+ * test can shorten it; nothing in production writes to it.
+ */
 export const SCHEDULED_BACKUP_SLOT_POLICY = { waitMs: 5 * 60 * 1000 };
 
 type ScheduledUser = Parameters<typeof buildAndMailBackup>[0];

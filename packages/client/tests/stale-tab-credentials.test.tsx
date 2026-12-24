@@ -23,6 +23,7 @@ import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { loadSettingsLazyModules } from './settingsLazyModules';
 import { loadBeforeTests } from './support/loadBeforeTests';
 import { accessTokenFor } from './support/accessTokens';
+import { settleBusyPage } from './support/settlePage';
 
 const mocks = vi.hoisted(() => ({ toast: vi.fn() }));
 
@@ -291,6 +292,7 @@ async function submit(button: string): Promise<string[]> {
     // A guard against work that never reports, not an expectation about its speed.
     await vi.waitFor(() => expect(titles()).not.toHaveLength(0), { timeout: 20_000 });
   });
+  await settleBusyPage();
   return titles();
 }
 

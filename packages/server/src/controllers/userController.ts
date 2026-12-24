@@ -575,13 +575,12 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     throw httpErrors.unauthorized(MASTER_PASSWORD_PROOF_REFUSED_MESSAGE);
   }
 
-  // Minted BEFORE the guards below, even though a refused request throws both
+  // Minted BEFORE the guards below, even though a refused request throws it
   // away. `bcrypt.hash` has no side effects, so moving it up costs a refusal
   // nothing that matters (the limiter has already spent the caller's slot on
   // arrival) and takes its ~250-500 ms out of the one window neither guard
   // covers — see the guard pair's own note on that window.
   const newHash = await bcrypt.hash(body.newAuthHash, config.BCRYPT_ROUNDS);
-  const passwordChangedAt = new Date();
 
   // ── The vault-key guard pair ───────────────────────────────────────────────
   //
@@ -740,20 +739,27 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // `vaultKeyVersion` is deliberately absent from the update: this flow re-wraps
     // the SAME vault key under a new MEK, so the generation names the same key
     // afterwards and must not move (see the field's docblock on `IUser`).
-    const vaultKeyWrite = {
-      $set: {
-        authHash: newHash,
-        encryptedVaultKey: body.newEncryptedVaultKey,
-        vaultKeyIv: body.newVaultKeyIv,
-        vaultKeyTag: body.newVaultKeyTag,
-        passwordChangedAt,
-        // Spread only when the account actually HAS an interrupted rotation, so
-        // the two wrappers move in the same write or not at all — and so an
-        // offered wrapper can never conjure one onto an account with none.
-        ...(interruptedRotationOutstanding && rewrappedPendingVaultKey !== null
-          ? rewrappedPendingVaultKey
-          : {}),
-      },
+    const vaultKeyWrite = () => {
+      // Taken where the write is made, and again for every run of the transaction:
+      // it is what refuses the access tokens already out (Passport compares it with
+      // their `iat`), so one taken earlier would let a token issued to the old
+      // password in between outlive it. `resetPassword` does the same.
+      const passwordChangedAt = new Date();
+      return {
+        $set: {
+          authHash: newHash,
+          encryptedVaultKey: body.newEncryptedVaultKey,
+          vaultKeyIv: body.newVaultKeyIv,
+          vaultKeyTag: body.newVaultKeyTag,
+          passwordChangedAt,
+          // Spread only when the account actually HAS an interrupted rotation, so
+          // the two wrappers move in the same write or not at all — and so an
+          // offered wrapper can never conjure one onto an account with none.
+          ...(interruptedRotationOutstanding && rewrappedPendingVaultKey !== null
+            ? rewrappedPendingVaultKey
+            : {}),
+        },
+      };
     };
 
     // Use a transaction (if supported by the MongoDB topology) so that both the
@@ -791,7 +797,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
           // recipient is suspended (its mailed links die) until the owner approves
           // the list again. In the transaction, so it commits with the password.
           suspendedRecipients = await suspendThirdPartyRecipients(userId, session);
-          const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite, { session });
+          const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite(), { session });
           if (result.matchedCount === 0) {
             throw new SupersededAccountWrite();
           }
@@ -822,11 +828,11 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       // document it holds, which is exactly how a superseded wrapper used to land.
       // It also stops this branch backfilling `vaultKeyVersion: 0` onto a legacy
       // row as a side effect of hydration, which the transactional branch never
-      // did; the two branches now write the same four fields and nothing else.
-      // Validators are not requested, matching the transactional branch: the four
-      // written fields' Zod bounds (100 / 200 / 24 / 32) are exactly the model's,
-      // and `authHash` stores a 60-character bcrypt digest.
-      const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite);
+      // did; the two branches now write the same fields and nothing else.
+      // Validators are not requested, matching the transactional branch: the Zod
+      // bounds of the wrapper fields (200 / 24 / 32) are exactly the model's, and
+      // `authHash` stores a 60-character bcrypt digest.
+      const result = await User.updateOne(vaultKeyWriteFilter, vaultKeyWrite());
       superseded = result.matchedCount === 0;
       // Once more after the new credential is stored: a recipient-list update
       // proving the OLD password could have landed between the first suspension

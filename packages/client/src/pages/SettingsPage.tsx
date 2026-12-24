@@ -55,7 +55,7 @@ import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey, useUIStore } from '../stores/uiStore';
 import { beginOwnRotation, endOwnRotation } from '../stores/heldVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
-import { holdsAccountVaultKey } from '../services/crypto/accountVaultKey';
+import { holdsAccountVaultKey, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
 import { api } from '../services/api/client';
 import {
   getProfileApi,
@@ -572,6 +572,19 @@ interface RewrappedPendingVaultKey {
  * it should have been; or nothing to write, on an account without backup encryption.
  */
 type BackupCopyOutcome = 'updated' | 'cleared' | 'failed' | 'none';
+
+/**
+ * Whether `account`, as just read, stores exactly `wrapper`. The server stores the very
+ * bytes a rotation sends, so of the wrapper this page sent it says two things: that
+ * rotation committed, and no later one has replaced its key.
+ */
+function storesWrapper(account: IUserProfile, wrapper: WrappedVaultKey): boolean {
+  return (
+    account.encryptedVaultKey === wrapper.encrypted &&
+    account.vaultKeyIv === wrapper.iv &&
+    account.vaultKeyTag === wrapper.tag
+  );
+}
 
 /**
  * The interrupted rotation's vault key, re-wrapped from the OLD master-encryption
@@ -2054,7 +2067,7 @@ export default function SettingsPage() {
      * Step 5: a new copy of the vault key for the backup, under the backup key. Made
      * from `newVaultKey` and read off `current` — the profile as it stands AFTER the
      * commit, whose generation names that key — or from `null` when it could not be
-     * read, which writes nothing.
+     * read, or names another key by now, which writes nothing.
      *
      * The commit itself dropped the copy of the key it replaced, so until this has
      * written a new one the account's backups carry none: they restore to this
@@ -2819,7 +2832,11 @@ export default function SettingsPage() {
           // failure here leaves it showing, and the finish path re-reads the
           // profile before acting, so the stale offer answers "nothing left to
           // finish" rather than re-committing a superseded key.
-          committedProfile = await readFreshProfile();
+          const current = await readFreshProfile();
+          // Another browser can have rotated since the commit. The generation just read
+          // is then its key's: a copy of this one's would be stored under it, stale from
+          // the start, and clearing the copy would remove the other rotation's own.
+          if (storesWrapper(current, { encrypted, iv, tag })) committedProfile = current;
         } catch {
           // The rotation stands. The copy cannot be written without this read, which
           // the warning below says.
@@ -2863,9 +2880,7 @@ export default function SettingsPage() {
       if (
         sentForCommit !== null &&
         refreshed !== null &&
-        refreshed.encryptedVaultKey === sentForCommit.wrapper.encrypted &&
-        refreshed.vaultKeyIv === sentForCommit.wrapper.iv &&
-        refreshed.vaultKeyTag === sentForCommit.wrapper.tag
+        storesWrapper(refreshed, sentForCommit.wrapper)
       ) {
         // It committed. The account's own generation, from the same answer as the
         // wrapper it names, rather than a +1 floor.

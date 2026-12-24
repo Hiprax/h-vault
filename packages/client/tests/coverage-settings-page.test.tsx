@@ -406,6 +406,7 @@ import {
 } from '../src/services/api/vaultApi';
 import { DOCUMENT_PAGE_SIZE, MAX_DOCUMENT_PAGES } from '../src/services/api/documentsApi';
 import { settleImportFlow } from './support/settleImport';
+import { settleBusyPage } from './support/settlePage';
 import { accessTokenFor } from './support/accessTokens.js';
 import { loadBeforeTests } from './support/loadBeforeTests';
 
@@ -662,6 +663,22 @@ function setProfile(overrides: Record<string, unknown> = {}) {
   });
 }
 
+/**
+ * Answers the rotation, and from then on the profile stores the wrapper it sent, as the
+ * server's commit leaves it. The page writes the backup's copy only while it does.
+ */
+function commitRotation(overrides: Record<string, unknown> = {}): void {
+  mockBulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    setProfile({
+      ...overrides,
+      encryptedVaultKey: body.newEncryptedVaultKey,
+      vaultKeyIv: body.newVaultKeyIv,
+      vaultKeyTag: body.newVaultKeyTag,
+    });
+    return Promise.resolve({ data: { success: true } });
+  });
+}
+
 async function renderSettings() {
   const { default: SettingsPage } = await import('../src/pages/SettingsPage');
   await act(async () => {
@@ -828,8 +845,10 @@ describe('SettingsPage — error paths and branches', () => {
 
   afterEach(async () => {
     // An import's tail (summary toast, `fetchItems()`) must run inside the test
-    // that started it, never inside the next one: see `settleImportFlow`.
+    // that started it, never inside the next one: see `settleImportFlow`. So must the
+    // sign-out and the key wipes a password change ends with.
     await settleImportFlow();
+    await settleBusyPage();
     vi.restoreAllMocks();
   });
 
@@ -1190,7 +1209,8 @@ describe('SettingsPage — error paths and branches', () => {
       vaultKeyVersion: LIVE_PROFILE_WRAPPER.vaultKeyVersion,
     });
     // The recovered key is plaintext-capable material this handler minted, so it
-    // does not outlive the handler.
+    // does not outlive the handler, which wipes it last, after the sign-out.
+    await settleBusyPage();
     expect(cs.clearCryptoKey).toHaveBeenCalledWith(LIVE_VAULT_KEY);
     // And the change really went through: the session is torn down.
     await waitFor(() => {
@@ -3081,7 +3101,9 @@ describe('SettingsPage — error paths and branches', () => {
           bwkSalt: 'salt',
         }).filter(([key]) => key !== missing),
       );
-      setProfile({ settings: { ...defaultProfile.settings, backup } });
+      const settings = { ...defaultProfile.settings, backup };
+      setProfile({ settings });
+      commitRotation({ settings });
       await renderSettings();
 
       fireEvent.click(screen.getByText('Rotate Key'));
@@ -3201,6 +3223,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     };
     setProfile(backupConfigured);
+    commitRotation(backupConfigured);
     let heldWhenBackupPosted: unknown = 'not posted';
     let generationWhenBackupPosted: unknown;
     mockApiPost.mockImplementation((url: string) => {
@@ -5262,6 +5285,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     });
     setProfile({ settings: COPY_SETTINGS });
+    commitRotation({ settings: COPY_SETTINGS });
     mockApiPost.mockResolvedValue({ data: { success: true } });
     await renderSettings();
 
@@ -5351,6 +5375,7 @@ describe('SettingsPage — error paths and branches', () => {
       },
     });
     setProfile({ settings: COPY_SETTINGS });
+    commitRotation({ settings: COPY_SETTINGS });
     mockApiPost.mockResolvedValue({ data: { success: true } });
     await renderSettings();
 
@@ -5383,6 +5408,14 @@ describe('SettingsPage — error paths and branches', () => {
         expect.objectContaining({ title: 'Vault key rotated successfully', type: 'success' }),
       );
     });
+    // And the backup gets a copy of that new key in place of the old one.
+    expect(cs.encryptVaultKeyWithBWK.mock.calls.map(([key]) => key as unknown)).toEqual([
+      NEW_VAULT_KEY,
+    ]);
+    expect(mockApiPost).toHaveBeenCalledWith(
+      '/backup/setup',
+      expect.objectContaining({ bwkEncryptedVaultKey: 'bwkEncVK' }),
+    );
     expect(cs.clearCryptoKey).toHaveBeenCalledWith(BACKUP_COPY_KEY);
   });
 

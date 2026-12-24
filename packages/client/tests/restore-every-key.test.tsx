@@ -59,6 +59,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { useAuthStore } from '../src/stores/authStore';
 import { accessTokenFor } from './support/accessTokens.js';
 import { loadBeforeTests } from './support/loadBeforeTests';
+import { WORK_END_LIMIT_MS } from './support/settlePage';
 import { freshVaultKey, sealV2, specAad } from './support/vaultFieldSealer.js';
 
 const BACKUP_PASSWORD = 'the backup password';
@@ -166,6 +167,11 @@ async function restore(
     fireEvent.click(confirm);
   }
   await waitFor(() => expect(mockToast).toHaveBeenCalled(), { timeout: 30_000 });
+  // The toast is not the end: the page wipes the file's keys after it. The form it has
+  // closed says when: opened again, its button reads "Restoring..." until that is done.
+  const guard = { timeout: WORK_END_LIMIT_MS };
+  fireEvent.click(await screen.findByText('Restore from File', undefined, guard));
+  await screen.findByRole('button', { name: 'Restore' }, guard);
   const sent = mockApiPost.mock.calls.filter(([url]) => url === '/backup/restore');
   expect(sent).toHaveLength(1);
   const body = sent[0]![1] as Row;

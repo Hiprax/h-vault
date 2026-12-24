@@ -82,11 +82,13 @@ import {
   createTestUser,
   authHeader,
   deriveTestPurposeKey,
+  generateAccessToken,
   generateStateHash,
   getCsrf,
   seedItem,
   type TestUser,
 } from './helpers.js';
+import { advanceClockBy, installTestClock, uninstallTestClock } from './clock.js';
 import { seedConfirmedRecipients } from './support/backupRecipients.js';
 import { gate, untilParked } from './support/parking.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
@@ -1041,6 +1043,90 @@ function defineChangePasswordGuardCases(expectTransactions: boolean): void {
           data: undefined,
         });
         expect(await AuditLog.countDocuments({ userId: user.id })).toBe(0);
+      });
+    }
+  });
+
+  /**
+   * Revoking the sessions does not end an access token already issued: what refuses it is
+   * that it was issued before `passwordChangedAt`, compared by the second. So the change
+   * is dated when it is written, not when the request began.
+   */
+  describe('an access token issued to the old password while the change was under way', () => {
+    beforeEach(() => {
+      // The middle of a second, so no comparison lands on its edge.
+      installTestClock({ at: Math.floor(Date.now() / 1000) * 1000 + 500 });
+    });
+
+    afterEach(() => {
+      uninstallTestClock();
+    });
+
+    /** What another session's refresh hands out, five seconds into the change. */
+    function issueLater(): string {
+      advanceClockBy(5_000);
+      return generateAccessToken(user.id);
+    }
+
+    async function profileStatus(token: string): Promise<number> {
+      const res = await request(app)
+        .get('/api/v1/user/profile')
+        .set('Authorization', authHeader(token));
+      return res.status;
+    }
+
+    async function expectOnlyNewerTokens(issuedMeanwhile: string): Promise<void> {
+      expect(await profileStatus(issuedMeanwhile)).toBe(401);
+      // The owner's next sign-in is not caught by the same rule.
+      advanceClockBy(1_000);
+      expect(await profileStatus(generateAccessToken(user.id))).toBe(200);
+    }
+
+    it('is refused once the change is saved', async () => {
+      const realDeleteMany = RefreshToken.deleteMany.bind(RefreshToken) as (
+        ...args: unknown[]
+      ) => Promise<unknown>;
+      let issued: string | undefined;
+      vi.spyOn(RefreshToken, 'deleteMany').mockImplementationOnce((async (...args: unknown[]) => {
+        const result = await realDeleteMany(...args);
+        issued = issueLater();
+        return result;
+      }) as never);
+
+      const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      await expectOnlyNewerTokens(issued!);
+    });
+
+    if (expectTransactions) {
+      it('is refused too when it was issued between two runs of the transaction', async () => {
+        const realUpdateOne = User.updateOne.bind(User) as (...args: unknown[]) => Promise<unknown>;
+        let issued: string | undefined;
+        let runs = 0;
+        vi.spyOn(User, 'updateOne').mockImplementation((async (
+          filter: unknown,
+          update: { $set?: Record<string, unknown> },
+          ...rest: unknown[]
+        ) => {
+          if (update.$set?.['authHash'] !== undefined) {
+            runs += 1;
+            if (runs === 1) {
+              issued = issueLater();
+              throw new mongoose.mongo.MongoServerError({
+                message: 'a transient failure',
+                errorLabels: ['TransientTransactionError'],
+              });
+            }
+          }
+          return realUpdateOne(filter, update, ...rest);
+        }) as never);
+
+        const res = await changePassword({ vaultKeyVersion: 0, ...LIVE_WRAPPER });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(runs).toBe(2);
+        await expectOnlyNewerTokens(issued!);
       });
     }
   });
