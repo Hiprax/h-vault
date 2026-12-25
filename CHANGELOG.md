@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - **The memory a request can cost the server is bounded (server).** Requests sent without signing in could stop the server until it restarted. The size and structure of a request are now checked before it is processed, and large bodies are read only from signed-in accounts, a few at a time. Everything the app itself sends is accepted as before, a full vault included.
 - **The answer to an invalid request is short whatever was sent (server).** It names the first 20 problems; it used to name every one, which could make it tens of megabytes long.
+- **A list that is too long is refused before its entries are read (server).** On `POST /tools/import`, more than 10,000 `inserts` or `updates` are answered with one sentence naming that list; every entry used to be checked first. `PUT /backup/settings` refuses `backupEmails`, which moved to `PUT /backup/recipients` in an earlier version, without reading what it holds. In a restore, an entry with more tags or old passwords than an entry can hold is skipped, as before, but without working through them.
 - **The images run patched versions of Node, Nginx and MongoDB (deployment).** The application image moves to Node 24.24.0 on Alpine 3.25, the web image to Nginx 1.30.9 and the database image to MongoDB 8.0.40, the vendors' security releases of December 2026; the development stack uses the same database. MongoDB stays on the 8.0 line and your data needs no migration. Install the update to get them.
 
 ## [0.23.2] - 2026-12-24

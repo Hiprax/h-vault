@@ -506,7 +506,8 @@ export interface IItemSkipReason {
    * - `invalid_item_data` — the item passed the structural checks but a
    *   persistence-layer validator rejected it (e.g. an over-length encrypted
    *   field, or an un-castable field such as a malformed passwordHistory
-   *   `changedAt` in a tampered/legacy backup). The item is skipped instead of
+   *   `changedAt` in a tampered/legacy backup), or a list in it is longer than
+   *   its limit or a single value is a list or an object. The item is skipped instead of
    *   aborting the whole restore. Note: `_id` duplicate-key collisions no longer
    *   occur here — non-owned items are inserted with a fresh server-minted `_id`,
    *   so a backup's foreign/duplicate `_id` can never collide.
@@ -532,7 +533,8 @@ export interface IFolderSkipReason {
    * - `conflict_skipped` — already exists, conflictStrategy was `skip`.
    * - `invalid_folder_data` — the folder passed the structural checks but a
    *   persistence-layer validator rejected it (e.g. a missing/over-length
-   *   required field or an un-castable field). The folder is skipped instead of
+   *   required field or an un-castable field), or a single value in it is a list or
+   *   an object. The folder is skipped instead of
    *   aborting the whole restore, mirroring the item loop's `invalid_item_data`.
    *   Note: non-owned folders are inserted with a fresh server-minted `_id`, so a
    *   backup's foreign/duplicate `_id` never collides, and folders have no other

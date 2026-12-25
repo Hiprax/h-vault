@@ -2971,6 +2971,8 @@ describe('backupSettingsSchema', () => {
     ['an over-long entry', { backupEmails: ['a'.repeat(300)] }],
     ['a non-string entry', { backupEmails: [42] }],
     ['a non-array value', { backupEmails: 'user@example.com' }],
+    ['null', { backupEmails: null }],
+    ['an object', { backupEmails: { 0: 'user@example.com' } }],
   ])('refuses %s in backupEmails, naming PUT /backup/recipients', (_label, body) => {
     const result = backupSettingsSchema.safeParse(body);
     expect(result.success).toBe(false);

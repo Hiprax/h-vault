@@ -6,6 +6,7 @@ import * as shared from '@hvault/shared';
 import request from 'supertest';
 import TransportStream from 'winston-transport';
 import winston from 'winston';
+import type { z } from 'zod';
 import app from '../src/app.js';
 import { AuditLog } from '../src/models/AuditLog.js';
 import { authHeader, createTestUser, getCsrf, sampleVaultItem } from './helpers.js';
@@ -52,20 +53,23 @@ const { captured } = vi.hoisted(() => ({
     maskBodyKeys: [] as string[],
     errorOptions: undefined as { exposeServerErrors?: boolean } | undefined,
     bodySchemas: new Set<unknown>(),
+    /** What the routes validate a query string or path parameters with: no body, so nothing to mask. */
+    urlSchemas: new Set<unknown>(),
   },
 }));
 
-// Record every schema a route validates its BODY with, at the moment the route is
+// Record every schema a route validates a request with, at the moment the route is
 // built (importing app.ts builds them all), and call straight through, so the app
-// under test is unchanged. This is the set of request bodies the server accepts,
-// read from the routes themselves rather than from a list kept beside them.
+// under test is unchanged. This is the set of requests the server accepts, read from
+// the routes themselves rather than from a list kept beside them. The masking tests
+// ask about bodies only; the array walk below asks about all of them.
 vi.mock('../src/middleware/validate.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/middleware/validate.js')>();
   return {
     ...actual,
     validate: (...args: Parameters<typeof actual.validate>) => {
       const [schema, location = 'body'] = args;
-      if (location === 'body') captured.bodySchemas.add(schema);
+      (location === 'body' ? captured.bodySchemas : captured.urlSchemas).add(schema);
       return actual.validate(...args);
     },
   };
@@ -485,6 +489,99 @@ function requestBodyKeys(): Map<string, string[]> {
   }
   return keys;
 }
+
+// ---------------------------------------------------------------------------
+// The arrays a request can carry
+// ---------------------------------------------------------------------------
+
+/** One array a schema accepts: where it sits, and a request that holds `value` there. */
+interface ArraySite {
+  schema: unknown;
+  path: string;
+  holding: (value: unknown) => unknown;
+}
+
+/** Every array `schema` reaches, at any depth: an array within an array's entry included. */
+function arraySitesOf(schema: unknown): ArraySite[] {
+  const sites = new Map<string, ArraySite>();
+  const visit = (node: unknown, path: string[], holding: ArraySite['holding']): void => {
+    const def = defOf(node);
+    if (def.type === 'object') {
+      for (const [key, child] of Object.entries(def.shape ?? {})) {
+        visit(child, [...path, key], (value) => holding({ [key]: value }));
+      }
+      return;
+    }
+    // The first half of a pipe that counts entries before it reads them.
+    if (def.type === 'unknown') return;
+    if (def.type === 'array') {
+      // Keyed by place: both halves of a pipe describe the SAME array on the wire.
+      sites.set(path.join('.'), { schema, path: path.join('.'), holding });
+      visit(def.element, [...path, '0'], (value) => holding([value]));
+      return;
+    }
+    for (const child of childrenOf(node, path.join('.')) ?? []) visit(child, path, holding);
+  };
+  visit(schema, [], (value) => value);
+  return [...sites.values()];
+}
+
+/** How many problems the schema finds in the array at `site`, or in anything it holds. */
+function issuesAt(site: ArraySite, value: unknown[]): number {
+  const result = (site.schema as z.ZodType).safeParse(site.holding(value));
+  return (result.error?.issues ?? []).filter((issue) =>
+    `${issue.path.join('.')}.`.startsWith(`${site.path}.`),
+  ).length;
+}
+
+describe('Every array a request schema declares', () => {
+  // The restore's file arrives as one string and is checked by its handler, not by
+  // `validate()`, so it is named here. Its rows are loose objects, whose own lists no
+  // schema declares: those are `restore-row-shape.test.ts`'s.
+  const sites = [
+    ...captured.bodySchemas,
+    ...captured.urlSchemas,
+    shared.backupPayloadSchema,
+  ].flatMap(arraySitesOf);
+  const nameOf = (site: ArraySite) =>
+    `${sharedExportNames.get(site.schema) ?? '<unexported schema>'}.${site.path}`;
+
+  it('is found by the walk, in bodies, query strings and paths alike', () => {
+    // Vacuity guard for the next two: the capture saw all three kinds of schema, and
+    // the walk reached a plain array, one inside an entry of another, and the restore's.
+    expect(captured.urlSchemas.has(shared.listVaultItemsSchema)).toBe(true);
+    expect(captured.urlSchemas.has(shared.documentPartParamsSchema)).toBe(true);
+    expect(sites.map(nameOf)).toEqual(
+      expect.arrayContaining([
+        'importSchema.operations.inserts',
+        'importSchema.operations.updates',
+        'importSchema.operations.inserts.0.passwordHistory',
+        'bulkReEncryptSchema.items',
+        'purgeUnreadableSchema.items',
+        'bulkDeleteSchema.ids',
+        'checkBreachBatchSchema.hashPrefixes',
+        'backupPayloadSchema.items',
+      ]),
+    );
+  });
+
+  it('refuses each `null` it is given while it is within its cap', () => {
+    // What makes the next test mean something: `null` is a bad entry everywhere, so
+    // an array whose entries ARE read answers with more than one problem.
+    expect(sites.filter((site) => issuesAt(site, [null, null]) !== 2).map(nameOf)).toEqual([]);
+  });
+
+  it('is refused as a whole, once, past the largest count any of them may hold', () => {
+    // One more than the largest cap there is, given to EVERY array: a list without a
+    // cap, or with one that no longer bounds the work, answers once per entry.
+    const oversized = Array.from({ length: shared.MAX_ITEMS_PER_USER + 1 }, () => null);
+    expect(
+      sites
+        .map((site) => ({ array: nameOf(site), problems: issuesAt(site, oversized) }))
+        .filter(({ problems }) => problems !== 1),
+    ).toEqual([]);
+  });
+});
 
 describe('Request Logger Sensitive Field Masking', () => {
   beforeAll(() => {

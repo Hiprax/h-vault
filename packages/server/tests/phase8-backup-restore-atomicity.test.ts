@@ -469,7 +469,7 @@ describe('Backup restore — field allowlist enforcement', () => {
     // ALLOWED_ITEM_FIELDS, and the restore only marks a row trashed off the
     // EXISTING DB row's deletedAt — never the backup row's. So if the allowlist
     // strips it (correct), the fresh insert lands NOT soft-deleted; if the
-    // allowlist were bypassed, the `{ ...sanitizedItem }` spread would carry the
+    // allowlist were bypassed, the `{ ...itemRow }` spread would carry the
     // future `deletedAt` straight onto the persisted document.
     //
     // (`userId` alone is a poor probe here: the server spreads `userId` LAST in

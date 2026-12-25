@@ -504,7 +504,9 @@ security posture, not a disclaimer.
   is read depends on how many values it holds more than on its length, and the parser runs
   before sign-in. So the server decompresses no request body, reads JSON only as UTF-8, and
   counts its nesting, objects, arrays and commas **before** parsing it, refusing a body past the
-  limits of its route; the backup file inside a restore is counted the same way. A field named
+  limits of its route; the backup file inside a restore is counted the same way. A list in a request that is
+  longer than its limit is refused before its entries are read, and a restored entry whose
+  lists are too long is skipped the same way. A field named
   by a number, which can cost far more memory than its length, is refused in JSON, forms and
   queries. From a sender who is not signed in, the server parses no body of more than **64 KB**.
   Restores, key rotations and document parts are larger and have slots of their own (above).

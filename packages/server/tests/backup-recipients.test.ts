@@ -26,6 +26,7 @@ import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vite
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import request from 'supertest';
+import { BACKUP_RECIPIENTS_MOVED_MESSAGE } from '@hvault/shared';
 import app from '../src/app.js';
 import { User } from '../src/models/User.js';
 import { AuditLog } from '../src/models/AuditLog.js';
@@ -256,6 +257,27 @@ describe('PUT /backup/settings no longer carries recipients (F-05)', () => {
     const raw = await User.collection.findOne({ email: user.email });
     expect(JSON.stringify(raw)).not.toContain('attacker@evil.test');
     expect(transport.sent).toEqual([]);
+  });
+
+  it('says so once, however long and whatever the list, and stores nothing', async () => {
+    const user = await createTestUser();
+    await setUpBackup(user);
+
+    // 4,000 entries of a type the list never held: under the parser's own limit on
+    // values, and each of them used to be read and refused on its own.
+    const res = await send(
+      'put',
+      '/api/v1/backup/settings',
+      { enabled: true, scheduleHour: 5, backupEmails: Array.from({ length: 4_000 }, (_, i) => i) },
+      user.accessToken,
+    );
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(`backupEmails: ${BACKUP_RECIPIENTS_MOVED_MESSAGE}`);
+    const stored = await User.findById(user.id).lean();
+    expect(stored!.settings.backup.enabled).toBe(false);
+    expect(stored!.settings.backup.scheduleHour).toBe(3);
+    expect(await storedRecipients(user.id)).toEqual([]);
   });
 
   it('a session WITHOUT the master password cannot route the next backup to its own address', async () => {

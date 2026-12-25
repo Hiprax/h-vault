@@ -264,8 +264,9 @@ describe('every body a schema allows fits the parser that reads it', () => {
 
   it('on the routes that parse up to 2 MB themselves', () => {
     const limits = { bytes: ACCOUNT_JSON_BODY_LIMIT_BYTES, ...ACCOUNT_JSON_LIMITS };
-    // An import's arrays have no cap in the schema: the client's batches are bounded
-    // by bytes, and `client/tests` holds them to these limits.
+    // An import's arrays are capped by COUNT, at ten thousand entries of any legal
+    // size, which is far more than 2 MB: the client's batches are bounded by bytes,
+    // and `client/tests` holds them to these limits.
     const sized = readBy(parseAccountJsonBody).filter(({ label }) => label !== 'POST /import');
     expect(sized.map(({ label }) => label).sort()).toEqual([
       'POST /items',

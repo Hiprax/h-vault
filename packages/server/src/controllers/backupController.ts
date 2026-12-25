@@ -49,6 +49,7 @@ import { sendDeadlineMs } from '../utils/heavyResponseBudget.js';
 import { hasCycle } from '../utils/folderGraph.js';
 import { LARGE_JSON_LIMITS, findJsonStructureProblem } from '../utils/jsonStructure.js';
 import type { JsonStructureProblem } from '../utils/jsonStructure.js';
+import { RestoreRowShapeError, boundedRestoreRow } from '../utils/restoreRow.js';
 import {
   BACKUP_KEY_REFUSAL_TEXT,
   BackupKeyStateError,
@@ -1252,6 +1253,17 @@ function parseBackupPayload(data: string): BackupPayload {
   return parsed as BackupPayload;
 }
 
+/** True for an error that condemns ONE restored row, and not the restore. */
+function isRowDataError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err instanceof RestoreRowShapeError ||
+    err.name === 'ValidationError' ||
+    err.name === 'CastError' ||
+    (err as { code?: number }).code === 11000
+  );
+}
+
 /** What a completed restore reports, so the lock can be released before it is sent. */
 interface RestoreOutcome {
   itemsRestored: number;
@@ -1478,7 +1490,8 @@ async function restoreUnderRotationLock(
       }
 
       // Each folder write is guarded so one bad row never aborts the whole
-      // restore: a residual persistence-layer data error — a ValidationError
+      // restore: a value of the wrong shape (`boundedRestoreRow`), or a
+      // residual persistence-layer data error — a ValidationError
       // (missing/over-length required field), a CastError, or an E11000 (no
       // unique index but `_id` remains on folders, and every insert below mints
       // a fresh one, so that is a race, not a shape a backup can carry) — skips
@@ -1489,19 +1502,21 @@ async function restoreUnderRotationLock(
       // Set when the matched folder was deleted by another request while this
       // restore ran: it is gone, so nothing may be filed under it any more.
       let matchedFolderGone = false;
+      if (targetFolderId !== undefined && conflictStrategy === 'skip') {
+        foldersSkipped++;
+        folderSkipReasons.push({ folderId, reason: 'conflict_skipped' });
+        // Record backupRefId -> the existing row's real id so any restored
+        // child that references this backup id remaps onto the kept row.
+        folderIdMap.set(folderId, targetFolderId);
+        continue;
+      }
       try {
+        // Every write below takes this row, never the one above: see `utils/restoreRow.ts`.
+        const folderRow = boundedRestoreRow(sanitizedFolder);
         if (targetFolderId !== undefined) {
           // `targetFolderId` (narrowed to string) is the real `_id` of the matched
           // row — owned by backup id, or a prior-restored row keyed by sourceRefId.
           const matchedFolderId = targetFolderId;
-          if (conflictStrategy === 'skip') {
-            foldersSkipped++;
-            folderSkipReasons.push({ folderId, reason: 'conflict_skipped' });
-            // Record backupRefId -> the existing row's real id so any restored
-            // child that references this backup id remaps onto the kept row.
-            folderIdMap.set(folderId, matchedFolderId);
-            continue;
-          }
           if (conflictStrategy === 'overwrite') {
             // Through the byte quota (F-24): pinned on the row it measured, and
             // refused (skipped as `storage_limit`) when the growth does not fit.
@@ -1509,7 +1524,7 @@ async function restoreUnderRotationLock(
               kind: 'folder',
               userId,
               id: matchedFolderId,
-              update: { $set: { ...sanitizedFolder, userId } },
+              update: { $set: { ...folderRow, userId } },
             });
             if (overwritten) {
               foldersRestored++;
@@ -1526,7 +1541,7 @@ async function restoreUnderRotationLock(
           // Duplication is keep_both's contract, so this fires even for a
           // sourceRefId match. Stamp `sourceRefId = folderId` so a later restore
           // recognizes this row.
-          const duplicate = { ...sanitizedFolder, userId, sourceRefId: folderId };
+          const duplicate = { ...folderRow, userId, sourceRefId: folderId };
           const newFolder = await createCountedRow('folder', userId, duplicate, () =>
             Folder.create(duplicate),
           );
@@ -1544,7 +1559,7 @@ async function restoreUnderRotationLock(
           // `(userId, sourceRefId)` instead of duplicating it. Record backupRefId
           // -> newId so child folders and items that referenced the backup id are
           // rewired by the remap below.
-          const fresh = { ...sanitizedFolder, userId, sourceRefId: folderId };
+          const fresh = { ...folderRow, userId, sourceRefId: folderId };
           const newFolder = await createCountedRow('folder', userId, fresh, () =>
             Folder.create(fresh),
           );
@@ -1568,13 +1583,7 @@ async function restoreUnderRotationLock(
           folderSkipReasons.push({ folderId, reason: 'storage_limit' });
           continue;
         }
-        const isDataError =
-          err instanceof Error && (err.name === 'ValidationError' || err.name === 'CastError');
-        const isDuplicateKey =
-          err instanceof Error && 'code' in err && (err as { code?: number }).code === 11000;
-        if (!isDataError && !isDuplicateKey) {
-          throw err;
-        }
+        if (!isRowDataError(err)) throw err;
         foldersSkipped++;
         folderSkipReasons.push({ folderId, reason: 'invalid_folder_data' });
         logger.warn('Skipped malformed backup folder during restore', {
@@ -1797,12 +1806,21 @@ async function restoreUnderRotationLock(
         sanitizedItem.folderId = undefined;
       }
 
+      if (existingItem && !isTrashed && conflictStrategy === 'skip') {
+        itemsSkipped++;
+        itemSkipReasons.push({ itemId, reason: 'conflict_skipped' });
+        continue;
+      }
+
       // Each per-item write is guarded so one bad row never aborts the whole
-      // restore. Only persistence-layer rejections (Mongoose ValidationError —
+      // restore. Only a row of the wrong shape (`boundedRestoreRow`) and
+      // persistence-layer rejections (Mongoose ValidationError —
       // e.g. an over-length encrypted field — or an E11000 duplicate key from a
       // tampered/legacy backup) are swallowed as a skip; any other error
       // (e.g. a transient DB failure) still propagates and fails the request.
       try {
+        // Every write below takes this row, never the one above: see `utils/restoreRow.ts`.
+        const itemRow = boundedRestoreRow(sanitizedItem);
         // Set when the matched row was permanently deleted by another request
         // while this restore ran: the backup row then comes back as a new one.
         let matchedRowGone = false;
@@ -1820,7 +1838,7 @@ async function restoreUnderRotationLock(
               kind: 'item',
               userId,
               id: matchedItemId,
-              update: { $set: { ...sanitizedItem, userId }, $unset: { deletedAt: 1 } },
+              update: { $set: { ...itemRow, userId }, $unset: { deletedAt: 1 } },
             });
             if (restored) {
               itemsRestored++;
@@ -1828,16 +1846,12 @@ async function restoreUnderRotationLock(
               continue;
             }
             matchedRowGone = true;
-          } else if (conflictStrategy === 'skip') {
-            itemsSkipped++;
-            itemSkipReasons.push({ itemId, reason: 'conflict_skipped' });
-            continue;
           } else if (conflictStrategy === 'overwrite') {
             const overwritten = await updateCountedRow({
               kind: 'item',
               userId,
               id: matchedItemId,
-              update: { $set: { ...sanitizedItem, userId } },
+              update: { $set: { ...itemRow, userId } },
             });
             if (overwritten) {
               itemsRestored++;
@@ -1848,7 +1862,7 @@ async function restoreUnderRotationLock(
             // keep_both: create a new item with a new _id. Duplication is its
             // contract, so this fires even for a sourceRefId match. Stamp
             // `sourceRefId = itemId` so a later restore recognizes this row.
-            const duplicate = { ...sanitizedItem, userId, sourceRefId: itemId };
+            const duplicate = { ...itemRow, userId, sourceRefId: itemId };
             await createCountedRow('item', userId, duplicate, () => VaultItem.create(duplicate));
             itemsRestored++;
           }
@@ -1862,7 +1876,7 @@ async function restoreUnderRotationLock(
           // Stamp `sourceRefId = itemId` (the backup ref id) so a REPEAT restore of
           // the same backup recognizes this row by `(userId, sourceRefId)` instead
           // of duplicating it.
-          const fresh = { ...sanitizedItem, userId, sourceRefId: itemId };
+          const fresh = { ...itemRow, userId, sourceRefId: itemId };
           await createCountedRow('item', userId, fresh, () => VaultItem.create(fresh));
           itemsRestored++;
         }
@@ -1877,7 +1891,9 @@ async function restoreUnderRotationLock(
           itemSkipReasons.push({ itemId, reason: 'storage_limit' });
           continue;
         }
-        // Persistence-layer data-quality rejections are skipped per-item:
+        // Data-quality rejections are skipped per-item (`isRowDataError`):
+        //   • RestoreRowShapeError — a list past its limit, or a list or object
+        //     where the row holds a single value; refused before the model sees it
         //   • ValidationError — a failed model validator (over-length field, etc.)
         //   • CastError — an un-castable field (e.g. a malformed passwordHistory
         //     `changedAt` date in a tampered/legacy backup; the update path
@@ -1888,13 +1904,7 @@ async function restoreUnderRotationLock(
         //     get a distinct fresh one. Kept defensively (races / future indexes).
         // Anything else (a transient DB failure, etc.) still propagates and
         // fails the request — we never want to silently swallow infra errors.
-        const isDataError =
-          err instanceof Error && (err.name === 'ValidationError' || err.name === 'CastError');
-        const isDuplicateKey =
-          err instanceof Error && 'code' in err && (err as { code?: number }).code === 11000;
-        if (!isDataError && !isDuplicateKey) {
-          throw err;
-        }
+        if (!isRowDataError(err)) throw err;
         itemsSkipped++;
         itemSkipReasons.push({ itemId, reason: 'invalid_item_data' });
         logger.warn('Skipped malformed backup item during restore', {

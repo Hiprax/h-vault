@@ -388,7 +388,7 @@ export async function runHostileBodyProbes({
         });
     };
     const accounts = await Promise.all(times(5, signedIn).map((start) => start()));
-    const [first, second, third, fourth] = accounts;
+    const [first, second, third, fourth, fifth] = accounts;
 
     // ── Anonymous ────────────────────────────────────────────────────────
     await probe(
@@ -573,7 +573,10 @@ export async function runHostileBodyProbes({
       ],
     );
 
-    // ── Honest bodies ────────────────────────────────────────────────────
+    // One row of a restore, whole but for one field. No schema sees inside a row, and
+    // one bad row costs only that row: 200, and the row named among those skipped. Each
+    // from an account of its own, because a worker that dies in a restore leaves that
+    // account's restore lock behind.
     const row = (encryptedData) => ({
       itemType: 'note',
       encryptedName: 'bmFtZQ==',
@@ -583,6 +586,29 @@ export async function runHostileBodyProbes({
       dataIv: 'aXYtaXYtaXYtaXY=',
       dataTag: 'dGFnLXRhZy10YWctdGE=',
     });
+    for (const [name, account, what, file] of [
+      [
+        'history',
+        fifth,
+        'one restored entry with 130,000 old passwords',
+        { items: [{ ...row('ZGF0YQ=='), passwordHistory: Array(130_000).fill({}) }] },
+      ],
+      [
+        'tags',
+        fourth,
+        'one restored entry with 900,000 tags',
+        { items: [{ ...row('ZGF0YQ=='), tags: Array(900_000).fill('a') }] },
+      ],
+    ]) {
+      await probe(`restore-${name}`, `${what} is skipped: 200`, [
+        {
+          send: [account(RESTORE, restoreRequest(JSON.stringify(file)))],
+          allowed: [{ status: 200, says: 'invalid_item_data' }],
+        },
+      ]);
+    }
+
+    // ── Honest bodies ────────────────────────────────────────────────────
     await probe('honest-item', 'an ordinary entry of 490 KB is stored: 201', [
       {
         send: [first('/api/v1/vault/items', JSON.stringify(row('d'.repeat(490_000))))],

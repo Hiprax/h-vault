@@ -1931,11 +1931,13 @@ export const swaggerSpec: JsonObject = {
               inserts: {
                 type: 'array',
                 default: [],
+                maxItems: MAX_IMPORT_ITEMS,
                 items: { $ref: '#/components/schemas/ImportInsertItem' },
               },
               updates: {
                 type: 'array',
                 default: [],
+                maxItems: MAX_IMPORT_ITEMS,
                 items: { $ref: '#/components/schemas/ImportUpdateItem' },
               },
             },

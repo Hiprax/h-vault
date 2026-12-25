@@ -50,10 +50,12 @@ import {
   deleteFolderQuerySchema,
 } from '../src/schemas/folder.js';
 import {
+  BACKUP_RECIPIENTS_MOVED_MESSAGE,
   checkBreachSchema,
   checkBreachBatchSchema,
   disable2faSchema,
   importSchema,
+  backupSettingsSchema,
   backupSetupSchema,
   backupChangePasswordSchema,
   restoreBackupSchema,
@@ -128,6 +130,9 @@ const validBackupChangePassword = {
   newBwkTag: chars(24),
   newBwkSalt: chars(24),
 };
+
+/** What an import of too many entries, or of none, is refused with. */
+const IMPORT_COUNT_SENTENCE = `operations must contain between 1 and ${String(MAX_IMPORT_ITEMS)} items`;
 
 /** `safeParse`, reported as the issue list a caller would actually see. */
 const issues = (schema: z.ZodType, value: unknown) => {
@@ -583,16 +588,101 @@ describe('the ciphertext trios are all-or-nothing', () => {
       nameIv: chars(12),
       nameTag: chars(16),
     };
-    const build = (n: number) => ({
+    const update = {
+      id: 'A'.repeat(24),
+      encryptedData: chars(10),
+      dataIv: chars(12),
+      dataTag: chars(16),
+      encryptedName: chars(10),
+      nameIv: chars(12),
+      nameTag: chars(16),
+    };
+    const build = (inserts: number, updates: number) => ({
       format: 'json' as const,
       conflictStrategy: 'skip' as const,
-      operations: { inserts: Array.from({ length: n }, () => insert), updates: [] },
+      operations: {
+        inserts: Array.from({ length: inserts }, () => insert),
+        updates: Array.from({ length: updates }, () => update),
+      },
     });
-    expect(accepts(importSchema, build(MAX_IMPORT_ITEMS))).toBe(true);
-    expect(accepts(importSchema, build(MAX_IMPORT_ITEMS + 1))).toBe(false);
-    expect(accepts(importSchema, build(0))).toBe(false);
-    const reported = issues(importSchema, build(MAX_IMPORT_ITEMS + 1));
-    expect(reported.map((i) => i.path)).toContain('operations');
+    expect(accepts(importSchema, build(MAX_IMPORT_ITEMS, 0))).toBe(true);
+    expect(accepts(importSchema, build(0, MAX_IMPORT_ITEMS))).toBe(true);
+    expect(accepts(importSchema, build(MAX_IMPORT_ITEMS - 1, 1))).toBe(true);
+    // Neither list is over its own cap here, so only the count of both refuses it.
+    expect(issues(importSchema, build(MAX_IMPORT_ITEMS, 1))).toEqual([
+      { path: 'operations', m: IMPORT_COUNT_SENTENCE },
+    ]);
+    expect(issues(importSchema, build(0, 0))).toEqual([
+      { path: 'operations', m: IMPORT_COUNT_SENTENCE },
+    ]);
+    // One list over the cap on its own is refused on that list, once.
+    expect(issues(importSchema, build(MAX_IMPORT_ITEMS + 1, 0))).toEqual([
+      { path: 'operations.inserts', m: IMPORT_COUNT_SENTENCE },
+    ]);
+    expect(issues(importSchema, build(0, MAX_IMPORT_ITEMS + 1))).toEqual([
+      { path: 'operations.updates', m: IMPORT_COUNT_SENTENCE },
+    ]);
+  });
+});
+
+describe('an oversized array is refused for its length, without reading its entries', () => {
+  /**
+   * Every entry below is one the schema refuses, so an answer of ONE issue can only
+   * come from a check made before the entries were read. The count is compared
+   * first and on its own, because an entry that IS read leaves issues behind, and
+   * printing hundreds of thousands of them is not a readable failure.
+   */
+  it.each(['inserts', 'updates'])('an import whose %s hold 200,000 empty objects', (list) => {
+    const empty = Array.from({ length: 200_000 }, () => ({}));
+    const reported = issues(importSchema, { format: 'json', operations: { [list]: empty } });
+
+    expect(reported.length).toBe(1);
+    expect(reported[0]).toEqual({ path: `operations.${list}`, m: IMPORT_COUNT_SENTENCE });
+  });
+
+  it('the retired backupEmails, whatever it holds and however much of it', () => {
+    const numbers = Array.from({ length: 10_000 }, (_, index) => index);
+    const reported = issues(backupSettingsSchema, { enabled: true, backupEmails: numbers });
+
+    expect(reported.length).toBe(1);
+    expect(reported[0]).toEqual({ path: 'backupEmails', m: BACKUP_RECIPIENTS_MOVED_MESSAGE });
+  });
+
+  it('while an import within the cap still has every field of every entry checked', () => {
+    const entry = {
+      encryptedData: chars(10),
+      dataIv: chars(12),
+      dataTag: chars(16),
+      encryptedName: chars(10),
+      nameIv: chars(12),
+      nameTag: chars(16),
+    };
+    const { nameIv: _nameIv, ...withoutNameIv } = entry;
+    const insert = { ...entry, itemType: 'login' };
+    const update = { ...entry, id: 'A'.repeat(24) };
+    const parse = (inserts: unknown[], updates: unknown[]) =>
+      importSchema.safeParse({ format: 'json', operations: { inserts, updates } });
+
+    // One bad entry of each list, reported at its own index and field.
+    const refused = parse(
+      [insert, { ...withoutNameIv, itemType: 'login' }],
+      [update, update, { ...update, id: 'not-an-id' }],
+    );
+    expect(refused.error?.issues.map((issue) => issue.path.join('.'))).toEqual([
+      'operations.inserts.1.nameIv',
+      'operations.updates.2.id',
+    ]);
+
+    // And a good one is stored as the schema shapes it: the id in lower case, the
+    // defaults filled in, a key no field declares gone.
+    const accepted = parse(
+      [{ ...insert, userId: 'intruder' }],
+      [{ ...update, userId: 'intruder' }],
+    );
+    expect(accepted.data?.operations).toEqual({
+      inserts: [{ ...insert, tags: [], favorite: false }],
+      updates: [{ ...update, id: 'a'.repeat(24) }],
+    });
   });
 });
 
