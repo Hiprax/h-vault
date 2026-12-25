@@ -11,8 +11,10 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import mongoose from 'mongoose';
+import { AuditLog } from '../src/models/AuditLog.js';
 import { RefreshToken } from '../src/models/RefreshToken.js';
 import { supportsTransactions } from '../src/utils/transactionSupport.js';
+import { createTestUser } from './helpers.js';
 import {
   ENDINGS,
   expectBystandersSignedIn,
@@ -21,6 +23,7 @@ import {
   liveRows,
   seedSession,
   setScene,
+  signOutEverywhere,
   type Session,
 } from './support/sessionRevocation.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
@@ -92,6 +95,27 @@ describe('ending a session that is renewing at that moment (standalone server)',
       await expectBystandersSignedIn(ending, scene);
     },
   );
+
+  it('log out everywhere counts what each of its two deletes took', async () => {
+    const owner = await createTestUser();
+    const { familyId } = await seedSession(owner.id);
+    const realDeleteMany = RefreshToken.deleteMany.bind(RefreshToken) as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    vi.spyOn(RefreshToken, 'deleteMany').mockImplementationOnce((async (...args: unknown[]) => {
+      const result = await realDeleteMany(...args);
+      await seedSession(owner.id, { familyId });
+      return result;
+    }) as never);
+
+    expect((await signOutEverywhere(owner, owner.refreshToken)).status).toBe(200);
+
+    // The security record of the account keeps this number.
+    const rows = await AuditLog.find({ userId: owner.id, action: 'session_revoke' }).lean();
+    expect(rows.map((row) => row.metadata)).toEqual([
+      { sessionsRevoked: 2, trustedDevicesRevoked: 0 },
+    ]);
+  });
 
   it('a refresh that cannot tell whether its session was ended hands out nothing', async () => {
     const { victim } = await setScene();

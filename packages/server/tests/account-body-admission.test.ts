@@ -47,12 +47,19 @@ import {
 import { VaultItem } from '../src/models/VaultItem.js';
 import { createModuleLogger } from '../src/utils/logger.js';
 import { authHeader, createTestUser, sampleVaultItem, type TestUser } from './helpers.js';
-import { heldRequest, type HeldRequest } from './support/heldRequest.js';
+import {
+  GUARDED_FILE_TIMEOUTS,
+  heldRequest,
+  PATIENT,
+  type HeldRequest,
+} from './support/heldRequest.js';
+
+vi.setConfig(GUARDED_FILE_TIMEOUTS);
 
 const SHARE = MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER;
 const BUDGET = MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS;
 
-/** Inside the 2 MB parser limit, so a parser that ran first would WAIT for the rest. */
+/** Declared and never sent whole, so a parser that ran first would WAIT for the rest. */
 const DECLARED_BODY_BYTES = 1024 * 1024;
 
 const ITEMS = '/api/v1/vault/items';
@@ -95,9 +102,6 @@ afterEach(async () => {
     expect(accountBodyUserQuota.keys, 'an account still holds a share').toBe(0);
   }, PATIENT);
 });
-
-/** A hang guard, not a measurement: a busy host may take seconds over one step. */
-const PATIENT = { timeout: 30_000 };
 
 /** Starts a request that declares `declared` bytes (`null`: none) and sends one. */
 function stall(
@@ -257,13 +261,12 @@ describe('the process-wide budget', () => {
   it('keeps the slot of an aborted request until its handler has settled', async () => {
     const user = await createTestUser();
     // Park the purge at its password check: the body is parsed, nothing is written.
-    let announceParked!: () => void;
-    const parked = new Promise<void>((resolve) => (announceParked = resolve));
+    let parked = false;
     let releasePark!: () => void;
     const park = new Promise<void>((resolve) => (releasePark = resolve));
     let settled = false;
     vi.spyOn(bcrypt, 'compare').mockImplementation((() => {
-      announceParked();
+      parked = true;
       return park.then(() => false).finally(() => (settled = true));
     }) as never);
     const body = padded({
@@ -282,7 +285,7 @@ describe('the process-wide budget', () => {
       body,
     );
     held.push(purge);
-    await parked;
+    await vi.waitFor(() => expect(parked, 'the handler never ran').toBe(true), PATIENT);
 
     purge.abandon();
     await vi.waitFor(async () => {

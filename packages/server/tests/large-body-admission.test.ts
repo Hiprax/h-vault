@@ -66,20 +66,28 @@ import vaultRoutes from '../src/routes/vault.js';
 import { RATE_LIMIT_COLLECTION } from '../src/middleware/rateLimitStore.js';
 import {
   LARGE_BODY_BUSY_MESSAGE,
+  LARGE_JSON_BODY_LIMIT_BYTES,
   holdingLargeBodySlot,
   largeBodySemaphore,
   largeBodyUserQuota,
 } from '../src/middleware/largeBodyAdmission.js';
 import { authHeader, createTestUser, type TestUser } from './helpers.js';
-import { heldRequest, type HeldRequest } from './support/heldRequest.js';
+import {
+  GUARDED_FILE_TIMEOUTS,
+  heldRequest,
+  PATIENT,
+  type HeldRequest,
+} from './support/heldRequest.js';
+
+vi.setConfig(GUARDED_FILE_TIMEOUTS);
 
 /** `passwordVerifyLimiter`'s budget per window. Read back from the counter it writes, below. */
 const PASSWORD_VERIFY_LIMIT = PASSWORD_VERIFY_RATE_LIMIT_MAX;
 
 /**
- * What the refused request declares it will send: comfortably inside the 30 MB
- * parser limit, so a parser that ran first would WAIT for it rather than refuse it
- * from the header with 413 (which would answer the request and hide the defect).
+ * What the refused request declares it will send, and never does. The parser
+ * answers only once a body has all arrived, even to refuse it, so one that ran first
+ * would WAIT for it.
  */
 const DECLARED_BODY_BYTES = 20 * 1024 * 1024;
 
@@ -134,7 +142,7 @@ afterEach(async () => {
     );
     expect(largeBodySemaphore.waiting, 'a large-body request is still queued').toBe(0);
     expect(largeBodyUserQuota.keys, 'an account still holds a share').toBe(0);
-  });
+  }, PATIENT);
 });
 
 /** How many connections the server still has open, which is when `close` has fired. */
@@ -201,6 +209,21 @@ describe.each(LARGE_BODY_ROUTES)('$label admits a request in the right order', (
         .countDocuments({ _id: { $regex: '^pwverify:' } } as never),
     ).toBe(0);
   });
+
+  it('reads a body of 30 MB and refuses one byte more with 413', async () => {
+    // Sent whole: the parser reads an oversized body off, keeping none of it, and
+    // answers at its end. White space makes the size; the object is refused by the
+    // schema, which is how a body that WAS read shows.
+    const sendBytes = (bytes: number) =>
+      request(server)
+        .post(path)
+        .set('Authorization', authHeader(user.accessToken))
+        .set('Content-Type', 'application/json')
+        .send('{}'.padEnd(bytes));
+
+    expect((await sendBytes(LARGE_JSON_BODY_LIMIT_BYTES)).status).toBe(400);
+    expect((await sendBytes(LARGE_JSON_BODY_LIMIT_BYTES + 1)).status).toBe(413);
+  });
 });
 
 describe('the process-wide large-body budget', () => {
@@ -225,7 +248,7 @@ describe('the process-wide large-body budget', () => {
       ),
     );
     held.push(...stalled);
-    await vi.waitFor(() => expect(largeBodySemaphore.available).toBe(0));
+    await vi.waitFor(() => expect(largeBodySemaphore.available).toBe(0), PATIENT);
 
     // A third account's COMPLETE, small, invalid body. Were it parsed it would be
     // answered 400 at once; queued, it is not answered at all.
@@ -248,12 +271,12 @@ describe('the process-wide large-body budget', () => {
       complete,
     );
     held.push(gaveUp);
-    await vi.waitFor(() => expect(largeBodySemaphore.waiting).toBe(2));
+    await vi.waitFor(() => expect(largeBodySemaphore.waiting).toBe(2), PATIENT);
     expect(queued.received(), 'the queued request was answered, so its body was parsed').toBe('');
     gaveUp.abandon();
     // Its share is handed back while it is still queued; the slot it has not been
     // given yet is not.
-    await vi.waitFor(() => expect(largeBodyUserQuota.heldBy(quitter.id)).toBe(0));
+    await vi.waitFor(() => expect(largeBodyUserQuota.heldBy(quitter.id)).toBe(0), PATIENT);
     expect(largeBodySemaphore.waiting).toBe(2);
 
     // One holder gives up: its slot goes to the FIFO head, which is the waiter.
@@ -263,7 +286,7 @@ describe('the process-wide large-body budget', () => {
     await vi.waitFor(() => {
       expect(largeBodySemaphore.waiting).toBe(0);
       expect(largeBodySemaphore.available).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS - 1);
-    });
+    }, PATIENT);
   });
 
   it('refuses a second concurrent request from the same account with 409, before reading its body', async () => {
@@ -276,8 +299,10 @@ describe('the process-wide large-body budget', () => {
       '{',
     );
     held.push(first);
-    await vi.waitFor(() =>
-      expect(largeBodyUserQuota.heldBy(user.id)).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER),
+    await vi.waitFor(
+      () =>
+        expect(largeBodyUserQuota.heldBy(user.id)).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER),
+      PATIENT,
     );
 
     // The OTHER route: the share is per account across both, because both are the
@@ -321,14 +346,15 @@ describe('the process-wide large-body budget', () => {
       '{',
     );
     held.push(aborted);
-    await vi.waitFor(() =>
-      expect(largeBodySemaphore.available).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS - 1),
+    await vi.waitFor(
+      () => expect(largeBodySemaphore.available).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS - 1),
+      PATIENT,
     );
     aborted.abandon();
     await vi.waitFor(() => {
       expect(largeBodySemaphore.available).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS);
       expect(largeBodyUserQuota.keys).toBe(0);
-    });
+    }, PATIENT);
 
     // A request answered normally (validation, 400) gives both back as well, and the
     // same account is admitted again straight after, which a leaked share would refuse.
@@ -346,8 +372,7 @@ describe('the process-wide large-body budget', () => {
     // Park the rotation handler at its password check, which is after the body was
     // parsed and before any write. `authenticate` does not use bcrypt, so the first
     // compare is the handler's own.
-    let announceParked!: () => void;
-    const parked = new Promise<void>((resolve) => (announceParked = resolve));
+    let parked = false;
     let releasePark!: () => void;
     const park = new Promise<void>((resolve) => (releasePark = resolve));
     let settled = false;
@@ -355,7 +380,7 @@ describe('the process-wide large-body budget', () => {
       ...args: unknown[]
     ) => Promise<boolean>;
     vi.spyOn(bcrypt, 'compare').mockImplementation(((...args: unknown[]) => {
-      announceParked();
+      parked = true;
       return park.then(() => realCompare(...args)).finally(() => (settled = true));
     }) as never);
 
@@ -376,12 +401,12 @@ describe('the process-wide large-body budget', () => {
       body,
     );
     held.push(rotation);
-    await parked;
+    await vi.waitFor(() => expect(parked, 'the handler never ran').toBe(true), PATIENT);
 
     // The client goes away while the handler is still running. Wait until the server
     // has seen that, which is when the response's `close` has fired.
     rotation.abandon();
-    await vi.waitFor(async () => expect(await openConnections()).toBe(0));
+    await vi.waitFor(async () => expect(await openConnections()).toBe(0), PATIENT);
     expect(settled).toBe(false);
     expect(
       largeBodySemaphore.available,
@@ -394,7 +419,7 @@ describe('the process-wide large-body budget', () => {
     await vi.waitFor(() => {
       expect(largeBodySemaphore.available).toBe(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS);
       expect(largeBodyUserQuota.keys).toBe(0);
-    });
+    }, PATIENT);
     expect(settled).toBe(true);
   });
 

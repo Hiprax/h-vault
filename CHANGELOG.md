@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - **Behaviour change: signing out ends the whole session on the server (server).** If a copy of the browser's session cookie had been renewed elsewhere, that copy is signed out too, but it is not reported as a stolen session afterwards.
 - **Building the images from source under WSL2 is untested on the new base image (deployment).** The previous base was chosen because `npm` crashed there on newer Alpine releases, and it no longer receives Node's security fixes. The published images are not affected: installing them compiles nothing.
 
+### Fixed
+
+- **The API documentation names the right request for storing a new vault key's copy after a rotation (server).** It said `POST /backup/change-password`; the route is `PUT`. The entries for a rotation and a restore now also list the answers to a body that is too large (413) or in an encoding the server does not read (415).
+
 ### Security
 
 - **The memory a request can cost the server is bounded (server).** Requests sent without signing in could stop the server until it restarted. The size and structure of a request are now checked before it is processed, and large bodies are read only from signed-in accounts, a few at a time. Everything the app itself sends is accepted as before, a full vault included.

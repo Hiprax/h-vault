@@ -25,6 +25,9 @@ import {
 } from '@hvault/shared';
 import app from '../src/app.js';
 import { swaggerSpec } from '../src/config/swagger.js';
+import { MAX_JSON_DEPTH } from '../src/utils/jsonStructure.js';
+import { ACCOUNT_JSON_BODY_LIMIT_BYTES } from '../src/middleware/accountBodyAdmission.js';
+import { LARGE_JSON_BODY_LIMIT_BYTES } from '../src/middleware/largeBodyAdmission.js';
 import { warnIfSwaggerEnabledInProduction } from '../src/utils/swaggerWarning.js';
 import { rowLimitMessage } from '../src/utils/vaultQuota.js';
 import { User } from '../src/models/User.js';
@@ -900,7 +903,7 @@ describe('API Documentation', () => {
   });
 });
 
-describe('the documented rate limits', () => {
+describe('what the documentation says of every route', () => {
   const paths = swaggerSpec.paths as Record<
     string,
     Record<string, { responses?: Record<string, unknown> } | undefined>
@@ -934,6 +937,84 @@ describe('the documented rate limits', () => {
     expect(missing429).toEqual([]);
     // Vacuity guard: the route table really does carry limited routes.
     expect(limited.length).toBeGreaterThan(40);
+  });
+
+  it.each([
+    ['parseAccountJsonBody', ACCOUNT_JSON_BODY_LIMIT_BYTES, 4],
+    ['parseLargeJsonBody', LARGE_JSON_BODY_LIMIT_BYTES, 2],
+  ])(
+    'names the size limit (413) and the encodings refused (415) on every route behind %s',
+    (parser, limitBytes, routes) => {
+      // Both refusals come before any schema, so nothing else in the document hints at
+      // them. The limit is read from the parser: a route given the other group's text
+      // would tell its clients a limit fifteen times off.
+      const readers = ROUTE_TABLE.filter((row) => row.chain?.includes(parser));
+      const limit = `larger than ${String(limitBytes / (1024 * 1024))} MB`;
+      const wrong = readers
+        .filter((row) => {
+          const responses = (paths[specPathOf(row.path)]?.[row.method]?.responses ?? {}) as Record<
+            string,
+            { description?: string } | undefined
+          >;
+          return (
+            responses['413']?.description?.includes(limit) !== true ||
+            responses['415']?.description?.includes('not UTF-8') !== true
+          );
+        })
+        .map((row) => `${row.method.toUpperCase()} ${specPathOf(row.path)}`);
+
+      expect(wrong).toEqual([]);
+      expect(readers).toHaveLength(routes);
+    },
+  );
+
+  it('names, in the shared 400, every refusal the body scan makes before validation', () => {
+    const { ValidationError } = (
+      swaggerSpec.components as { responses: Record<string, { description: string }> }
+    ).responses;
+    expect(ValidationError?.description).toContain(
+      `nested more than ${String(MAX_JSON_DEPTH)} levels deep`,
+    );
+    expect(ValidationError?.description).toContain('too many objects, arrays or values');
+    expect(ValidationError?.description).toContain('named by a number');
+  });
+
+  it('declares the sign-out flag of the 2FA set-up as sent only when it is false', () => {
+    // A client that read `true` here would wait for a field that success never carries.
+    const answer = paths['/user/2fa/verify']?.['post']?.responses?.['200'] as {
+      content: {
+        'application/json': {
+          schema: { properties: { data: { properties: Record<string, unknown> } } };
+        };
+      };
+    };
+    const { data } = answer.content['application/json'].schema.properties;
+    expect(data.properties['otherSessionsEnded']).toMatchObject({ type: 'boolean', enum: [false] });
+  });
+
+  it('sends a reader only to operations that exist', () => {
+    // A sentence such as "send it through PUT /backup/change-password" is an
+    // instruction; with the wrong method it leads to a 404.
+    const texts: string[] = [];
+    JSON.stringify(swaggerSpec, (_key, value: unknown) => {
+      if (typeof value === 'string') texts.push(value);
+      return value;
+    });
+    const mentioned = texts
+      .flatMap((text) => [
+        ...text.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)`? `?(\/[\w/{}:-]*[\w}])/g),
+      ])
+      .map(([, method, path]) => ({
+        method: method!.toLowerCase(),
+        path: path!.replace(/^\/api\/v1/, '').replace(/:(\w+)/g, '{$1}'),
+      }));
+    const unknown = mentioned
+      .filter(({ method, path }) => paths[path]?.[method] === undefined)
+      .map(({ method, path }) => `${method.toUpperCase()} ${path}`);
+
+    expect(unknown).toEqual([]);
+    // Vacuity guard: the document really does send its readers from route to route.
+    expect(mentioned.length).toBeGreaterThan(10);
   });
 });
 

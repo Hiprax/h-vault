@@ -22,6 +22,8 @@ export interface RecordedRead {
   fields: string;
   /** The read preference the query carries, or `undefined` when it names none. */
   readPreference: string | undefined;
+  /** `true` when the query ran inside a transaction, `undefined` when it did not. */
+  inTransaction: true | undefined;
 }
 
 /** Starts recording; the returned array fills as queries execute. */
@@ -44,6 +46,9 @@ export function recordReads(): RecordedRead[] {
         .sort()
         .join(' '),
       readPreference: typeof preference === 'string' ? preference : preference?.mode,
+      inTransaction:
+        (this.getOptions().session as mongoose.ClientSession | undefined)?.inTransaction() ||
+        undefined,
     });
     return realExec.apply(this, args);
   } as never);

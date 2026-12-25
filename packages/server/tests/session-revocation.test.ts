@@ -46,11 +46,12 @@ import { AuditLog } from '../src/models/AuditLog.js';
 import { RefreshToken } from '../src/models/RefreshToken.js';
 import { TrustedDevice } from '../src/models/TrustedDevice.js';
 import { User } from '../src/models/User.js';
+import { createModuleLogger } from '../src/utils/logger.js';
 import { hashToken } from '../src/utils/token.js';
 import { supportsTransactions } from '../src/utils/transactionSupport.js';
 import { createTestUser, type TestUser } from './helpers.js';
 import { useReplicaSetConnection } from './mongoHarness.js';
-import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
+import { expectReadFromPrimary, recordReads, type RecordedRead } from './support/primaryReads.js';
 import { settleTrackedJobs } from './support/trackedJobs.js';
 import {
   changePassword,
@@ -103,6 +104,21 @@ function defineRevocationCases(transactional: boolean): void {
 
   function audits(action: AuditAction): Promise<{ metadata?: unknown }[]> {
     return AuditLog.find({ userId: owner.id, action }).lean().exec();
+  }
+
+  /**
+   * The caller's row was asked for on the primary, and inside the transaction that
+   * deletes where there is one: judged outside it, the row and the delete could belong
+   * to two different states of the account. How often is not asserted, because the
+   * driver may run a transaction again.
+   */
+  function expectCallerJudgedWithTheDelete(reads: readonly RecordedRead[]): void {
+    const fields = 'expiresAt familyId usedAt';
+    expectReadFromPrimary(reads, 'RefreshToken', fields);
+    const judged = reads
+      .filter((read) => read.model === 'RefreshToken' && read.fields === fields)
+      .map((read) => read.inTransaction ?? false);
+    expect([...new Set(judged)]).toEqual([transactional]);
   }
 
   /** The owner's own next refresh is what tells them that their cookie was copied. */
@@ -169,7 +185,7 @@ function defineRevocationCases(transactional: boolean): void {
       await expectOk(revokeSession(owner, owner.refreshToken, device.id));
 
       expectReadFromPrimary(reads, 'RefreshToken', 'familyId');
-      expectReadFromPrimary(reads, 'RefreshToken', 'expiresAt familyId usedAt');
+      expectCallerJudgedWithTheDelete(reads);
     });
 
     it("ends a thief's session opened with a copy of the caller's cookie, and the theft is still reported", async () => {
@@ -315,7 +331,7 @@ function defineRevocationCases(transactional: boolean): void {
 
     await expectOk(signOutEverywhere(owner, owner.refreshToken));
 
-    expectReadFromPrimary(reads, 'RefreshToken', 'expiresAt familyId usedAt');
+    expectCallerJudgedWithTheDelete(reads);
   });
 
   it('log out everywhere records how many sessions it ended, once each', async () => {
@@ -369,8 +385,17 @@ function defineRevocationCases(transactional: boolean): void {
       vi.spyOn(model as typeof RefreshToken, 'deleteMany').mockRejectedValue(
         new Error('connection reset') as never,
       );
+      const logged = vi.spyOn(createModuleLogger('user-controller'), 'error');
 
       const res = await expectOk(enableTwoFactor(owner, owner.refreshToken));
+
+      // The answer was a 200, so this line is all the operator has to find the cause.
+      expect(logged.mock.calls).toEqual([
+        [
+          '2FA was enabled, but not every other session could be ended',
+          { userId: owner.id, error: 'connection reset' },
+        ],
+      ]);
 
       expect(res.body.data).toEqual({
         backupCodes: expect.any(Array) as unknown,
@@ -404,4 +429,26 @@ describe('which sessions a revocation ends (replica set)', () => {
   useReplicaSetConnection({ timeoutMs: 120_000 });
 
   defineRevocationCases(true);
+
+  it.each([
+    ['worked', 200],
+    ['failed', 500],
+  ])('gives the database session back when the delete %s', async (outcome, status) => {
+    // One left open per sign-out would pile up in the driver and on the server.
+    const owner = await createTestUser();
+    const opened = vi.spyOn(mongoose, 'startSession');
+    if (outcome === 'failed') {
+      vi.spyOn(RefreshToken, 'deleteMany').mockRejectedValueOnce(
+        new Error('connection reset') as never,
+      );
+    }
+
+    expect((await signOutEverywhere(owner, owner.refreshToken)).status).toBe(status);
+
+    const sessions = await Promise.all(
+      opened.mock.results.map((result) => result.value as Promise<mongoose.ClientSession>),
+    );
+    vi.restoreAllMocks();
+    expect(sessions.map((session) => session.hasEnded)).toEqual([true]);
+  });
 });

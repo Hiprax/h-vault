@@ -31,7 +31,7 @@
         "branch": 99.11,
         "function": 100,
         "linesTotal": 848,
-        "branchesTotal": 449,
+        "branchesTotal": 447,
         "filesMeasured": [
           "src/constants/index.ts",
           "src/index.ts",

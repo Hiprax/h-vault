@@ -1028,8 +1028,8 @@ describe('the in-flight budget', () => {
     //
     // Every slot is occupied by a part whose storage call is deliberately blocked.
     // Another part then arrives with a body past the parser's ceiling. If the
-    // parser ran first it would answer 413 from the `Content-Length` header alone
-    // and the request would never reach the semaphore, so `waiting` would stay at
+    // parser ran first it would read that body off and answer 413, and the request
+    // would never reach the semaphore, so `waiting` would stay at
     // 0 and the wait below would time out. Reaching 1 is the proof that the slot is
     // taken first — and the 413 arriving only AFTER a slot frees is the proof that
     // it is held across the storage call rather than released at `next()`.

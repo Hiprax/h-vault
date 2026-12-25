@@ -748,6 +748,19 @@
       "created": "2026-11-25",
       "expires": "2027-02-23",
       "approvedBy": ["operator", "judge:readonly"]
+    },
+    {
+      "id": "SUP-0081",
+      "rule": "BASELINE-REDUCTION",
+      "kind": "known-gap",
+      "file": ".testfortress/baseline.json",
+      "symbol": "packages.packages/shared.coverage.branchesTotal 449 -> 447",
+      "maxHits": 1,
+      "reason": "Request array bounds (PLAN.md task 4.2, SEC-03): `backupSettingsSchema` refused the removed `backupEmails` field with an array schema, which reported one issue per non-string entry of a hostile array, plus a superRefine holding `if (data.backupEmails !== undefined)`. The task prescribes replacing both with one z.transform that refuses the field by its presence and never walks it, so the `if` and its two branches are gone. DELETED CODE, not a narrowed scope. Evidence: shared coverage measured on 2026-12-25 in five clean `git archive` copies outside the repository, one per commit from 7bdc0e6 to 9f4017c; every run covers the same 16 files; the first three total BRF 449, equal to the stored baseline, and the last two 447; the only file whose branch count differs is src/schemas/user.ts, BRF 26 -> 24 and BRH 26 -> 24, fully covered before and after, and it appears at 5ff5ceb. linesTotal rises (848 -> 851) and the test count too (1627 -> 1636). The refusal is pinned: with `backupEmails` stripped instead of refused, eleven shared tests go red. branchesTotal ratchets higher and --accept cannot loosen a field (ratchet-check.mjs decision (g)), so the denominator moves by exactly the deleted branches. No other field changes. Approved by the operator on 2026-12-25 (PLAN.md D-10). Removal condition: none; the floor keeps ratcheting from the new value.",
+      "owner": "maintainer",
+      "created": "2026-12-25",
+      "expires": "2027-03-25",
+      "approvedBy": ["operator", "judge:readonly"]
     }
   ]
 }

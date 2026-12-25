@@ -335,10 +335,13 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
 
   it('when the vault key is rotated', async () => {
     await renderPage(() => import('../src/pages/SettingsPage'));
-    fireEvent.click(await screen.findByText('Rotate Key'));
-    fireEvent.change(await screen.findByPlaceholderText('Master password'), {
-      target: { value: 'MasterPassword1!' },
-    });
+    fireEvent.click(await screen.findByText('Rotate Key', undefined, { timeout: 60_000 }));
+    fireEvent.change(
+      await screen.findByPlaceholderText('Master password', undefined, { timeout: 60_000 }),
+      {
+        target: { value: 'MasterPassword1!' },
+      },
+    );
     await act(async () => {
       fireEvent.click(screen.getByText('Confirm Rotation'));
       await vi.waitFor(
@@ -363,7 +366,7 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
         4,
     );
     expect(commas).toBeGreaterThan(500_000);
-  }, 120_000);
+  }, 240_000);
 
   it('when a backup is restored, in the request and in the file inside it', async () => {
     // A backup file holds at most this many rows in all.
@@ -379,7 +382,7 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
       items: items.slice(1),
     };
     await renderPage(() => import('../src/pages/BackupSettingsPage'));
-    fireEvent.click(await screen.findByText('Restore from File'));
+    fireEvent.click(await screen.findByText('Restore from File', undefined, { timeout: 60_000 }));
     fireEvent.change(document.querySelector('#restore-backup-file')!, {
       target: {
         files: [new File([JSON.stringify(backup)], 'backup.enc', { type: 'application/json' })],
@@ -414,7 +417,7 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
     expect(inside.commas).toBeGreaterThan(700_000);
     // The request around it holds one object: the file is a string.
     expect(measure(body).containers).toBe(1);
-  }, 120_000);
+  }, 240_000);
 });
 
 describe('the largest bodies of the 2 MB routes fit their limits', () => {

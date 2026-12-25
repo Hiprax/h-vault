@@ -368,12 +368,23 @@ const errorResponse = (description: string): Record<string, unknown> =>
 const ACCOUNT_BODY_BUSY =
   ' It is also returned, with no `data` and before the body is read, to a request of more than 64 KB (or of no declared length) while this account already has three such saves, imports or purges in flight; repeat it when one of them has finished. A smaller request is never refused this way.';
 
+/** The 415 of every route that parses its own JSON body. */
+const BODY_ENCODING_REFUSED = errorResponse(
+  'The body is compressed (`Content-Encoding`) or is not UTF-8.',
+);
+
 /** What those four routes answer to a body they will not read. */
 const ACCOUNT_BODY_REFUSALS = {
   413: errorResponse(
     'The body is larger than 2 MB. Every other route stops at 64 KB, except a restore and a key rotation (30 MB) and an uploaded document part.',
   ),
-  415: errorResponse('The body is compressed (`Content-Encoding`) or is not UTF-8.'),
+  415: BODY_ENCODING_REFUSED,
+};
+
+/** The same two on a restore and a key rotation, the only JSON routes that read more. */
+const LARGE_BODY_REFUSALS = {
+  413: errorResponse('The body is larger than 30 MB.'),
+  415: BODY_ENCODING_REFUSED,
 };
 
 /**
@@ -2424,7 +2435,7 @@ export const swaggerSpec: JsonObject = {
       NotFound: errorResponse('Requested resource not found'),
       RateLimited: errorResponse('Rate limit exceeded'),
       ValidationError: errorResponse(
-        'Request body failed schema validation. A JSON body nested more than 32 levels deep is refused the same way on every route, before validation runs.',
+        'Request body failed schema validation. Refused the same way on every route, before validation runs: a JSON body nested more than 32 levels deep or holding too many objects, arrays or values, and a body field or query parameter named by a number.',
       ),
       Acknowledged: successResponse(
         'The operation succeeded and returns no payload beyond the acknowledgement',
@@ -3423,7 +3434,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Vault'],
         summary: 'Bulk re-encrypt vault items',
         description:
-          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) A rotation that succeeds also removes the copy of the replaced vault key stored with the backup settings (`bwkEncryptedVaultKey`, `bwkVaultKeyIv`, `bwkVaultKeyTag`); send a copy of the new key through POST /backup/setup or POST /backup/change-password. With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key and removes no copy. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
+          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) A rotation that succeeds also removes the copy of the replaced vault key stored with the backup settings (`bwkEncryptedVaultKey`, `bwkVaultKeyIv`, `bwkVaultKeyTag`); send a copy of the new key through POST /backup/setup or PUT /backup/change-password. With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key and removes no copy. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
           PASSWORD_VERIFY_LARGE_BODY_BUDGET +
           ' Each server process admits at most one restore or key rotation per account at a time, and a few in total; a request past the process budget waits for a slot before its body is read.',
         security: [{ bearerAuth: [], csrfToken: [] }],
@@ -3464,6 +3475,7 @@ export const swaggerSpec: JsonObject = {
               ROW_CHANGED_SINCE_READ_CONFLICT +
               RESEAL_LOCK_BUSY,
           ),
+          ...LARGE_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -4566,6 +4578,7 @@ export const swaggerSpec: JsonObject = {
               RESEAL_LOCK_BUSY +
               ' It also answers an overwrite whose row other requests kept changing while the restore saved it (three attempts); the rows restored before it stay restored.',
           ),
+          ...LARGE_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
