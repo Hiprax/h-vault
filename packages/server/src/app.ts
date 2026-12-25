@@ -25,7 +25,10 @@ import { APPLICATION_PERMISSIONS_POLICY } from './config/permissionsPolicy.js';
 import { doubleCsrfProtection, csrfTokenHandler } from './middleware/csrf.js';
 import { csrfLimiter, metricsLimiter } from './middleware/rateLimiter.js';
 import { sanitizeRequestBody } from './middleware/sanitizeBody.js';
-import { refuseParameterLimitErrors } from './middleware/parameterLimits.js';
+import { createJsonBodyParser } from './middleware/jsonStructureGuard.js';
+import { DEFAULT_BODY_LIMIT_BYTES } from './constants/index.js';
+import { DEFAULT_JSON_LIMITS } from './utils/jsonStructure.js';
+import { refuseNumberedNames, refuseParameterLimitErrors } from './middleware/parameterLimits.js';
 import { apiNoStore } from './middleware/apiCacheControl.js';
 import { refuseCrossSiteRequests } from './middleware/fetchMetadata.js';
 import { createProxyTrustDetector } from './utils/deploymentChecks.js';
@@ -186,18 +189,29 @@ app.use(
   }),
 );
 
-// Body parsing — 2 MB default limit. Routes that need larger payloads (e.g., backup
-// restore, vault key rotation) apply a route-specific body parser with a higher
-// limit. The global parser skips those routes so the route-level parser can handle
-// them instead. Keep this set in sync with the route-level parser that owns each path
-// (`parseLargeJsonBody` in middleware/largeBodyAdmission.ts, mounted by routes/backup.ts
-// and routes/vault.ts behind their limiter and admission slot, and followed there by
-// `sanitizeRequestBody`, because the app-level sanitizer below runs before it).
+// Body parsing. The default parsers run on every request, before sign-in, so they take
+// 64 KB (`DEFAULT_BODY_LIMIT_BYTES`), decompress nothing, and judge a JSON body's
+// structure before parsing it (`middleware/jsonStructureGuard.ts`).
+//
+// A route whose legal bodies are larger parses its own JSON behind `authenticate`, its
+// limiter and an admission slot, and mounts `sanitizeRequestBody` straight after that
+// parser, because the app-level sanitizer below has run by then. The default JSON parser
+// must skip exactly those paths, or it answers 413 first. Keep them in step with the
+// routes that mount `parseLargeJsonBody` (30 MB, `middleware/largeBodyAdmission.ts`) or
+// `parseAccountJsonBody` (2 MB, `middleware/accountBodyAdmission.ts`).
 const CUSTOM_BODY_LIMIT_PATHS = new Set<string>([
   '/api/v1/backup/restore',
   '/api/v1/vault/items/bulk-reencrypt',
+  '/api/v1/tools/import',
+  '/api/v1/vault/items',
+  '/api/v1/vault/items/purge-unreadable',
 ]);
-const globalJsonParser = express.json({ limit: '2mb' });
+/** `PUT /vault/items/:id`, the one such path that carries an id. */
+const VAULT_ITEM_PATH = /^\/api\/v1\/vault\/items\/[0-9a-f]{24}$/;
+const defaultJsonParser = createJsonBodyParser({
+  limitBytes: DEFAULT_BODY_LIMIT_BYTES,
+  structure: DEFAULT_JSON_LIMITS,
+});
 /**
  * `req.path` the way the router MATCHES it: case-insensitively, with one optional
  * trailing slash, which is how an Express router matches unless told otherwise.
@@ -209,15 +223,21 @@ function routedPath(path: string): string {
   const lower = path.toLowerCase();
   return lower.length > 1 && lower.endsWith('/') ? lower.slice(0, -1) : lower;
 }
+function parsesItsOwnJson(path: string): boolean {
+  const routed = routedPath(path);
+  return CUSTOM_BODY_LIMIT_PATHS.has(routed) || VAULT_ITEM_PATH.test(routed);
+}
 app.use((req: Request, res: Response, next: NextFunction) => {
-  // Skip global body parsing for routes with custom body size limits
-  if (CUSTOM_BODY_LIMIT_PATHS.has(routedPath(req.path))) {
+  if (parsesItsOwnJson(req.path)) {
     next();
     return;
   }
-  globalJsonParser(req, res, next);
+  defaultJsonParser(req, res, next);
 });
-app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+// On every path, the ones above included: no form is larger than the default. It is read
+// FLAT (`extended: false`), as Express reads a query: `a[b]=` stays one literal name, so
+// nothing nested exists before the names are judged below, and only `hppx` expands them.
+app.use(express.urlencoded({ extended: false, limit: DEFAULT_BODY_LIMIT_BYTES, inflate: false }));
 
 // Cookie parsing
 app.use(cookieParser());
@@ -228,6 +248,10 @@ app.use(cookieParser());
 // expanded path has a `$` segment. Past its bounds (20 levels, 5,000
 // keys) it throws; `refuseParameterLimitErrors` answers exactly those as the 400 they
 // are and passes every other error on (`middleware/parameterLimits.ts`).
+//
+// Before it, a name with a number for a field (`a[1023]=`) is refused: expanding a few
+// kilobytes of those costs tens of megabytes.
+app.use(refuseNumberedNames);
 app.use(
   refuseParameterLimitErrors(
     hppx({
@@ -239,11 +263,11 @@ app.use(
 );
 
 // MongoDB operator injection and prototype-pollution prevention, over the query and
-// every body the global parsers produced. It runs AFTER `hppx`, never before: the
+// every body the default parsers produced. It runs AFTER `hppx`, never before: the
 // expansion above turned `folderId[$ne]=x` into an operator up to hppx 0.4, a filter
 // that ran first judged the flat key and let it through, and operators still arrive
-// by qs nesting, JSON and flat `$` keys. This mount does NOT cover
-// the routes in `CUSTOM_BODY_LIMIT_PATHS`: their body is still unparsed here, so
+// by JSON and flat `$` keys. This mount does NOT cover
+// the routes that parse their own JSON: their body is still unparsed here, so
 // each of them mounts the same middleware again straight after its own parser, and
 // `tests/route-table.test.ts` fails any route-level JSON parser that is not followed
 // by it. `tests/input-filter-order.test.ts` pins this order over the wire.
@@ -304,7 +328,8 @@ app.use(
       // near the start, where key-by-key masking cannot reach: the string is masked
       // whole. Today that is a second line of defence, not the first: the logger
       // takes `req.body` when the request ARRIVES, and the restore body is parsed
-      // later, by its own route-level parser, so no restore body is captured at all.
+      // later, by its own route-level parser, so no restore body is captured at all
+      // (nor any other body such a route parses, see `parsesItsOwnJson`).
       // The mask is what keeps that true if the parser ever moves ahead of it.
       'data',
     ],

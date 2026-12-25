@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change: the server accepts request bodies of up to 64 KB, except where more is needed (server).** A larger body is answered 413. Creating or updating an item, `POST /tools/import` and `POST /vault/items/purge-unreadable` still accept up to 2 MB, a restore and a vault key rotation up to 30 MB, and an uploaded part of a document its own size. The web app is not affected; a script of your own that sends larger requests elsewhere has to split them.
+- **Behaviour change: a request made of an extreme number of values, or with a number as a field name (`a[5]=`, `{"5": …}`), is answered 400 (server).** The limits are above anything the web app sends for a full vault, and it names no field by a number. In a form, a list with one entry (`tags[]=a`) is now read as a single value, as it already was in a query; send such a request as JSON.
+- **Behaviour change: compressed request bodies, and JSON in any encoding but UTF-8, are answered 415 (server).** The web app sends neither.
+- **Behaviour change: an account can have three requests of more than 64 KB in progress at once on the item, import and purge routes (server).** A fourth is answered 409 and asks you to wait for the others to finish. Smaller requests, which almost every save is, are not counted.
+
+### Security
+
+- **The memory a request can cost the server is bounded (server).** Requests sent without signing in could stop the server until it restarted. The size and structure of a request are now checked before it is processed, and large bodies are read only from signed-in accounts, a few at a time. Everything the app itself sends is accepted as before, a full vault included.
+- **The answer to an invalid request is short whatever was sent (server).** It names the first 20 problems; it used to name every one, which could make it tens of megabytes long.
+
 ## [0.23.2] - 2026-12-24
 
 ### Changed

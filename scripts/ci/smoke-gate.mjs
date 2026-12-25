@@ -47,9 +47,15 @@
  *  e. THE JOURNEY IS THE ONE `test:deploy` RUNS, imported rather than copied
  *     (`lib/vault-flow.mjs`). Two copies of "the flow" would drift, and the
  *     difference between them is exactly where the interesting failure hides.
+ *
+ *  f. HOSTILE BODIES GO TO A SECOND INSTANCE, heap-capped as the container is, with
+ *     a database of its own (`lib/hostile-bodies.mjs`). The journey above must not
+ *     run under a cap that only the probes need, and a worker a probe ended must
+ *     not take the journey's verdicts with it.
  */
 import { color, formatDuration, note, symbol, warn } from './lib/ui.mjs';
 import { ensureReportDir, writeJsonReport } from './lib/reports.mjs';
+import { runHostileBodyProbes } from './lib/hostile-bodies.mjs';
 import { runVaultFlow } from './lib/vault-flow.mjs';
 import { applyRseqTunable } from './lib/mongo-rseq.mjs';
 import {
@@ -134,9 +140,12 @@ record('stage', true, 'dist + public + sandbox-document staged beside a linked d
 
 let mongo;
 let child;
+/** The heap-capped instance of (f), while one runs. */
+let cappedChild;
 
 const stop = async () => {
   await stopArtifact(child);
+  await stopArtifact(cappedChild);
   // A teardown failure must not destroy the run's evidence. `mongo.stop()`
   // rejecting here escaped before `writeJsonReport`, so the runner reported the
   // gate as failed AND as having written no report — losing the transcript of
@@ -440,26 +449,44 @@ try {
     const { MongoClient } = await import('mongodb');
     const client = new MongoClient(mongoUri);
     await client.connect();
+    // The address is confirmed in the database, which is the one step of the journey
+    // no HTTP client can take on its own.
+    const verifyEmailIn = (database) => async (email) => {
+      const result = await client
+        .db(database)
+        .collection('users')
+        .updateOne({ email }, { $set: { emailVerified: true } });
+      if (result.matchedCount !== 1) {
+        throw new Error(
+          `the registered account is not in the database (matched ${String(result.matchedCount)})`,
+        );
+      }
+    };
     try {
       const flow = await runVaultFlow({
         baseUrl,
         log: (message) => {
           note(message);
         },
-        verifyEmail: async (email) => {
-          const result = await client
-            .db('hvault')
-            .collection('users')
-            .updateOne({ email }, { $set: { emailVerified: true } });
-          if (result.matchedCount !== 1) {
-            throw new Error(
-              `the registered account is not in the database (matched ${String(result.matchedCount)})`,
-            );
-          }
-        },
+        verifyEmail: verifyEmailIn('hvault'),
       });
       record('vault-flow', true, `registered, signed in and round-tripped item ${flow.itemId}`, {
         steps: flow.steps,
+      });
+
+      // ---------------------------------------------------------------------
+      // 6. Bodies built to exhaust the heap (f)
+      // ---------------------------------------------------------------------
+      await runHostileBodyProbes({
+        workspace,
+        artifact,
+        mongoUri: mongo.getUri('hvault-hostile'),
+        origin: ORIGIN,
+        verifyEmail: verifyEmailIn('hvault-hostile'),
+        record,
+        onSpawn: (spawned) => {
+          cappedChild = spawned;
+        },
       });
     } finally {
       await client.close();
@@ -500,6 +527,6 @@ if (durationMs > BUDGET_MS) {
 }
 console.log(
   color.green(
-    `\n${symbol.pass} smoke: the built artifact boots in production mode, serves its shell, and completes a vault journey (${formatDuration(durationMs)})`,
+    `\n${symbol.pass} smoke: the built artifact boots in production mode, serves its shell, completes a vault journey and refuses hostile bodies (${formatDuration(durationMs)})`,
   ),
 );

@@ -364,6 +364,18 @@ const successResponse = (description: string): Record<string, unknown> =>
 const errorResponse = (description: string): Record<string, unknown> =>
   schemaResponse(description, 'ErrorResponse');
 
+/** One more cause of the 409 on the four routes of `middleware/accountBodyAdmission.ts`. */
+const ACCOUNT_BODY_BUSY =
+  ' It is also returned, with no `data` and before the body is read, to a request of more than 64 KB (or of no declared length) while this account already has three such saves, imports or purges in flight; repeat it when one of them has finished. A smaller request is never refused this way.';
+
+/** What those four routes answer to a body they will not read. */
+const ACCOUNT_BODY_REFUSALS = {
+  413: errorResponse(
+    'The body is larger than 2 MB. Every other route stops at 64 KB, except a restore and a key rotation (30 MB) and an uploaded document part.',
+  ),
+  415: errorResponse('The body is compressed (`Content-Encoding`) or is not UTF-8.'),
+};
+
 /**
  * The refusal every site that checks a two-factor code gives while the SECOND
  * factor is locked (ten wrong codes). Each of them has already verified the
@@ -3315,8 +3327,10 @@ export const swaggerSpec: JsonObject = {
           429: { $ref: '#/components/responses/RateLimited' },
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            'The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported, which is retried unchanged once it finishes; and how a create whose `idNonce` derives an id that is already stored is refused, which on a retry means the first delivery landed.',
+            'The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported, which is retried unchanged once it finishes; and how a create whose `idNonce` derives an id that is already stored is refused, which on a retry means the first delivery landed.' +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
         },
       },
     },
@@ -3481,8 +3495,10 @@ export const swaggerSpec: JsonObject = {
           400: { $ref: '#/components/responses/ValidationError' },
           401: { $ref: '#/components/responses/Unauthorized' },
           409: errorResponse(
-            "Nothing was deleted: the account's vault key changed since the entries were checked (check again), an interrupted vault key rotation is outstanding (finish it first: its key may open these entries), or a vault key rotation is running. No `data`.",
+            "Nothing was deleted: the account's vault key changed since the entries were checked (check again), an interrupted vault key rotation is outstanding (finish it first: its key may open these entries), or a vault key rotation is running. No `data`." +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3516,8 +3532,10 @@ export const swaggerSpec: JsonObject = {
           404: { $ref: '#/components/responses/NotFound' },
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            `The same status, carrying no \`data\`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes. ${ROW_CHANGED_CONFLICT}`,
+            `The same status, carrying no \`data\`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes. ${ROW_CHANGED_CONFLICT}` +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
         },
       },
       delete: {
@@ -4259,8 +4277,10 @@ export const swaggerSpec: JsonObject = {
           401: { $ref: '#/components/responses/Unauthorized' },
           409: staleVaultKeyConflict(
             'The same status, carrying no `data`, also reports a vault-key rotation in flight, another import for this account already running, an insert whose `idNonce` derives an id that is already stored (nothing is inserted), and an item an update targeted having been modified or removed mid-request. Under `skip` and `overwrite`, re-running the import is safe: the client re-resolves against the current vault and sends only what is left. Under `keep_both` nothing is ever matched, so a re-run inserts the rows that already landed a second time.' +
-              RESEAL_LOCK_BUSY,
+              RESEAL_LOCK_BUSY +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },

@@ -1,4 +1,3 @@
-import express from 'express';
 import type { RequestHandler } from 'express';
 import {
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS,
@@ -7,7 +6,9 @@ import {
 import { createModuleLogger } from '../utils/logger.js';
 import { createKeyedQuota, createSemaphore } from '../utils/partSemaphore.js';
 import type { KeyedQuota, Semaphore } from '../utils/partSemaphore.js';
+import { LARGE_JSON_LIMITS } from '../utils/jsonStructure.js';
 import { createSlotHolder } from './admission.js';
+import { createJsonBodyParser } from './jsonStructureGuard.js';
 
 const logger = createModuleLogger('large-body-admission');
 
@@ -19,7 +20,8 @@ const logger = createModuleLogger('large-body-admission');
  *      the router-level `authenticate` has already set and so needs nothing from
  *      the body;
  *   2. {@link holdLargeBodySlot}, this account's share and one process-wide slot;
- *   3. {@link parseLargeJsonBody}, which buffers and parses the body, followed
+ *   3. {@link parseLargeJsonBody}, which buffers the body, judges its structure
+ *      (`middleware/jsonStructureGuard.ts`) and parses it, followed
  *      IMMEDIATELY by `sanitizeRequestBody` (`middleware/sanitizeBody.ts`): the
  *      app-level sanitizer ran before this body existed and filtered only the query;
  *   4. validation, then the handler, wrapped by {@link holdingLargeBodySlot} so the
@@ -59,13 +61,14 @@ export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
 
 /**
  * Buffers and parses a large JSON body. ONE instance, mounted on both routes, so
- * the route table can find it by identity. Both paths are exempted from the global
- * 2 MB parser in `app.ts` (`CUSTOM_BODY_LIMIT_PATHS`), so the app-level sanitizer
+ * the route table can find it by identity. Both paths are exempted from the default
+ * parser in `app.ts` (`parsesItsOwnJson`), so the app-level sanitizer
  * filters only their query, which is why each route mounts `sanitizeRequestBody`
  * straight after this parser.
  */
-export const parseLargeJsonBody: RequestHandler = express.json({
-  limit: LARGE_JSON_BODY_LIMIT_BYTES,
+export const parseLargeJsonBody: RequestHandler = createJsonBodyParser({
+  limitBytes: LARGE_JSON_BODY_LIMIT_BYTES,
+  structure: LARGE_JSON_LIMITS,
 });
 
 /**

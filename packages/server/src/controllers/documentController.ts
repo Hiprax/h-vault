@@ -1075,7 +1075,7 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
   const body: unknown = req.body;
 
   // `express.raw` only parses `application/octet-stream`; for anything else it
-  // leaves whatever the global JSON parser produced, or nothing. A part is raw
+  // leaves whatever the default JSON parser produced, or nothing. A part is raw
   // bytes, and there is no second representation of one.
   //
   // `instanceof Buffer` rather than `Buffer.isBuffer`, and the difference is not

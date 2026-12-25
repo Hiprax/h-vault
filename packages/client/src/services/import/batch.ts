@@ -47,8 +47,8 @@ export interface ImportOperationBatch {
 /**
  * Default per-request byte budget for the structured `operations` payload.
  *
- * The real server-side bound is the GLOBAL 2 MB body parser (`/tools/import` is
- * not in `CUSTOM_BODY_LIMIT_PATHS`) plus the `MAX_IMPORT_ITEMS` count cap; the
+ * The real server-side bounds are the 2 MB body parser and the structure limits that
+ * route mounts, plus the `MAX_IMPORT_ITEMS` count cap; the
  * legacy `MAX_IMPORT_DATA_LENGTH` string cap no longer applies to a structured
  * body. Keeping the client well inside that ceiling is a convention, not an
  * enforcement, so the budget stays at 90% of the old 1 MiB figure — roughly half

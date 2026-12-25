@@ -7,7 +7,7 @@
  * `Buffer`, and `app.ts` mounts four things ahead of every router that have opinions
  * about `req.body`:
  *
- *   1. `express.json({ limit: '2mb' })`, whose limit would refuse this body if it
+ *   1. the default JSON parser (64 KB), whose limit would refuse this body if it
  *      ever claimed the request;
  *   2. `express.urlencoded`;
  *   3. `hppx` with `mergeStrategy: 'keepLast'`;
@@ -169,10 +169,10 @@ describe('an 8 MiB octet-stream body through the whole app', () => {
     ]);
   });
 
-  it('still applies the global 2 MB JSON limit to the same route when the body is JSON', async () => {
+  it('still applies the default JSON limit to the same route when the body is JSON', async () => {
     // The other half of the mounting decision. The route-level raw parser claims
     // only `application/octet-stream`; everything else on this path is still the
-    // application's own JSON parser at its 2 MB limit, so raising this one route's
+    // application's own JSON parser at its 64 KB limit, so raising this one route's
     // ceiling to 8 MiB did not open a hole for an 8 MiB JSON body anywhere.
     //
     // Aimed at a REAL staging row rather than an id that names nothing, so the
@@ -205,7 +205,7 @@ describe('an 8 MiB octet-stream body through the whole app', () => {
       .set('Cookie', pair.cookie)
       .set('x-csrf-token', pair.token)
       .type('application/json')
-      .send(JSON.stringify({ padding: 'x'.repeat(3 * 1024 * 1024) }));
+      .send(JSON.stringify({ padding: 'x'.repeat(64 * 1024) }));
 
     expect(res.status, JSON.stringify(res.body)).toBe(413);
 

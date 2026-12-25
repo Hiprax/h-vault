@@ -47,6 +47,8 @@ import {
 } from '../utils/jsonStream.js';
 import { sendDeadlineMs } from '../utils/heavyResponseBudget.js';
 import { hasCycle } from '../utils/folderGraph.js';
+import { LARGE_JSON_LIMITS, findJsonStructureProblem } from '../utils/jsonStructure.js';
+import type { JsonStructureProblem } from '../utils/jsonStructure.js';
 import {
   BACKUP_KEY_REFUSAL_TEXT,
   BackupKeyStateError,
@@ -1186,14 +1188,25 @@ function arrayLength(payload: unknown, key: 'items' | 'folders'): number {
   return Array.isArray(value) ? value.length : 0;
 }
 
+/** What each problem of the structure scan says about a backup file. */
+const BACKUP_FILE_REFUSALS: Readonly<Record<JsonStructureProblem, string>> = {
+  'too-deep': 'is nested too deeply',
+  'too-dense': 'holds too many values',
+  'numbered-field': 'uses a number as a field name',
+};
+
 /**
  * Parses the restore's `data` string and checks its skeleton against
  * `backupPayloadSchema`, returning the payload AS PARSED (the schema's loose output
  * is a copy and is discarded). Refusals are 400s.
  *
- * Three refusals, in this order: malformed JSON, more entries in total than
- * `MAX_IMPORT_ITEMS` (counted before any row is read), and a skeleton that does
- * not match.
+ * Four refusals, in this order: a file nested too deeply or holding too many values
+ * to parse safely, malformed JSON, more entries in total than `MAX_IMPORT_ITEMS`
+ * (counted before any row is read), and a skeleton that does not match.
+ *
+ * The first is a SECOND scan of the same request. The parser of the request body saw
+ * this file as one string, whose brackets count for nothing there
+ * (`utils/jsonStructure.ts`); here that string is parsed in its own right.
  *
  * Called BEFORE the rotation fence and the vault-key lock, never inside them. A
  * malformed or oversized file is the client's error whatever the account's state, so it is
@@ -1207,6 +1220,10 @@ function arrayLength(payload: unknown, key: 'items' | 'folders'): number {
  * is not answered with ten thousand sentences.
  */
 function parseBackupPayload(data: string): BackupPayload {
+  const problem = findJsonStructureProblem(data, LARGE_JSON_LIMITS);
+  if (problem !== null) {
+    throw httpErrors.badRequest(`Invalid backup data: it ${BACKUP_FILE_REFUSALS[problem]}`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);

@@ -497,7 +497,7 @@ export const ALLOWED_UPDATE_FIELDS = new Set([
  * TTL of the per-user import lock (`vault-import:<userId>`).
  *
  * Comfortably longer than one request's execution — a single batch is bounded
- * by the global 2 MB body parser and by `MAX_IMPORT_ITEMS` — yet short enough
+ * by the route's 2 MB body parser and by `MAX_IMPORT_ITEMS` — yet short enough
  * that a process that dies mid-import does not lock the user out of retrying
  * for long.
  */

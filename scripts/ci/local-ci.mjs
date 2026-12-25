@@ -592,9 +592,11 @@ const GATES = [
     // server, and `docker` builds the images without ever starting one — so a
     // defect in the emitted tree (a missing file, an import that only resolved
     // through the TypeScript path map, a production-only branch of the config
-    // schema) had no gate in front of it until this one. It costs ~5 s because
-    // it is deliberately one journey, not a suite: the exhaustive assertions
-    // live in `test-integration` and `e2e`.
+    // schema) had no gate in front of it until this one. It is deliberately one
+    // journey, not a suite (the exhaustive assertions live in
+    // `test-integration` and `e2e`), and then the hostile request bodies of
+    // `lib/hostile-bodies.mjs`, which only a process with production's heap can
+    // be judged by. The bodies are most of its ~30 s.
     title: 'Boot the built artifact in production mode and complete one vault journey',
     ci: 'new — no hosted job ever started the thing this repository emits',
     dependsOn: ['build'],

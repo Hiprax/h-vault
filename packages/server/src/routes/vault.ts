@@ -14,6 +14,11 @@ import {
   holdingLargeBodySlot,
   parseLargeJsonBody,
 } from '../middleware/largeBodyAdmission.js';
+import {
+  holdAccountBodySlot,
+  holdingAccountBodySlot,
+  parseAccountJsonBody,
+} from '../middleware/accountBodyAdmission.js';
 import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
 import {
   listVaultItemsSchema,
@@ -64,13 +69,27 @@ router.get('/items/:id', validateObjectId(), getItem);
 // Every item mutation writes an audit row that is kept for 365 days, so each one
 // carries `vaultItemWriteLimiter` (per user; see its docblock for why it is not
 // `generalAuthLimiter`: the client's bulk actions send one of these per row).
-router.post('/items', vaultItemWriteLimiter, validate(createVaultItemSchema, 'body'), createItem);
+//
+// One entry may be larger than the default parser accepts, so these two parse their own
+// body, after the limiter and an admission slot (`middleware/accountBodyAdmission.ts`).
+router.post(
+  '/items',
+  vaultItemWriteLimiter,
+  holdAccountBodySlot,
+  parseAccountJsonBody,
+  sanitizeRequestBody,
+  validate(createVaultItemSchema, 'body'),
+  holdingAccountBodySlot(createItem),
+);
 router.put(
   '/items/:id',
   vaultItemWriteLimiter,
+  holdAccountBodySlot,
+  parseAccountJsonBody,
+  sanitizeRequestBody,
   validateObjectId(),
   validate(updateVaultItemSchema, 'body'),
-  updateItem,
+  holdingAccountBodySlot(updateItem),
 );
 router.delete('/items/:id', vaultItemWriteLimiter, validateObjectId(), deleteItem);
 router.delete('/items/:id/permanent', vaultItemWriteLimiter, validateObjectId(), permanentDelete);
@@ -100,12 +119,15 @@ router.post(
 // Permanently delete the entries no key the account stores can open. A
 // re-authentication endpoint (the master password is in the body), so it carries
 // `passwordVerifyLimiter` and never a looser budget. Its body is at most ~1.1 MB at
-// the row caps, inside the global 2 MB parser.
+// the row caps, so it is parsed here, like the two item writes above.
 router.post(
   '/items/purge-unreadable',
   passwordVerifyLimiter,
+  holdAccountBodySlot,
+  parseAccountJsonBody,
+  sanitizeRequestBody,
   validate(purgeUnreadableSchema, 'body'),
-  purgeUnreadable,
+  holdingAccountBodySlot(purgeUnreadable),
 );
 
 // ── Trash ────────────────────────────────────────────────────────────

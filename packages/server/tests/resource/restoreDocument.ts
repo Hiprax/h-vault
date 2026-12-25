@@ -8,7 +8,7 @@
  * A backup whose inner `data` is comfortably inside the 25 MiB schema cap can
  * therefore produce a request body several megabytes larger — which is the whole
  * reason `routes/backup.ts` mounts a 30 MB parser on that one route instead of
- * letting the global 2 MB parser apply. Building a document out of a few enormous
+ * letting the default 64 KB parser apply. Building a document out of a few enormous
  * strings would have almost no quotes in it and would sail through a parser
  * limit that a REAL backup — thousands of small items, each with a full password
  * history — does not.

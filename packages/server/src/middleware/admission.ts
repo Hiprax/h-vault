@@ -4,9 +4,9 @@ import type { KeyedQuota, Semaphore } from '../utils/partSemaphore.js';
 
 /**
  * The mechanics of holding a slot in a process-wide memory budget from BEFORE a
- * body is read, shared by the two middlewares that do it: the part-upload slot
- * holder (`middleware/documentPartBody.ts`) and the large-body slot holder
- * (`middleware/largeBodyAdmission.ts`).
+ * body is read, shared by every middleware that does it: the part-upload slot holder
+ * (`middleware/documentPartBody.ts`), the 30 MB one (`middleware/largeBodyAdmission.ts`)
+ * and the 2 MB one (`middleware/accountBodyAdmission.ts`).
  *
  * They differ in what happens AROUND the slot, which is what the hooks carry: how a
  * request past its share is answered, what arms when a slot is granted, and when a
@@ -184,6 +184,11 @@ export interface SlotHolderSpec {
   readonly handlerName: string;
   /** The 500 a handler reached without a slot answers with. */
   readonly unadmittedMessage: string;
+  /**
+   * Whether a request needs no slot at all. Asked TWICE, by the holder and by the
+   * wrapper, so it must be a function of what cannot change in between: the headers.
+   */
+  readonly exempt?: (req: Request) => boolean;
 }
 
 /** A slot holder and the wrapper its route's handler must be mounted through, last. */
@@ -194,8 +199,8 @@ export interface SlotHolder {
 
 /**
  * Builds the holder/wrapper pair for a budget that answers a request past its share
- * with 409 and arms nothing when a slot is granted: the large-body routes and the
- * heavy responses. ONE copy of that pair, because two would be two places for the
+ * with 409 and arms nothing when a slot is granted: the routes with a JSON parser of
+ * their own and the heavy responses. ONE copy of that pair, because two would be two places for the
  * release rule to drift. The part-upload holder is not one of these: it answers 503
  * with `Retry-After` and arms a body deadline.
  *
@@ -206,6 +211,10 @@ export function createSlotHolder(spec: SlotHolderSpec): SlotHolder {
   const settled = createHandlerSettledRelease();
   return {
     hold(req, res, next) {
+      if (spec.exempt?.(req) === true) {
+        next();
+        return;
+      }
       admitWithinBudget(res, next, {
         semaphore: spec.semaphore,
         quota: spec.quota,
@@ -224,6 +233,10 @@ export function createSlotHolder(spec: SlotHolderSpec): SlotHolder {
     },
     holding(handler) {
       const wrapped: RequestHandler = async (req, res, next): Promise<void> => {
+        if (spec.exempt?.(req) === true) {
+          await handler(req, res, next);
+          return;
+        }
         await settled.run(handler, req, res, next, spec.unadmittedMessage);
       };
       Object.defineProperty(wrapped, 'name', { value: spec.handlerName });

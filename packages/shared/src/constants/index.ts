@@ -424,7 +424,7 @@ export const MAX_ADDRESS_DELIVERY_NOTES_LENGTH = 1_000;
 
 // Per-request byte budget the CLIENT batches an import against. It is a client
 // convention, not a server bound: the structured `operations` body is bounded
-// server-side by the global 2 MB body parser and by MAX_IMPORT_ITEMS.
+// server-side by the route's 2 MB body parser and by MAX_IMPORT_ITEMS.
 export const MAX_IMPORT_DATA_LENGTH = 1_048_576;
 // Client-side raw-import-file ceiling. Import parsing + encryption happen in the
 // browser, and the encrypted payload is split into batches each kept under
@@ -673,6 +673,19 @@ export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS = 2;
 // share must.
 export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER = 1;
 
+// Requests carrying between 64 KB and 2 MB, PER WORKER PROCESS, across all users: an
+// import batch, a large entry created or updated, a purge of unreadable entries. The
+// slot is taken after sign-in, before the body is read, and only by a request whose
+// body is over 64 KB (or declares no length), so an ordinary save never needs one.
+// A MEMORY budget like the ones above, and it was proven WITH them: twelve of the
+// densest bodies those routes parse, beside two of the densest 30 MB ones, fit in one
+// process under the 560 MB heap (`scripts/ci/lib/hostile-bodies.mjs`).
+export const MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS = 12;
+// ONE account's share: a request past it is refused with 409, not queued. Three, so
+// two tabs saving a large note beside a running import are all served. It must stay
+// strictly BELOW the budget, for the same reason the other shares must.
+export const MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER = 3;
+
 // Heavy RESPONSES the server builds concurrently, PER WORKER PROCESS, across all
 // users: a backup download, a backup mailed on demand, a vault export, and the
 // scheduled backup job (which takes the same slots). Each reads a whole vault of
@@ -680,7 +693,7 @@ export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER = 1;
 // against the app's `mem_limit: 1g`. Two is the floor for the same reason the
 // large-body budget's is: with the per-user share below at one, a budget of one
 // would let one account hold all of it. A request past the budget WAITS (its body,
-// if any, is at most the 2 MB global cap and already read); a request past the
+// if any, is at most the 64 KB default cap and already read); a request past the
 // share is refused with 409.
 export const MAX_IN_FLIGHT_HEAVY_RESPONSES = 2;
 // One account's share of the budget above. Strictly below it, so one account can

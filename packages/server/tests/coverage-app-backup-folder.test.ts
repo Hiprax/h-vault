@@ -152,10 +152,10 @@ describe('app.ts / backup / folder / migrations — uncovered behaviour', () => 
     mockSendEmail.mockResolvedValue({ success: true, message: 'sent' });
   });
 
-  // ── app.ts: CUSTOM_BODY_LIMIT_PATHS 30 MB override ────────────────────
+  // ── app.ts: the routes that parse their own body ──────────────────────
 
-  describe('body-size limits (app.ts CUSTOM_BODY_LIMIT_PATHS)', () => {
-    it('rejects a >2 MB body on an ordinary route with 413 and writes nothing', async () => {
+  describe('body-size limits (app.ts parsesItsOwnJson)', () => {
+    it('rejects a >2 MB entry with 413 and writes nothing', async () => {
       const res = await post(agent, '/api/v1/vault/items', user.accessToken, {
         ...sampleVaultItem({ encryptedData: 'a'.repeat(2_500_000) }),
       });
@@ -167,12 +167,12 @@ describe('app.ts / backup / folder / migrations — uncovered behaviour', () => 
     it.each([
       ['/api/v1/backup/restore'],
       // Express routes case-insensitively and with an optional trailing slash, so
-      // this spelling reaches the same handler; the global 2 MB parser must skip it
+      // this spelling reaches the same handler; the default parser must skip it
       // too, or it answers 413 before authentication and the route's own limiter.
       ['/api/v1/Backup/Restore/'],
     ])('accepts the same >2 MB body on %s and actually restores it', async (path) => {
-      // 7 × 400 KB ≈ 2.8 MB on the wire — comfortably over the global 2 MB
-      // parser limit and comfortably under the route-level 30 MB one. Each row
+      // 7 × 400 KB ≈ 2.8 MB on the wire — comfortably over the 2 MB of the
+      // other routes that parse their own body and comfortably under the route-level 30 MB one. Each row
       // is individually within MAX_ENCRYPTED_DATA_LENGTH (500 000).
       const items = Array.from({ length: 7 }, () => ({
         _id: new Types.ObjectId().toString(),

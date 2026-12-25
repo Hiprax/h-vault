@@ -4,7 +4,7 @@
  *
  * `POST /items/bulk-reencrypt` is the single largest thing a user can ask this
  * server to do. It carries every item's new ciphertext in one body — which is
- * why that route mounts its own 30 MB parser instead of the global 2 MB one —
+ * why that route mounts its own 30 MB parser instead of the default 64 KB one —
  * and it is the operation whose partial failure is unrecoverable: an item
  * written with the NEW key while the user's stored vault key is rolled back to
  * the OLD one is an item its owner can never decrypt again.

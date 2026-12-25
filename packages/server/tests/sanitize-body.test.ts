@@ -1,7 +1,7 @@
 /**
  * `sanitizeRequestBody`, the one Mongo-injection and prototype-pollution filter.
  *
- * It is mounted in two kinds of place: once at app level, behind the global 2 MB
+ * It is mounted in two kinds of place: once at app level, behind the default
  * parser, and again on each route that brings its own parser, immediately after
  * it. `security-headers.test.ts` proves both kinds of mount over the wire and
  * `route-table.test.ts` proves every route-level JSON parser is followed by it;

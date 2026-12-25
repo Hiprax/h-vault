@@ -59,6 +59,10 @@ import {
   parsePartUploadBody,
   requirePartContentLength,
 } from '../../src/middleware/documentPartBody.js';
+import {
+  holdAccountBodySlot,
+  parseAccountJsonBody,
+} from '../../src/middleware/accountBodyAdmission.js';
 import { holdLargeBodySlot, parseLargeJsonBody } from '../../src/middleware/largeBodyAdmission.js';
 import { holdHeavyResponseSlot } from '../../src/middleware/heavyResponseAdmission.js';
 import { sanitizeRequestBody } from '../../src/middleware/sanitizeBody.js';
@@ -161,6 +165,19 @@ const MIDDLEWARE_MOUNTS = ['/api/docs'] as const;
 const IDENTITY_MIDDLEWARE_MOUNTS: readonly { path: string; handle: unknown }[] = [
   { path: '/api/v1', handle: apiNoStore },
   { path: '/api/v1', handle: refuseCrossSiteRequests },
+];
+
+/**
+ * The chain of the four routes that parse a body of up to 2 MB themselves: limiter and
+ * slot BEFORE the parser, the sanitizer straight after it, the handler wrapped so the
+ * slot outlives an aborted response. Pinned over the wire by account-body-admission.test.ts.
+ */
+const accountBodyChain = (limiter: string): readonly string[] => [
+  limiter,
+  'holdAccountBodySlot',
+  'parseAccountJsonBody',
+  'sanitizeRequestBody',
+  'accountBodyHandler',
 ];
 
 /**
@@ -399,6 +416,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'required',
     limiters: ['vaultItemWriteLimiter'],
+    chain: accountBodyChain('vaultItemWriteLimiter'),
     owned: null,
     when: 'always',
     note: 'Takes an owned folderId in the BODY; covered by phase7-cross-user-edge-cases.test.ts.',
@@ -409,6 +427,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'required',
     limiters: ['vaultItemWriteLimiter'],
+    chain: accountBodyChain('vaultItemWriteLimiter'),
     owned: { param: 'id', resource: 'vaultItem' },
     when: 'always',
     note: 'Also takes an owned folderId in the BODY, which the matrix does not model; covered by cross-user-isolation.test.ts.',
@@ -485,6 +504,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'required',
     limiters: ['passwordVerifyLimiter'],
+    chain: accountBodyChain('passwordVerifyLimiter'),
     owned: null,
     when: 'always',
     note: "Takes owned ids in the BODY; another account's ids are skipped, covered by purge-unreadable.test.ts.",
@@ -727,6 +747,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     // `importLimiter`, deliberately NOT `heavyOpLimiter`: a migration is sent
     // as several batches and would exhaust the shared 10-per-user heavy-op budget.
     limiters: ['importLimiter'],
+    chain: accountBodyChain('importLimiter'),
     owned: null,
     when: 'always',
     note: "Takes owned update ids in the BODY; covered by cross-user-isolation.test.ts's import suite.",
@@ -1216,8 +1237,10 @@ const ADMISSION_NAMES = new Map<unknown, string>([
   [holdPartUploadSlot, 'holdPartUploadSlot'],
   [parsePartUploadBody, 'parsePartUploadBody'],
   [holdLargeBodySlot, 'holdLargeBodySlot'],
+  [holdAccountBodySlot, 'holdAccountBodySlot'],
   [holdHeavyResponseSlot, 'holdHeavyResponseSlot'],
   [parseLargeJsonBody, 'parseLargeJsonBody'],
+  [parseAccountJsonBody, 'parseAccountJsonBody'],
   [sanitizeRequestBody, BODY_SANITIZER],
 ]);
 
@@ -1225,12 +1248,14 @@ const ADMISSION_NAMES = new Map<unknown, string>([
 const NAMED_BODY_PARSERS: ReadonlySet<string> = new Set([
   'parsePartUploadBody',
   'parseLargeJsonBody',
+  'parseAccountJsonBody',
 ]);
 
 /** The slot holders named above: what must stand between the limiters and a parser. */
 export const SLOT_HOLDERS: ReadonlySet<string> = new Set([
   'holdPartUploadSlot',
   'holdLargeBodySlot',
+  'holdAccountBodySlot',
   'holdHeavyResponseSlot',
 ]);
 
@@ -1259,13 +1284,19 @@ const BODY_PARSER_FUNCTION_NAMES: ReadonlySet<string> = new Set([
  * `Buffer` as an object would replace the ciphertext with a map of its indices. An
  * unnamed `jsonParser`/`urlencodedParser` is covered by {@link isStructuredBodyParser}.
  */
-const STRUCTURED_BODY_PARSERS: ReadonlySet<string> = new Set(['parseLargeJsonBody']);
+const STRUCTURED_BODY_PARSERS: ReadonlySet<string> = new Set([
+  'parseLargeJsonBody',
+  'parseAccountJsonBody',
+]);
 
 /** The prefix an un-exported body parser is reported under. */
 export const UNNAMED_PARSER_PREFIX = 'unnamedBodyParser:';
 
 /** The name `holdingLargeBodySlot` gives the handler it wraps. */
 const LARGE_BODY_HANDLER = 'largeBodyHandler';
+
+/** The name `holdingAccountBodySlot` gives the handler it wraps. */
+const ACCOUNT_BODY_HANDLER = 'accountBodyHandler';
 
 /** The name `holdingHeavyResponseSlot` gives the handler it wraps. */
 const HEAVY_RESPONSE_HANDLER = 'heavyResponseHandler';
@@ -1283,6 +1314,7 @@ const PART_UPLOAD_HANDLER = 'partUploadHandler';
 export const SLOT_HANDLERS: ReadonlyMap<string, string> = new Map([
   ['holdPartUploadSlot', PART_UPLOAD_HANDLER],
   ['holdLargeBodySlot', LARGE_BODY_HANDLER],
+  ['holdAccountBodySlot', ACCOUNT_BODY_HANDLER],
   ['holdHeavyResponseSlot', HEAVY_RESPONSE_HANDLER],
 ]);
 

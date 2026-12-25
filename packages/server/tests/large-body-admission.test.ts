@@ -2,8 +2,8 @@
  * Admission to the two routes that accept a 30 MB body.
  *
  * `POST /backup/restore` and `POST /vault/items/bulk-reencrypt` are the only JSON
- * routes whose body may be fifteen times the global 2 MB limit, so they are the
- * only two where the ORDER of the middlewares in front of the parser decides how
+ * routes whose body may be fifteen times what any other may, so they are the two
+ * where the ORDER of the middlewares in front of the parser decides how
  * much memory a request can make the process spend before anything has judged it.
  *
  * ## The defect this file pins
@@ -32,10 +32,9 @@
  * module graph only, because outside production every limiter is a pass-through
  * and the order would be unobservable. The routers are mounted on a bare app
  * rather than through `app.ts`, because the production app refuses to boot without
- * a client build; what that removes is CSRF and the global parsers, none of which
+ * a client build; what that removes is CSRF and the default parsers, none of which
  * sit between `authenticate` and these two chains.
  */
-import net from 'node:net';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -72,6 +71,7 @@ import {
   largeBodyUserQuota,
 } from '../src/middleware/largeBodyAdmission.js';
 import { authHeader, createTestUser, type TestUser } from './helpers.js';
+import { heldRequest, type HeldRequest } from './support/heldRequest.js';
 
 /** `passwordVerifyLimiter`'s budget per window. Read back from the counter it writes, below. */
 const PASSWORD_VERIFY_LIMIT = PASSWORD_VERIFY_RATE_LIMIT_MAX;
@@ -82,13 +82,6 @@ const PASSWORD_VERIFY_LIMIT = PASSWORD_VERIFY_RATE_LIMIT_MAX;
  * from the header with 413 (which would answer the request and hide the defect).
  */
 const DECLARED_BODY_BYTES = 20 * 1024 * 1024;
-
-/**
- * How long a refusal may take to arrive. Generous: in the fixed order it arrives in
- * milliseconds, and the bound only matters when the order is wrong, where the
- * request is never answered at all and this is how long the case waits to say so.
- */
-const ANSWER_DEADLINE_MS = 5_000;
 
 /** The two large-body routes, as mounted in `app.ts`. */
 const LARGE_BODY_ROUTES = [
@@ -107,57 +100,6 @@ function largeBodyApp(): express.Express {
   local.use('/api/v1/vault', vaultRoutes);
   local.use(createErrorMiddleware({ exposeServerErrors: false }));
   return local;
-}
-
-interface HeldRequest {
-  /** The status line, or `null` when nothing was answered before the deadline. */
-  readonly answered: Promise<string | null>;
-  /** Everything the server sent, once it has sent it. */
-  readonly received: () => string;
-  /** Tears the socket down from the client's side. */
-  readonly abandon: () => void;
-}
-
-/**
- * Writes a complete request head that declares `declaredBytes` of JSON, sends
- * `firstBytes` of it, and then sends nothing ever again.
- */
-function heldRequest(
-  port: number,
-  path: string,
-  headers: Record<string, string>,
-  declaredBytes: number,
-  firstBytes: string,
-): HeldRequest {
-  const socket = net.connect(port, '127.0.0.1');
-  let received = '';
-
-  const answered = new Promise<string | null>((resolve) => {
-    const timer = setTimeout(() => resolve(null), ANSWER_DEADLINE_MS);
-    socket.on('connect', () => {
-      const head = Object.entries({
-        Host: `127.0.0.1:${String(port)}`,
-        'Content-Type': 'application/json',
-        'Content-Length': String(declaredBytes),
-        ...headers,
-      })
-        .map(([name, value]) => `${name}: ${value}\r\n`)
-        .join('');
-      socket.write(`POST ${path} HTTP/1.1\r\n${head}\r\n`);
-      socket.write(firstBytes);
-    });
-    socket.on('data', (chunk: Buffer) => {
-      received += chunk.toString('latin1');
-      if (received.includes('\r\n\r\n')) {
-        clearTimeout(timer);
-        resolve(received.split('\r\n')[0] ?? null);
-      }
-    });
-    // A reset is not an answer; the deadline above decides what it was.
-    socket.on('error', () => undefined);
-  });
-
-  return { answered, received: () => received, abandon: () => socket.destroy() };
 }
 
 /** The `passwordVerifyLimiter` counter document for `user`, as the store wrote it. */

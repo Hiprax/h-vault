@@ -500,6 +500,22 @@ security posture, not a disclaimer.
   given back only when the operation has **finished**, not when the connection closes: the
   server keeps working on a request whose client has gone away, and releasing its slot at
   that point would let one account keep many of them in memory at once by disconnecting.
+- **Anyone exhausting the server's memory with requests.** What a JSON body costs once it
+  is read depends on how many values it holds more than on its length, and the parser runs
+  before sign-in. So the server decompresses no request body, reads JSON only as UTF-8, and
+  counts its nesting, objects, arrays and commas **before** parsing it, refusing a body past the
+  limits of its route; the backup file inside a restore is counted the same way. A field named
+  by a number, which can cost far more memory than its length, is refused in JSON, forms and
+  queries. From a sender who is not signed in, the server parses no body of more than **64 KB**.
+  Restores, key rotations and document parts are larger and have slots of their own (above).
+  Creating or updating an entry, an import, and deleting unreadable entries may take up to 2 MB:
+  they are read only after sign-in and the rate limit, and above 64 KB only in one of **twelve**
+  slots per process, at most **three** per account. The largest body of every kind a full
+  account produces is tested to fit. What this leaves: four accounts together that send large
+  bodies slowly can hold all twelve slots until the receive deadline
+  (`HTTP_REQUEST_TIMEOUT_MS`), which delays other accounts' large saves and imports; requests
+  of up to 64 KB are not affected. And it bounds what each request costs, not how many arrive:
+  that remains the reverse proxy's job.
 
 ### What it cannot protect against
 

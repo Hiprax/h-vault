@@ -1338,7 +1338,7 @@ describe('Tools routes', () => {
       // Build MAX_IMPORT_ITEMS + 1 rows that are otherwise VALID, so the ONLY
       // guard that can reject them is the combined count bound — a malformed row
       // would 400 regardless of whether that bound exists. Each row is kept as
-      // small as the schema allows so the body still clears the global 2 MB JSON
+      // small as the schema allows so the body still clears the route's own 2 MB JSON
       // parser and reaches Zod.
       const minimalRow = {
         itemType: 'login',

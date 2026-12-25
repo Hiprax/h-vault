@@ -153,7 +153,7 @@ router.put(
 // and abort are the three requests of ONE transfer and belong to one budget; the
 // part route is the volume one and has its own, derived from the operator's size
 // cap. The body is JSON again here — the sealed metadata blob and the wrapped
-// document key — so the global parser handles it and no route-level parser is
+// document key — so the default parser handles it and no route-level parser is
 // mounted, unlike the octet-stream route above.
 router.post(
   '/uploads/:id/complete',

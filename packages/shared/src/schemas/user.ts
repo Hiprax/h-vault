@@ -578,8 +578,8 @@ export const importSchema = z
     vaultKeyVersion: optionalVaultKeyVersionSchema,
   })
   // The combined item count must be in range. There is no byte cap on the
-  // structured shape: the real server-side byte bound is the global 2 MB body
-  // parser (`/tools/import` is not in `CUSTOM_BODY_LIMIT_PATHS`) plus this count
+  // structured shape: the real server-side byte bound is the 2 MB body parser
+  // the route mounts (server `middleware/accountBodyAdmission.ts`) plus this count
   // cap — the client's size-based batching is a convention on top (PLAN.md §1.7).
   .refine(
     (val) => {

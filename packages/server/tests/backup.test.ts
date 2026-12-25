@@ -2240,12 +2240,12 @@ describe('Backup routes', () => {
       expect(res.body.data.itemsRestored).toBe(3);
     });
 
-    it('should accept restore data larger than 2MB (exceeding global body parser limit)', async () => {
+    it('should accept restore data larger than 2 MB (past the limit of the item routes)', async () => {
       const { csrfToken, csrfCookie } = await getCsrf(agent);
 
       // Create items with large encryptedData to push total payload over 2MB
-      // (the global body parser limit). This verifies the route-level 30MB parser
-      // handles the request instead of the global 2MB parser rejecting it with 413.
+      // (the most the item and import routes read). This verifies the route-level 30 MB
+      // parser handles the request instead of a smaller one rejecting it with 413.
       const items = [];
       for (let i = 0; i < 6; i++) {
         items.push({

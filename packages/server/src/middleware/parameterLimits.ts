@@ -60,3 +60,32 @@ export function refuseParameterLimitErrors(middleware: RequestHandler): RequestH
     void middleware(req, res, forward);
   };
 }
+
+export const NUMBERED_PARAMETER_MESSAGE = 'Request parameters use a number as a field name';
+
+/** `name` cut into fields exactly as `hppx` cuts it: `]` is dropped, `[` and `.` separate. */
+const hasNumberedField = (name: string): boolean =>
+  name
+    .replaceAll(']', '')
+    .split(/[.[]/)
+    .some((field) => /^\d+$/.test(field));
+
+/**
+ * Refuses a query or a form in which a field is named by a number (`a[1023]=`, `a.0=`),
+ * BEFORE `hppx` expands the names into objects. The engine reserves room for every
+ * smaller number, 12 KB for that one name, so 10 KB of them cost 23 MB, before sign-in.
+ * A JSON body gets the same refusal from the scan (`utils/jsonStructure.ts`); the names
+ * at its top are judged here as well, which refuses nothing any route reads.
+ *
+ * The app sends no such name: a list is a repeated parameter.
+ */
+export function refuseNumberedNames(req: Request, _res: Response, next: NextFunction): void {
+  for (const source of [req.query, req.body] as unknown[]) {
+    if (source === null || typeof source !== 'object' || Array.isArray(source)) continue;
+    if (Object.keys(source).some(hasNumberedField)) {
+      next(httpErrors.badRequest(NUMBERED_PARAMETER_MESSAGE));
+      return;
+    }
+  }
+  next();
+}

@@ -2677,10 +2677,10 @@ describe('Vault API', () => {
 
     // ── Body-size limit (route-level 30 MB override) ──────────────────
 
-    it('accepts a rotation payload larger than the global 2 MB body limit (no 413)', async () => {
+    it('accepts a rotation payload larger than the 2 MB an entry may be (no 413)', async () => {
       // Create a handful of real items to rotate. The rotation payload below
       // re-encrypts them with large (but schema-legal) ciphertext so the
-      // serialized request exceeds the global 2 MB JSON parser limit. Before the
+      // serialized request exceeds the 2 MB limit of the other vault writes. Before the
       // route-level 30 MB parser was added (mirroring POST /backup/restore),
       // this request was rejected with HTTP 413 before validation/auth ran.
       const itemIds: string[] = [];
@@ -2689,7 +2689,7 @@ describe('Vault API', () => {
         itemIds.push(id);
       }
 
-      // ~480 KB per item × 5 ≈ 2.4 MB — comfortably over the 2 MB global limit,
+      // ~480 KB per item × 5 ≈ 2.4 MB — comfortably over that 2 MB limit,
       // well under the 30 MB route limit and the 500 KB per-field schema cap.
       const largeData = 'a'.repeat(480_000);
 
@@ -2735,7 +2735,7 @@ describe('Vault API', () => {
       // are unbounded for transport purposes, but a real re-encrypted entry is a
       // few hundred bytes of AES-256-GCM base64 ciphertext. A full vault at the
       // schema's item/folder ceilings, sized like real ciphertext, serializes to
-      // several MB — well over the global 2 MB parser limit and under the 30 MB
+      // several MB — well over the 2 MB of the other vault writes and under the 30 MB
       // route override (mirroring POST /backup/restore).
       //
       // This test EXERCISES the route: it sends that large payload and asserts
@@ -2774,7 +2774,7 @@ describe('Vault API', () => {
         newVaultKeyTag: 't'.repeat(24),
       };
 
-      // Sanity: the payload is genuinely larger than the old 2 MB global limit
+      // Sanity: the payload is genuinely larger than the 2 MB of the other vault writes
       // (so it would 413 without the route override) and under the 30 MB route
       // limit (so it must be accepted).
       const serializedBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
