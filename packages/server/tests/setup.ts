@@ -85,13 +85,13 @@ beforeEach((ctx) => {
 });
 
 /**
- * SERVER-121912 — let mongod actually start on Linux kernels >= 6.19 (Ubuntu 26.04).
+ * SERVER-121912 — let mongod actually start on Linux kernels 6.19.0 to 7.0.13.
  *
  * MongoDB 8.0 moved TCMalloc to per-CPU caches, and that TCMalloc drives them with
- * restartable sequences in a way that violates the rseq ABI as it changed in that
- * kernel: mongod's startup check aborts. It applies to the production stack
+ * restartable sequences in a way that violates the rseq ABI as it changed in kernel
+ * 6.19 (resolved in 7.0.14): mongod's startup check aborts. It applies to the production stack
  * (docker-compose.yml pins mongo:8.0) AND here — `mongodb-memory-server` downloads
- * and spawns a REAL mongod, defaulting to the 8.x line — so on a modern host both
+ * and spawns a REAL mongod, defaulting to the 8.x line — so on such a host both
  * `npm test` and `npm run test:e2e`, which the project's pre-completion checklist
  * mandates, would die at mongod launch for a reason that looks nothing like the
  * change under test.

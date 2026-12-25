@@ -1,10 +1,10 @@
 /**
- * SERVER-121912 — make mongod start on Linux kernels >= 6.19 (Ubuntu 26.04 and newer).
+ * SERVER-121912 — make mongod start on Linux kernels 6.19.0 to 7.0.13.
  *
  * The typed façade the TypeScript harnesses use. The merge itself lives ONCE, in
- * `scripts/ci/lib/mongo-rseq.mjs`, because a third launch site — `scripts/ci/smoke-gate.mjs`
- * — is plain JavaScript with no build step in front of it and cannot import a `.ts`
- * module. Read that file for the whole story: why the tunable is load-bearing on the
+ * `scripts/ci/lib/mongo-rseq.mjs`, because two launch sites — `scripts/ci/smoke-gate.mjs`
+ * and `scripts/ci/sandbox-gate.mjs` — are plain JavaScript with no build step in front of
+ * them and cannot import a `.ts` module. Read that file for the whole story: why the tunable is load-bearing on the
  * 8.x line, why it has to be a merge rather than `??=`, and why an explicit
  * `glibc.pthread.rseq=0` already in the environment is left alone.
  *
@@ -13,16 +13,16 @@
  * and a dozen suites already import `scripts/ci/lib/*.mjs` so TypeScript infers their
  * types from the real sources instead of from a `.d.mts` sidecar free to drift.
  *
- * There are five launch sites in total. Two are the compose files, which set
- * `GLIBC_TUNABLES` in the container's environment. Three are Node programs that spawn
+ * There are six launch sites in total. Two are the compose files, which set
+ * `GLIBC_TUNABLES` in the container's environment. Four are Node programs that spawn
  * a REAL mongod through `mongodb-memory-server` (it downloads the binary, defaulting
  * to the 8.x line): `tests/mongoHarness.ts`, which constructs every standalone and
- * replica set the server suite uses; `e2e/start-server.ts`; and the smoke gate. Miss
+ * replica set the server suite uses; `e2e/start-server.ts`; and the smoke and sandbox gates. Miss
  * one and `npm test` / `npm run test:e2e` / `npm run test:smoke`, all three mandated
- * by the project's pre-completion checklist, die at mongod launch on a modern host for
+ * by the project's pre-completion checklist, die at mongod launch on such a host for
  * a reason that looks nothing like the change under test.
  * `tests/docker-hardening.test.ts` ENUMERATES those sites rather than listing them,
- * so a sixth cannot be added without the tunable.
+ * so a seventh cannot be added without the tunable.
  */
 
 import {

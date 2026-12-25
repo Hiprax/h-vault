@@ -25,7 +25,7 @@ services:
     # The very image production builds on (docker/mongo.Dockerfile), digest and all,
     # so a behaviour difference between the two can never be a MongoDB version
     # difference. No auth and no replica set here, though — see the header.
-    image: mongo:8.0@sha256:6657bf2413fefc5be649390318f5b4cd7328e982722f8ce2ac6dfa6f0a42cb03
+    image: mongo:8.0@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c
     container_name: hvault-db-dev
     restart: unless-stopped
     ports:
@@ -33,8 +33,8 @@ services:
       - '127.0.0.1:27017:27017'
     environment:
       MONGO_INITDB_DATABASE: hvault
-      # LOAD-BEARING on the 8.x line: without it mongod aborts at startup on any
-      # Linux 6.19+ kernel (Ubuntu 26.04) — SERVER-121912, still unpatched — and
+      # LOAD-BEARING on the 8.x line: without it mongod refuses to start on Linux
+      # kernels 6.19.0 to 7.0.13 (SERVER-121912, resolved in kernel 7.0.14), and
       # `restart: unless-stopped` turns that into a silent crash loop. Never set it
       # to 0; that is the value that breaks. See docker-compose.yml for the detail.
       GLIBC_TUNABLES: glibc.pthread.rseq=1

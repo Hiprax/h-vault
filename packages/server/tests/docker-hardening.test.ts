@@ -993,23 +993,25 @@ describe('Docker deployment', () => {
       expect(db?.image).toMatch(/^hvault-db:8\.0-/);
     });
 
-    it('carries the rseq tunable MongoDB 8.x needs on Linux 6.19+ (Ubuntu 26.04)', () => {
+    it('carries the rseq tunable MongoDB 8.x needs on Linux 6.19.0 to 7.0.13', () => {
       // SERVER-121912, and on the 8.0 image above this is LOAD-BEARING, not
       // insurance. MongoDB 8.0 moved TCMalloc to per-CPU caches, and that TCMalloc
       // drives them with restartable sequences in a way that violates the rseq ABI
       // as it changed in kernel 6.19: mongod's startup self-check aborts, and
       // `restart: unless-stopped` turns that into an endless crash loop with no hint
-      // of the cause. Still unpatched upstream.
+      // of the cause. It was resolved in kernel 7.0.14, not in mongod: 8.0.40 still
+      // refuses to start on 6.19.0 to 7.0.13, and the host's kernel is not ours to
+      // choose.
       //
-      // 0 is mongod's own default and exactly the value that breaks, so it must be 1.
+      // 0 is the image's own default and exactly the value that breaks, so it must be 1.
       expect(db?.environment?.['GLIBC_TUNABLES']).toBe('glibc.pthread.rseq=1');
     });
 
     it('sets that tunable at EVERY mongod launch site in the repo, enumerated not listed', () => {
       // `npm test`, the E2E harness and the smoke gate all spawn a REAL mongod
       // (mongodb-memory-server downloads the binary), so a developer or CI box on
-      // Ubuntu 26.04 hits the same abort — a compose-only fix leaves the test suite
-      // unrunnable on a modern kernel, which is exactly the kind of half-fix that
+      // an affected kernel hits the same abort — a compose-only fix leaves the test suite
+      // unrunnable there, which is exactly the kind of half-fix that
       // gets rediscovered a year later.
       //
       // This test used to be a LIST: two Node harnesses by name, and it was named
@@ -1018,7 +1020,7 @@ describe('Docker deployment', () => {
       // gate's tunable call outright and watching this test pass. So both halves
       // below DISCOVER their launch sites and then check each one; the literal names
       // that remain are a FLOOR — they exist so a discovery pattern that stops
-      // matching is a red test rather than a vacuous green one — and a fourth site
+      // matching is a red test rather than a vacuous green one — and a further site
       // is checked when it appears, with no edit here.
       //
       // "When it appears" is a claim about the discovery patterns, so read what
@@ -1107,7 +1109,7 @@ describe('Docker deployment', () => {
           containerSites.push(site);
           // The literals, not the shared constant: a test that imports the value it
           // is checking agrees with the code by construction and would accept a
-          // wrong-but-consistent change. 0 is mongod's own default and exactly the
+          // wrong-but-consistent change. 0 is the image's own default and exactly the
           // value that breaks, so it must be 1.
           const tunables = service.environment?.['GLIBC_TUNABLES'] ?? '';
           if (
@@ -1120,8 +1122,8 @@ describe('Docker deployment', () => {
       }
       expect(
         misconfigured,
-        'these compose services start a mongod that will abort at startup on any ' +
-          'Linux 6.19+ kernel, and `restart: unless-stopped` turns that into a silent ' +
+        'these compose services start a mongod that will abort at startup on ' +
+          'Linux kernels 6.19.0 to 7.0.13, and `restart: unless-stopped` turns that into a silent ' +
           'crash loop',
       ).toEqual([]);
       expect(containerSites).toEqual(
@@ -1133,8 +1135,8 @@ describe('Docker deployment', () => {
 
       // ── 2. Node launch sites ───────────────────────────────────────────────
       // Every file in the repository that constructs an in-memory mongod. There are
-      // three, in three different tiers, reached by three different runners, and the
-      // point of discovering them is that a fourth cannot be added quietly.
+      // four, reached by four different runners, and the point of discovering them is
+      // that a fifth cannot be added quietly.
       const SKIP_DIRS = new Set([
         '.git',
         '.cache',
@@ -1173,7 +1175,7 @@ describe('Docker deployment', () => {
        *
        * Matching the class name beside its `create` call was the first draft, and
        * it is one `as` away from useless: an aliased import followed by
-       * `Mem.create(…)` contains neither literal, so a fourth launch site could
+       * `Mem.create(…)` contains neither literal, so another launch site could
        * have been added with the tunable missing and this test would not even
        * have listed it. A VALUE import of the package cannot be hidden that way —
        * the specifier is a string and the module is the only way to reach the
@@ -1218,7 +1220,7 @@ describe('Docker deployment', () => {
         unprotected,
         'these files spawn a mongod without applying the rseq tunable from the shared ' +
           'merge (scripts/ci/lib/mongo-rseq.mjs) at module scope — mongod will abort at ' +
-          'startup on any Linux 6.19+ kernel',
+          'startup on Linux kernels 6.19.0 to 7.0.13',
       ).toEqual([]);
 
       // The floor. `mongoHarness.ts` is the one that matters most: it constructs
@@ -1228,6 +1230,7 @@ describe('Docker deployment', () => {
         expect.arrayContaining([
           'e2e/start-server.ts',
           'packages/server/tests/mongoHarness.ts',
+          'scripts/ci/sandbox-gate.mjs',
           'scripts/ci/smoke-gate.mjs',
         ]),
       );
@@ -1800,7 +1803,7 @@ describe('Docker deployment', () => {
     }
 
     it('pins every image a Dockerfile builds FROM by digest as well as by tag', () => {
-      // A tag is a mutable pointer: the publisher can move `node:24-alpine3.23` or
+      // A tag is a mutable pointer: the publisher can move `node:24-alpine3.25` or
       // `mongo:8.0` onto different bytes at any time and nothing in a build would
       // notice. The digest is what pins the bytes; the tag is kept for the human.
       // Digests are read from the registry, never invented, and moving one is a
@@ -1821,12 +1824,12 @@ describe('Docker deployment', () => {
       expect(unpinned).toEqual([]);
     });
 
-    it('builds the web stage on the maintained nginx/nginx-unprivileged at the 2026-11-18 floor', () => {
+    it('builds the web stage on the maintained nginx/nginx-unprivileged at the 2026-12-09 floor', () => {
       // The image's publisher moved it from nginxinc/nginx-unprivileged to nginx/nginx-unprivileged
       // on 2026-10-20 (upstream PR #428); the old repository stopped at 1.30.6 / 1.31.7 and
-      // receives no further fixes. nginx.org's security release of 2026-11-18 (1.30.7 stable,
-      // 1.31.9 mainline) fixed CVE-2026-113425, -118899, -121810, -123007, -123633 and -123634
-      // among others, so a pin below it ships them.
+      // receives no further fixes. nginx.org's security release of 2026-12-09 (1.30.9 stable,
+      // 1.31.11 mainline) fixed CVE-2026-137663 (request body handling) and CVE-2026-141128
+      // (TLS 1.3 keepalive) among others, so a pin below it ships them.
       const dockerfile = dockerfiles.find(({ name }) => name === 'Dockerfile')?.text ?? '';
       const web =
         /^FROM (\S+?):(\d+)\.(\d+)\.(\d+)-alpine\d+\.\d+@sha256:[0-9a-f]{64} AS web$/m.exec(
@@ -1836,24 +1839,28 @@ describe('Docker deployment', () => {
       expect(web?.[1]).toBe('nginx/nginx-unprivileged');
       expect(dockerfile).not.toMatch(/^FROM nginxinc\//m);
       const belowFloor = (v: number[]): boolean => {
-        const floor = v[1]! % 2 === 0 ? [1, 30, 7] : [1, 31, 9];
+        const floor = v[1]! % 2 === 0 ? [1, 30, 9] : [1, 31, 11];
         for (let i = 0; i < 3; i += 1) {
           if (v[i] !== floor[i]) return v[i]! < floor[i]!;
         }
         return false;
       };
-      expect(belowFloor([Number(web?.[2]), Number(web?.[3]), Number(web?.[4])])).toBe(false);
+      const pinned = [Number(web?.[2]), Number(web?.[3]), Number(web?.[4])];
+      expect(belowFloor(pinned), `nginx ${pinned.join('.')} is below the security floor`).toBe(
+        false,
+      );
       for (const v of [
-        [1, 30, 5],
-        [1, 30, 6],
-        [1, 31, 8],
+        [1, 30, 7],
+        [1, 30, 8],
+        [1, 31, 9],
+        [1, 31, 10],
         [1, 29, 9],
       ])
         expect(belowFloor(v)).toBe(true);
       for (const v of [
-        [1, 30, 7],
-        [1, 31, 9],
-        [1, 30, 8],
+        [1, 30, 9],
+        [1, 30, 10],
+        [1, 31, 11],
         [1, 32, 0],
       ])
         expect(belowFloor(v)).toBe(false);
@@ -1888,6 +1895,28 @@ describe('Docker deployment', () => {
         .map((service) => service.image ?? '')
         .filter((image) => image.startsWith('mongo:'));
       expect(devImages).toEqual([productionBase]);
+    });
+
+    it('names no superseded MongoDB build at either of the two sites', () => {
+      // The `8.0` tag carries no patch number, so a floor cannot be read from the
+      // reference: the digest is the only thing that says which build it is. The one
+      // listed here is 8.0.34, which predates the fixes for CVE-2026-147583,
+      // CVE-2026-147581, CVE-2026-120828 and CVE-2026-118383, four faults that need
+      // no credentials. The first public release with all four is 8.0.40 (MongoDB's
+      // 8.0 release notes). Whoever moves the pin adds the digest it leaves behind,
+      // so a revert cannot bring a retired build back unnoticed.
+      const SUPERSEDED = [
+        'sha256:6657bf2413fefc5be649390318f5b4cd7328e982722f8ce2ac6dfa6f0a42cb03',
+      ];
+      const devComposeText = readFileSync(path.join(repoRoot, 'docker-compose.dev.yml'), 'utf-8');
+      const sites = [
+        ...`${mongoDockerfile}\n${devComposeText}`.matchAll(
+          /^\s*(?:FROM|image:)\s+mongo:8\.0@(sha256:[0-9a-f]{64})\s*$/gm,
+        ),
+      ].map((match) => match[1]!);
+      expect(sites).toHaveLength(2);
+      expect(new Set(sites).size, 'the two sites name different builds').toBe(1);
+      expect(sites.filter((digest) => SUPERSEDED.includes(digest))).toEqual([]);
     });
   });
 
@@ -2136,7 +2165,7 @@ describe('Docker deployment', () => {
       // `USER node` and `USER 1000:1000` select the SAME account — the base
       // image's /etc/passwd carries `node:x:1000:1000`, and a numeric USER is
       // resolved through it, so even $HOME is unchanged (measured on
-      // node:24-alpine3.23). The reason to insist on the number is that the other
+      // node:24-alpine3.25). The reason to insist on the number is that the other
       // half of this contract is already written as one: every tmpfs these two
       // services mount is pinned to `uid=1000,gid=1000`, and a tmpfs whose owner
       // disagrees with the process is the silent-restart bug the compose tests
@@ -2401,19 +2430,39 @@ describe('Docker deployment', () => {
       expect(afterRemoval).not.toMatch(/\btsc\b/);
     });
 
-    it('pins the node base image to an explicit Alpine minor, not the floating tag', () => {
-      // The floating `node:24-alpine` tag rolled onto Alpine 3.24, whose musl
-      // userspace SIGSEGVs npm at process launch under the WSL2 kernel used for
-      // local image builds (`npm ci` exits 139 — the image cannot be built there).
-      // The 3.23 variant carries the identical Node runtime and is unaffected, so
-      // the base is pinned to it. Reverting to the floating tag reopens the crash,
-      // and does so invisibly (it builds fine on hosts unaffected by the 3.24
-      // regression), so pin it structurally.
+    it('pins the node base image to an explicit Alpine minor that still gets Node releases', () => {
+      // Two rules in one reference. The Alpine minor is spelled out, because the
+      // floating `node:24-alpine` changes distribution whenever its publisher moves
+      // it. And the minor has a floor: the publisher dropped the 3.23 variant while
+      // it still held Node 24.23.0, so no digest of that tag can ever carry the
+      // security fixes of 24.24.0, however often the pin is refreshed. The tag says
+      // nothing about Node's own patch number; CONTRIBUTING's section on refreshing
+      // the pins says how to read it from the image.
       const baseLine = /^FROM (node:24-alpine[^\s]*) AS base$/m.exec(dockerfile);
       expect(baseLine).not.toBeNull();
-      // An explicit Alpine minor suffix (e.g. `node:24-alpine3.23`), never the bare
-      // floating `node:24-alpine`, followed by the digest that pins its bytes (I-05).
-      expect(baseLine?.[1]).toMatch(/^node:24-alpine\d+\.\d+@sha256:[0-9a-f]{64}$/);
+      const reference = /^node:24-alpine(\d+)\.(\d+)@sha256:[0-9a-f]{64}$/.exec(
+        baseLine?.[1] ?? '',
+      );
+      expect(reference, 'the base is not `node:24-alpineX.Y@sha256:<digest>`').not.toBeNull();
+      // Compared as numbers: as text, 3.9 would pass a floor of 3.24.
+      const belowFloor = (major: number, minor: number): boolean =>
+        major < 3 || (major === 3 && minor < 24);
+      expect(
+        belowFloor(Number(reference?.[1]), Number(reference?.[2])),
+        `Alpine ${String(reference?.[1])}.${String(reference?.[2])} no longer gets Node releases`,
+      ).toBe(false);
+      for (const [major, minor] of [
+        [3, 9],
+        [3, 23],
+        [2, 99],
+      ] as const)
+        expect(belowFloor(major, minor)).toBe(true);
+      for (const [major, minor] of [
+        [3, 24],
+        [3, 25],
+        [4, 0],
+      ] as const)
+        expect(belowFloor(major, minor)).toBe(false);
     });
 
     it('removes npm from the app runtime, which executes node directly', () => {

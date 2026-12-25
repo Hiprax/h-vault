@@ -19,8 +19,8 @@
     // `e2e/start-server.ts` reaches `packages/server/tests/mongoKernelCompat.ts`,
     // which reaches the repo-root `scripts/ci/lib/mongo-rseq.mjs` — the ONE
     // implementation of the mongod rseq merge, kept in plain JavaScript because
-    // `scripts/ci/smoke-gate.mjs` is a third launch site with no build step in front
-    // of it and cannot import a `.ts` module. Same reason and same shape as
+    // `scripts/ci/smoke-gate.mjs` and `scripts/ci/sandbox-gate.mjs` are launch sites with
+    // no build step in front of them and cannot import a `.ts` module. Same reason and same shape as
     // `packages/server/tsconfig.test.json` and `packages/client/tsconfig.test.json`,
     // which already carry this for the pipeline helpers: letting TS INFER the types
     // from the real source beats a hand-written `.d.mts` sidecar free to drift from

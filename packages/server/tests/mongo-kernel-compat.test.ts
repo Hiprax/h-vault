@@ -1,10 +1,10 @@
 /**
  * SERVER-121912 regression guard.
  *
- * The production stack pins mongo:8.0 and three Node programs spawn a real mongod
- * 8.x through mongodb-memory-server — `tests/mongoHarness.ts`, `e2e/start-server.ts`
- * and `scripts/ci/smoke-gate.mjs` — so `glibc.pthread.rseq=1` is what keeps
- * MongoDB starting at all on a Linux 6.19+ kernel (Ubuntu 26.04 and newer). The
+ * The production stack pins mongo:8.0 and four Node programs spawn a real mongod
+ * 8.x through mongodb-memory-server — `tests/mongoHarness.ts`, `e2e/start-server.ts`,
+ * `scripts/ci/smoke-gate.mjs` and `scripts/ci/sandbox-gate.mjs` — so `glibc.pthread.rseq=1` is what keeps
+ * MongoDB starting at all on Linux kernels 6.19.0 to 7.0.13. The
  * failure it prevents is a startup abort — a crash-loop in production, and a test run
  * that dies before its first assertion on a developer's machine.
  *
@@ -45,10 +45,9 @@ describe('mongo kernel compat (SERVER-121912)', () => {
   });
 
   it('leaves an explicit operator choice alone, including the dangerous rseq=0', () => {
-    // 0 is mongod's own default and precisely the value that crashes, so nobody sets
-    // it by accident. Someone who sets it deliberately — to reproduce the abort, or
-    // because a future mongod fixes the ABI violation — must not be silently
-    // overridden by a test harness.
+    // On kernels 6.19.0 to 7.0.13, 0 is precisely the value that crashes. Someone who
+    // sets it deliberately — to reproduce the abort, or on a fixed kernel to get the
+    // faster allocator path back — must not be silently overridden by a test harness.
     expect(withRseqTunable('glibc.pthread.rseq=0')).toBe('glibc.pthread.rseq=0');
     expect(withRseqTunable('glibc.malloc.arena_max=2:glibc.pthread.rseq=0')).toBe(
       'glibc.malloc.arena_max=2:glibc.pthread.rseq=0',
@@ -76,7 +75,7 @@ describe('mongo kernel compat (SERVER-121912)', () => {
   it('has already been applied to this very process by the test setup', () => {
     // tests/setup.ts runs before any test file; mongodb-memory-server spawns mongod
     // from this process's environment, so if this is not true the suite could not
-    // have got this far on a 6.19+ kernel.
+    // have got this far on an affected kernel.
     expect(process.env['GLIBC_TUNABLES']).toContain(RSEQ);
   });
 });

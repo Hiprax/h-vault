@@ -779,13 +779,15 @@ in front of it (step 3).
   Building them yourself instead (`--build`) needs about **1 GB of free memory**, RAM plus swap.
   [Running on a small server](#running-on-a-small-server) has the details.
 
-> **Building images on WSL2.** The Node image base is pinned to `node:24-alpine3.23` on purpose: the
-> floating `node:24-alpine` tag moved onto Alpine 3.24, whose musl userspace crashes `npm` at launch
-> (SIGSEGV) under recent WSL2 kernels, so `npm ci` dies with exit 139 during the build. The pin uses
-> the identical Node runtime and builds everywhere. If you build on WSL2 and still see Node crash on
-> launch, the WSL2 6.18 kernel series has separate known Node instability; pin the WSL2 kernel to the
-> 6.6 LTS series via `%UserProfile%\.wslconfig` (`[wsl2]` `kernel=<path to a 6.6 microsoft-standard
-bzImage>`), then `wsl --shutdown`. Do not chase a 6.19+ kernel — it regresses MongoDB instead.
+> **Building images on WSL2.** The published images are not affected by any of this: installing them
+> compiles nothing. Building **from source** (`--build`) under WSL2 is **untested** on the current base,
+> `node:24-alpine3.25`. An earlier base stayed on Alpine 3.23 because `npm` crashed at launch
+> (SIGSEGV, so `npm ci` died with exit 139) on Alpine 3.24 under recent WSL2 kernels, and the 3.23
+> variant no longer receives Node's security releases. If the build stops that way, use the published images.
+> The WSL2 6.18 kernel series also has separate known Node instability; if you meet it, pin the WSL2
+> kernel to the 6.6 LTS series via `%UserProfile%\.wslconfig` (`[wsl2]` `kernel=<path to a 6.6 microsoft-standard
+bzImage>`), then `wsl --shutdown`. Do not pick a kernel from 6.19.0 to 7.0.13: MongoDB 8
+> needs a workaround there, which this stack sets (see the MongoDB row in [Troubleshooting](#troubleshooting)).
 
 ### 1. Configure
 
@@ -1173,11 +1175,11 @@ password, but `TWO_FACTOR_ENCRYPTION_KEY` is what makes the stored 2FA secrets r
 </details>
 
 <details>
-<summary><b>Troubleshooting</b></summary>
+<summary><b id="troubleshooting">Troubleshooting</b></summary>
 
 | Symptom                                                                                                                      | Cause and fix                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| MongoDB crash-loops on Ubuntu 26.04 / any Linux 6.19+ kernel                                                                 | SERVER-121912. MongoDB 8.0 moved TCMalloc to per-CPU caches that violate the rseq ABI as it changed in kernel 6.19, so mongod aborts at startup and `restart: unless-stopped` loops forever. The fix ships in the stack — `GLIBC_TUNABLES=glibc.pthread.rseq=1`, set at **every** mongod launch site (both compose files, the server test harness, the E2E harness, the smoke gate and the sandbox gate). If you hit this, something removed it. **Never set it to `0`**: that is mongod's own default, and precisely the value that breaks.                                                                                                                                                                                                                                                       |
+| MongoDB crash-loops on a Linux kernel from 6.19.0 to 7.0.13                                                                  | SERVER-121912. MongoDB 8.0 moved TCMalloc to per-CPU caches that violate the rseq ABI as it changed in kernel 6.19, so mongod refuses to start and `restart: unless-stopped` loops forever. Kernel 7.0.14 resolved it (`cat /proc/version_signature` names the real version on Ubuntu, whose kernels report `7.0.0-NN`), and the workaround for the kernels before it ships in the stack — `GLIBC_TUNABLES=glibc.pthread.rseq=1`, set at **every** mongod launch site (both compose files, the server test harness, the E2E harness, the smoke gate and the sandbox gate). If you hit this, something removed it. **Never set it to `0`**, although mongod's startup warning suggests it: that is precisely the value that breaks.                                                                 |
 | The image build stops with `npm error signal SIGKILL` (or just `Killed`)                                                     | The kernel's out-of-memory killer stopped the compiler; `sudo dmesg -T \| grep -i 'out of memory'` names it. Use the published images, which compile nothing: `docker compose pull && docker compose up -d --wait`. To build on a small machine anyway, see [Running on a small server](#running-on-a-small-server): it needs about 1 GB of free memory, and when the build is killed although swap is free, making the kernel swap earlier gets it through.                                                                                                                                                                                                                                                                                                                                       |
 | `docker compose pull` fails with `denied`, `manifest unknown`, `not found` or a network error                                | Nothing has been changed or started yet. Check that `HVAULT_VERSION` in `.env` names a release that publishes images (0.20.0 or later, written without a `v`) and that the server can reach `ghcr.io`. Releases before 0.20.0 have to be built: `docker compose up -d --build --wait`. Run `pull` before `up` for exactly this reason: on its own, `up` treats a failed download as a reason to compile the images on the server instead.                                                                                                                                                                                                                                                                                                                                                          |
 | `docker compose up` fails: "Pool overlaps with other one on this address space"                                              | Another Docker network already owns `172.31.240.0/24` or `172.31.241.0/24`. Set `HVAULT_EDGE_SUBNET` / `HVAULT_DATA_SUBNET` to free blocks, and give each stack its own `HVAULT_HTTP_PORT`. If free blocks keep getting taken, narrow Docker's own auto-allocation range instead — it carves bridges out of `172.17.0.0/12` from the bottom up — by setting `default-address-pools` in `/etc/docker/daemon.json`.                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -2150,7 +2152,7 @@ git push --no-verify                    # skip the hook entirely
 
 **Known gap, stated plainly:** the old CI ran the unit tests on a Node 22 + 24 matrix. The local
 pipeline runs them on your Node only. The project pins Node 24 everywhere that matters (`.nvmrc`,
-`node:24-alpine3.23` in every production image), so the 22 leg was testing a runtime nothing here ships
+`node:24-alpine3.25` in every production image), so the 22 leg was testing a runtime nothing here ships
 on, and `engines.node` was tightened to `>=24` to say so honestly.
 
 ### Scripts
@@ -2479,9 +2481,9 @@ image builds and the harnesses, and a fifth only when `trivy` is not on `PATH`:
 | ------------------------------------------------------------ | ------- | -------------------------------------------------------- |
 | `mongo:8.0` (digest-pinned)                                  | 1.29 GB | the `FROM` of `docker/mongo.Dockerfile`                  |
 | `aquasec/trivy:0.75.0` (digest-pinned)                       | 260 MB  | only when `trivy` is absent from `PATH`                  |
-| `node:24-alpine3.23` (digest-pinned)                         | 235 MB  | the `base` stage every image built here is built through |
+| `node:24-alpine3.25` (digest-pinned)                         | 244 MB  | the `base` stage every image built here is built through |
 | `dxflrs/garage:v2.3.0` (digest-pinned)                       | 100 MB  | `storage`, `e2e`, `a11y`, `sandbox`, `flake`, `deploy`   |
-| `nginx/nginx-unprivileged:1.30.7-alpine3.24` (digest-pinned) | 82 MB   | the `web` stage                                          |
+| `nginx/nginx-unprivileged:1.30.9-alpine3.24` (digest-pinned) | 90 MB   | the `web` stage                                          |
 
 Trivy's vulnerability database is a further download on its first scan, into the named
 cache volume the container gate keeps for it. Note what a warm cache does to one number

@@ -2130,7 +2130,7 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   pinned to a digest); the Node toolchain `actions/setup-node` downloads; the
   Playwright browsers and the system packages `playwright install --with-deps` installs
   through apt; the Alpine packages `apk upgrade` pulls into the images the image gate and the
-  release build (their base images, `node:24-alpine3.23`, `mongo:8.0`, Nginx and Garage, are
+  release build (their base images, `node:24-alpine3.25`, `mongo:8.0`, Nginx and Garage, are
   all pinned by digest, as are the Dockerfile frontend and the BuildKit the release builds
   with, and the development stack's database names the same digest); the vulnerability
   database Trivy fetches (the scanner itself, `aquasec/trivy:0.75.0`, is pinned by digest:

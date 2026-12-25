@@ -442,6 +442,32 @@ SECURITY.md; those are not pins this procedure moves.)
   Check the new index still lists `linux/amd64` and `linux/arm64`. A new scanner can report
   different findings, so re-run `npm run ci:docker` before committing.
 
+- **The four base images.** Node and Nginx (`docker/Dockerfile`), MongoDB
+  (`docker/mongo.Dockerfile` and `docker-compose.dev.yml`, always together) and Garage
+  (`docker/garage.Dockerfile` and both compose files, always together) are pinned the same way,
+  and their digest alone does not tell you that a pin is current. When a publisher drops a
+  tag, the registry keeps answering with its last build, so inspecting it reports the same
+  digest for ever and the pin looks up to date while security releases pass it by. For each
+  image, therefore, also:
+  - compare the version **inside** the image with the vendor's newest release of that line;
+  - check that the publisher still builds that variant (its list of supported tags), and
+    move to one it does build if not.
+
+  ```bash
+  docker run --rm --entrypoint node  <node reference>   --version     # nodejs.org/en/blog
+  docker run --rm --entrypoint mongod <mongo reference> --version     # MongoDB 8.0 release notes
+  docker run --rm --entrypoint nginx <nginx reference>  -v            # nginx.org/en/CHANGES-1.30
+  docker run --rm --entrypoint /garage <garage reference> --version   # Garage's releases
+  ```
+
+  A security release is taken without waiting two weeks. `docker-hardening.test.ts` holds a
+  floor for Node's Alpine variant and for Nginx, and a list of superseded MongoDB digests:
+  raise the floor, or add the digest you replace, in the same commit. MongoDB's image is
+  built but not scanned by `npm run ci:docker`, so its release notes are the only warning.
+  Garage cannot be downgraded after some upgrades: read its release notes first. Then run
+  `npm run ci -- --only=build,docker,smoke,sandbox,deploy`; only `deploy` starts the stack on
+  the new images.
+
 - **A downloaded binary.** Change its `*_VERSION` and its checksum line together; a
   version bumped alone fails the checksum on purpose. Take the hash from the checksum file
   the project publishes beside the asset (its URL is the comment above the check). Then

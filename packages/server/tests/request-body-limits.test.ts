@@ -40,6 +40,9 @@ const PURGE = '/api/v1/vault/items/purge-unreadable';
 const ROTATE = '/api/v1/vault/items/bulk-reencrypt';
 const RESTORE = '/api/v1/backup/restore';
 
+/** Shaped like an item id; no such item exists. */
+const ITEM_ID = 'a'.repeat(24);
+
 const JSON_TYPE = 'application/json';
 
 let server: http.Server;
@@ -141,6 +144,11 @@ describe('nothing but UTF-8 is decoded', () => {
     expectRefused(await send(LOGIN, body, { type: `${JSON_TYPE}; charset=${charset}` }), 415);
   });
 
+  it('names UTF-8 in the refusal, so a client that sent another encoding knows what to change', async () => {
+    const res = await send(LOGIN, HIDDEN_BRACKETS, { type: `${JSON_TYPE}; charset=utf-7` });
+    expectRefused(res, 415, 'Request body must be UTF-8');
+  });
+
   it.each([IMPORT, ROTATE])('refuses it on %s as well', async (path) => {
     const user = await createTestUser();
     const type = `${JSON_TYPE}; charset=utf-7`;
@@ -162,6 +170,20 @@ describe('the default parsers, which run before sign-in', () => {
     expect(Buffer.byteLength(sparse(bytes))).toBe(65_536);
     expectReachedLogin(await send(LOGIN, sparse(bytes)));
     expectRefused(await send(LOGIN, sparse(bytes + 1)), 413);
+  });
+
+  it.each([
+    // The vault router asks for a sign-in before it looks for a route.
+    { where: 'below it', path: `${ITEMS}/${ITEM_ID}/extra`, unmatched: 401 },
+    { where: 'above it', path: `/x${ITEMS}/${ITEM_ID}`, unmatched: 404 },
+  ])('keeps the 64 KB limit on a path that only contains the item route: $where', async (c) => {
+    // `PUT /vault/items/:id` parses its own, larger body, so the default parser skips it.
+    // A path that merely contains that one has no parser of its own: skipped too, it
+    // would no longer be refused for its size.
+    const over = sparse(bytes + 1);
+    expectRefused(await send(c.path, over, { method: 'put' }), 413);
+    const small = await send(c.path, '{}', { method: 'put' });
+    expect(small.status).toBe(c.unmatched);
   });
 
   it('reads a form of 64 KB and refuses one byte more with 413', async () => {

@@ -115,7 +115,7 @@ const record = (name, ok, detail, extra = {}) => {
   return ok;
 };
 
-// SERVER-121912 — mongod 8.x aborts at startup on Linux kernels >= 6.19 unless
+// SERVER-121912 — mongod 8.x aborts at startup on Linux kernels 6.19.0 to 7.0.13 unless
 // restartable sequences are handed back to glibc, and `mongodb-memory-server`
 // downloads and spawns a REAL mongod, so this runner is one of the repository's
 // mongod launch sites. Applied at MODULE SCOPE, like the two TypeScript harnesses:

@@ -55,8 +55,8 @@ import { applyMongoKernelCompat } from './mongoKernelCompat.js';
 
 /**
  * SERVER-121912 — every mongod this file spawns has to have the rseq tunable in its
- * inherited environment or it aborts at startup on a Linux 6.19+ kernel (Ubuntu 26.04
- * and newer). See `scripts/ci/lib/mongo-rseq.mjs` for why, and why it is a merge.
+ * inherited environment or it aborts at startup on Linux kernels 6.19.0 to 7.0.13.
+ * See `scripts/ci/lib/mongo-rseq.mjs` for why, and why it is a merge.
  *
  * It is applied HERE, at module scope, as well as in `tests/setup.ts`, and this is not
  * a live fix: every specialised vitest config in this package (`storage`, `resource`,

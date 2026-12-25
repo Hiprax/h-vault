@@ -636,16 +636,18 @@ services:
       #
       # MongoDB 8.0 switched TCMalloc to per-CPU caches, and that TCMalloc drives
       # them with restartable sequences in a way that violates the rseq ABI as it
-      # changed in kernel 6.19 (Ubuntu 26.04 and newer). mongod's startup self-check
-      # aborts, and `restart: unless-stopped` turns that into an endless crash loop
-      # with no hint of the cause. It is still unpatched upstream.
+      # changed in kernel 6.19. The incompatibility was resolved in the KERNEL, in
+      # 7.0.14, and MongoDB 8.0.37 and later recognise a fixed kernel, Ubuntu's
+      # `7.0.0-NN` ones included. On 6.19.0 to 7.0.13 the image above still refuses to
+      # start, and `restart: unless-stopped` turns that into an endless crash loop,
+      # so the setting stays: the host's kernel is not ours to choose.
       #
-      # Handing restartable sequences back to glibc deactivates TCMalloc's
-      # ABI-violating per-CPU cache path, so mongod starts and stays up. It costs a
-      # little allocator throughput. 0 is mongod's own default and is precisely the
-      # value that crashes. The tunable is a glibc feature — inert on kernels < 6.19
-      # and off glibc entirely — so setting it unconditionally is safe everywhere,
-      # which is why it is here rather than behind a host check.
+      # Handing restartable sequences back to glibc deactivates TCMalloc's per-CPU
+      # cache path, so mongod starts and stays up. It costs a little allocator
+      # throughput, on every kernel, and mongod logs a startup warning that recommends
+      # 0 instead: do not follow it, because on an affected kernel 0 is precisely the
+      # value that crashes. Set to 1 it is safe on every host, which is why it is here
+      # rather than behind a host check.
       GLIBC_TUNABLES: glibc.pthread.rseq=1
     volumes:
       - hvault-db-data:/data/db
