@@ -120,15 +120,18 @@ export default function SessionsPage() {
       setRevokingSessionId(sessionId);
       try {
         await revokeSessionApi(sessionId);
+        // Gone at once, whatever the read below answers; then the server's own list,
+        // because a session that renewed meanwhile is there under another id.
         setSessions((prev) => prev.filter((s) => s._id !== sessionId));
         toast({ title: 'Session revoked', type: 'success' });
+        await loadSessions();
       } catch {
         toast({ title: 'Failed to revoke session', type: 'error' });
       } finally {
         setRevokingSessionId(null);
       }
     },
-    [toast],
+    [toast, loadSessions],
   );
 
   const handleRevokeAll = useCallback(async () => {

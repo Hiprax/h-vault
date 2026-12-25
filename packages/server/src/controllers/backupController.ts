@@ -11,12 +11,14 @@ import { BackupLog } from '../models/BackupLog.js';
 import { createAuditLog } from '../services/auditService.js';
 import { sendEmail, escapeHtml } from '../utils/email.js';
 import { config, emailConfigured } from '../config/index.js';
+import { CREDENTIAL_MOVED_MESSAGE } from '../constants/index.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { trackJob } from '../utils/jobTracker.js';
 import {
   StaleVaultKeyError,
   assertMasterPasswordProof,
   acquireVaultRotationLock,
+  assertTenantRowLive,
   assertVaultKeyVersion,
   assertVaultNotRotating,
   getRequestContext,
@@ -353,29 +355,60 @@ async function collectBackupData(
 /**
  * Answers the conditional wrapper write that matched nothing.
  *
- * Both backup writes that seal the vault key take the same shape — guard, then a
- * filtered `findOneAndUpdate` — and a miss means the same thing on both: the
- * account exists (the password proof above read it), so a rotation committed
- * between the guard's read and this write. Written once because the diagnosis and
- * the envelope must be identical on both, and because a second copy is a second
- * place for the number the client rewraps under to be left out.
+ * Both backup writes that seal the vault key take the same shape: the master-password
+ * proof, the vault-key guard, then ONE `findOneAndUpdate` filtered on what the two
+ * found. A miss means something moved in between, and one read of the primary says
+ * what. In this order: an account that is gone or being erased has no session; a
+ * credential that moved has ended the caller's session too, and a vault-key number
+ * would only send the client round again with a dead password; what is left is a
+ * rotation. Written once because the diagnosis and the envelope must be identical on
+ * both, and because a second copy is a second place for the number the client rewraps
+ * under to be left out.
  */
 async function sendSupersededBackupWrite(
   res: Response,
   userId: string,
-  guarded: number,
+  proven: { authHash: string; vaultKeyVersion: number },
   endpoint: string,
 ): Promise<void> {
-  const current = vaultKeyVersionOf(
-    await User.findById(userId).read('primary').select('vaultKeyVersion').lean(),
-  );
+  const current = await User.findById(userId)
+    .read('primary')
+    .select('authHash deletionPending vaultKeyVersion')
+    .lean();
+  assertTenantRowLive(current);
+  if (current.authHash !== proven.authHash) {
+    throw httpErrors.unauthorized(CREDENTIAL_MOVED_MESSAGE);
+  }
+  const currentVersion = vaultKeyVersionOf(current);
   logger.warn('A backup key write was refused: the vault key was rotated mid-request', {
     userId,
     endpoint,
-    guarded,
-    current,
+    guarded: proven.vaultKeyVersion,
+    current: currentVersion,
   });
-  sendStaleVaultKey(res, new StaleVaultKeyError(current, 'rotated'));
+  sendStaleVaultKey(res, new StaleVaultKeyError(currentVersion, 'rotated'));
+}
+
+/**
+ * What a backup key write is conditioned on: the credential that allowed it, an account
+ * that is not being erased, and the vault key it sealed.
+ *
+ * A password change re-wraps the SAME vault key and leaves its generation alone, so the
+ * generation cannot stand in for the credential. `vaultKeyVersionFilter` and NOT a bare
+ * `vaultKeyVersion: resolved`: the field has no backfill migration and MongoDB equality
+ * on `0` does not match a missing one, so a bare filter would refuse every legacy
+ * account for ever. The measurement is in that helper's docblock.
+ */
+function provenBackupWrite(
+  userId: string,
+  proven: { authHash: string; vaultKeyVersion: number },
+): Record<string, unknown> {
+  return {
+    _id: userId,
+    authHash: proven.authHash,
+    deletionPending: { $ne: true },
+    vaultKeyVersion: vaultKeyVersionFilter(proven.vaultKeyVersion),
+  };
 }
 
 /**
@@ -399,8 +432,9 @@ export const setupBackup = catchAsync(async (req: Request, res: Response): Promi
   const body = req.body as BackupSetupInput;
 
   // Verify current password before allowing backup setup — prevents an attacker
-  // with a stolen JWT from overwriting the backup encryption configuration.
-  const existingUser = await User.findById(userId).select('+authHash');
+  // with a stolen JWT from overwriting the backup encryption configuration. From the
+  // primary: the write below names the credential read here.
+  const existingUser = await User.findById(userId).read('primary').select('+authHash');
   if (!existingUser) {
     throw httpErrors.notFound('User not found');
   }
@@ -457,23 +491,17 @@ export const setupBackup = catchAsync(async (req: Request, res: Response): Promi
     updateOp.$unset = unsetFields;
   }
 
-  // `vaultKeyVersionFilter` and NOT a bare `vaultKeyVersion: resolved` — the
-  // field has no backfill migration and MongoDB equality on `0` does not match a
-  // missing one, so a bare filter would refuse every legacy account for ever. The
-  // measurement is in that helper's docblock.
-  const user = await User.findOneAndUpdate(
-    { _id: userId, vaultKeyVersion: vaultKeyVersionFilter(resolvedVaultKeyVersion) },
-    updateOp,
-    { returnDocument: 'after' },
-  )
+  const proven = { authHash: existingUser.authHash, vaultKeyVersion: resolvedVaultKeyVersion };
+  const user = await User.findOneAndUpdate(provenBackupWrite(userId, proven), updateOp, {
+    returnDocument: 'after',
+  })
     .select('-__v')
     .lean();
 
   if (!user) {
-    // The account exists — the password proof above read it — so a miss here is
-    // the narrow interleaving the guard's own read cannot see: a rotation
-    // committed between that read and this write. Nothing was written.
-    await sendSupersededBackupWrite(res, userId, resolvedVaultKeyVersion, 'backup_setup');
+    // The password, the vault key or the account itself moved between the checks above
+    // and this write. Nothing was written.
+    await sendSupersededBackupWrite(res, userId, proven, 'backup_setup');
     return;
   }
 
@@ -1086,8 +1114,9 @@ export const changeBackupPassword = catchAsync(
     const userId = getUserId(req);
     const body = req.body as BackupChangePasswordInput;
 
-    // Verify current password before allowing backup password change
-    const existingUser = await User.findById(userId).select('+authHash');
+    // Verify current password before allowing backup password change. From the primary,
+    // as in `setupBackup`.
+    const existingUser = await User.findById(userId).read('primary').select('+authHash');
     if (!existingUser) {
       throw httpErrors.notFound('User not found');
     }
@@ -1137,21 +1166,15 @@ export const changeBackupPassword = catchAsync(
       pwUpdateOp.$unset = pwUnsetFields;
     }
 
-    const user = await User.findOneAndUpdate(
-      { _id: userId, vaultKeyVersion: vaultKeyVersionFilter(resolvedVaultKeyVersion) },
-      pwUpdateOp,
-      { returnDocument: 'after' },
-    )
+    const proven = { authHash: existingUser.authHash, vaultKeyVersion: resolvedVaultKeyVersion };
+    const user = await User.findOneAndUpdate(provenBackupWrite(userId, proven), pwUpdateOp, {
+      returnDocument: 'after',
+    })
       .select('-__v')
       .lean();
 
     if (!user) {
-      await sendSupersededBackupWrite(
-        res,
-        userId,
-        resolvedVaultKeyVersion,
-        'change_backup_password',
-      );
+      await sendSupersededBackupWrite(res, userId, proven, 'change_backup_password');
       return;
     }
 

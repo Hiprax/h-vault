@@ -424,8 +424,13 @@ export async function buildModelIndexes(): Promise<void> {
  * when this block is the last in its file. Making the restore conditional on
  * "is anything left to run" is not possible from inside a hook, and a restore
  * that only happens sometimes is the defect this function exists to remove.
+ *
+ * `connectOptions` reach the borrowed connection only (`monitorCommands`, say, for a
+ * suite that listens to the driver); the restored one is always the plain default.
  */
-export function useReplicaSetConnection(options: { timeoutMs?: number } = {}): void {
+export function useReplicaSetConnection(
+  options: { timeoutMs?: number; connectOptions?: mongoose.ConnectOptions } = {},
+): void {
   // Each call site passes the budget it carried before this helper existed
   // (120 s / 90 s / 60 s), so no block silently got a looser one. The default is
   // the largest of them because a single hook can now contain up to
@@ -442,7 +447,7 @@ export function useReplicaSetConnection(options: { timeoutMs?: number } = {}): v
     }
     replSet = await createReplicaSet();
     const uri = replSet.getUri();
-    await mongoose.connect(uri);
+    await mongoose.connect(uri, options.connectOptions);
     activeUri = uri;
     await buildModelIndexes();
   }, timeoutMs);

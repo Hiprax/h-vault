@@ -1288,7 +1288,16 @@ export default function SettingsPage() {
         setBackupCodes(verifyResult.data.backupCodes);
         setShowBackupCodes(true);
       }
-      toast({ title: '2FA enabled successfully', type: 'success' });
+      if (verifyResult.success && verifyResult.data.otherSessionsEnded === false) {
+        toast({
+          title: '2FA enabled, but your other devices could not be signed out',
+          description: 'End their sessions on the Active Sessions page.',
+          type: 'warning',
+          duration: 15_000,
+        });
+      } else {
+        toast({ title: '2FA enabled successfully', type: 'success' });
+      }
       setShow2faSetup(false);
       setTfaCode('');
       // Reload profile
@@ -3249,6 +3258,7 @@ export default function SettingsPage() {
                 )}
                 <p className="text-center text-xs text-[hsl(var(--muted-foreground))]">
                   Scan the QR code with your authenticator app, then enter the 6-digit code below.
+                  This signs out your other devices.
                 </p>
                 {tfaSecret && (
                   <div className="rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted))] p-3 text-center">
@@ -3375,6 +3385,7 @@ export default function SettingsPage() {
               <div className="mt-4 space-y-3">
                 <p className="text-sm text-[hsl(var(--muted-foreground))]">
                   Enter your master password and a 2FA code to disable two-factor authentication.
+                  This signs out your other devices.
                 </p>
                 <input
                   type="password"

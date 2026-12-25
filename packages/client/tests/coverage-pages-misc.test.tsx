@@ -322,16 +322,62 @@ afterEach(() => {
 // ===========================================================================
 
 describe('SessionsPage - revoking a single session', () => {
-  it('removes the revoked row from the list and confirms with a success toast', async () => {
-    mockListSessionsApi.mockResolvedValue(
+  const current = () => session({ _id: 's-current', current: true });
+  const firefox = () =>
+    session({
+      _id: 's-other',
+      deviceInfo: { userAgent: 'Mozilla/5.0 (X11; Linux) Firefox/130', ip: '9.9.9.9' },
+    });
+
+  /** Opens the page on both sessions and revokes the one that is not the caller's. */
+  async function revokeFirefox(): Promise<void> {
+    mockRevokeSessionApi.mockResolvedValue({ data: { success: true, data: null } });
+    renderPage(<SessionsPage />);
+    await screen.findByText('Firefox on Linux');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^revoke$/i }));
+    });
+    expect(mockRevokeSessionApi).toHaveBeenCalledWith('s-other');
+    expect(await screen.findByText('Session revoked')).toBeInTheDocument();
+  }
+
+  it('reads the list again afterwards and shows it as the server answers', async () => {
+    // Sessions renew all the time, and a renewed one has another id: what is left is
+    // the server's to say, not a matter of dropping one row here.
+    mockListSessionsApi.mockResolvedValueOnce(sessionsOk([current(), firefox()]));
+    mockListSessionsApi.mockResolvedValueOnce(
       sessionsOk([
-        session({ _id: 's-current', current: true }),
+        current(),
         session({
-          _id: 's-other',
-          deviceInfo: { userAgent: 'Mozilla/5.0 (X11; Linux) Firefox/130', ip: '9.9.9.9' },
+          _id: 's-new',
+          deviceInfo: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Firefox/130', ip: '8.8.4.4' },
         }),
       ]),
     );
+
+    await revokeFirefox();
+
+    expect(await screen.findByText('Firefox on Windows')).toBeInTheDocument();
+    expect(screen.queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    expect(mockListSessionsApi).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not bring the revoked row back when the list cannot be read again', async () => {
+    mockListSessionsApi.mockResolvedValueOnce(sessionsOk([current(), firefox()]));
+    mockListSessionsApi.mockRejectedValueOnce(new Error('offline'));
+
+    await revokeFirefox();
+
+    expect(await screen.findByRole('button', { name: /retry/i })).toBeInTheDocument();
+    expect(screen.queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    expect(screen.getByText('Current')).toBeInTheDocument();
+    // The revocation itself did not fail.
+    expect(screen.queryByText('Failed to revoke session')).not.toBeInTheDocument();
+  });
+
+  it('removes the revoked row from the list and confirms with a success toast', async () => {
+    mockListSessionsApi.mockResolvedValueOnce(sessionsOk([current(), firefox()]));
+    mockListSessionsApi.mockResolvedValueOnce(sessionsOk([current()]));
     mockRevokeSessionApi.mockResolvedValue({ data: { success: true, data: null } });
 
     renderPage(<SessionsPage />);

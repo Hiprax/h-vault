@@ -1263,7 +1263,7 @@ describe('the two backup writes that also seal the vault key', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(res.body.data).toEqual({ vaultKeyVersion: 1 });
     // The diagnosis that supplies that number reads from the primary.
-    expectReadFromPrimary(reads, 'User', 'vaultKeyVersion');
+    expectReadFromPrimary(reads, 'User', 'authHash deletionPending vaultKeyVersion');
     expect(res.body.message).toMatch(/rotated elsewhere/i);
     vi.restoreAllMocks();
     expect(await storedWrapper()).toBe('wrapper-the-rotation-wrote');

@@ -24,6 +24,9 @@
  * only reading that keeps a purely client-controlled value from selecting a code
  * path no unauthenticated caller should be able to select.
  *
+ * `verify2fa` reads the cookie too since enabling 2FA ends the other sessions, and
+ * reads it before it writes for the same reason; it has a case of its own at the end.
+ *
  * `disable2fa` is the sharp one, and it gets its own describe block: the cookie
  * read sat AFTER the `twoFactorEnabled: false` write, so the throw left the
  * account with 2FA off, every refresh token from the 2FA-enabled regime still
@@ -506,5 +509,46 @@ describe('A2 — DELETE /user/2fa must apply completely or not at all', () => {
     expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(2);
     expect(await TrustedDevice.countDocuments({ userId: user.id })).toBe(1);
     expect(await AuditLog.countDocuments({ userId: user.id, action: '2fa_disable' })).toBe(0);
+  });
+});
+
+describe('verify2fa: the same order, where the write turns 2FA on', () => {
+  it('leaves 2FA off, and the set-up usable, when reading the request cookie fails', async () => {
+    const agent = request.agent(app);
+    const user = await createTestUser();
+    await seedExtraSession(user.id);
+    const secret = new Secret();
+    await User.findByIdAndUpdate(user.id, {
+      $set: {
+        pendingTwoFactorSecret: cm.encryptTextSync(secret.base32, encKey),
+        pendingTwoFactorExpiry: new Date(Date.now() + 10 * 60 * 1000),
+      },
+    });
+    const cookie = `refreshToken=${user.refreshToken}`;
+    const csrf = await getCsrf(agent, cookie);
+
+    probe.calls.length = 0;
+    probe.throwOnCall = 2;
+    let res: request.Response;
+    try {
+      res = await agent
+        .post(`${API}/user/2fa/verify`)
+        .set('Authorization', `Bearer ${user.accessToken}`)
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', `${csrf.cookie}; ${cookie}`)
+        .send({ code: currentCode(secret) });
+    } finally {
+      probe.throwOnCall = 0;
+    }
+
+    expect(res.status).toBe(500);
+    expect(res.body.message).toBe('simulated failure reading the request cookie');
+    expect(probe.calls).toEqual([user.refreshToken, user.refreshToken]);
+    // Enabled without an answer, nobody would ever have seen the backup codes.
+    const row = await User.findById(user.id).select('+pendingTwoFactorSecret').lean();
+    expect(row?.twoFactorEnabled).toBe(false);
+    expect(row?.pendingTwoFactorSecret).toBeTruthy();
+    expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(2);
+    expect(await AuditLog.countDocuments({ userId: user.id, action: '2fa_enable' })).toBe(0);
   });
 });

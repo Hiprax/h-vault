@@ -869,30 +869,26 @@ describe('SettingsPage', () => {
     });
   });
 
-  it('verifies 2FA code successfully', async () => {
+  const issuedCodes = [
+    'code1111',
+    'code2222',
+    'code3333',
+    'code4444',
+    'code5555',
+    'code6666',
+    'code7777',
+    'code8888',
+  ];
+
+  /** Turns 2FA on through the page, up to the server's `answer` to the code. */
+  async function turnOn2fa(answer: Record<string, unknown>): Promise<void> {
     mockSetup2faApi.mockResolvedValue({
       data: {
         success: true,
         data: { secret: 'JBSWY3DPEHPK3PXP', qrCodeDataUrl: 'otpauth://totp/test' },
       },
     });
-    mockVerify2faApi.mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          backupCodes: [
-            'code1111',
-            'code2222',
-            'code3333',
-            'code4444',
-            'code5555',
-            'code6666',
-            'code7777',
-            'code8888',
-          ],
-        },
-      },
-    });
+    mockVerify2faApi.mockResolvedValue({ data: { success: true, ...answer } });
     // After verification, profile is reloaded with 2FA enabled
     const reloadProfile = { ...defaultProfile, twoFactorEnabled: true };
     mockGetProfileApi
@@ -917,6 +913,8 @@ describe('SettingsPage', () => {
     });
 
     await waitFor(() => screen.getByPlaceholderText('6-digit code'));
+    // Said before the code is sent, not after the other devices are out.
+    expect(screen.getByText(/This signs out your other devices\./)).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText('6-digit code'), {
       target: { value: '123456' },
@@ -925,6 +923,18 @@ describe('SettingsPage', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Verify'));
     });
+  }
+
+  async function expectCodesShown(): Promise<void> {
+    await waitFor(() => {
+      expect(screen.getByText('Save Your Backup Codes')).toBeInTheDocument();
+      expect(screen.getByText('code1111')).toBeInTheDocument();
+      expect(screen.getByText('code8888')).toBeInTheDocument();
+    });
+  }
+
+  it('verifies 2FA code successfully', async () => {
+    await turnOn2fa({ data: { backupCodes: issuedCodes } });
 
     await waitFor(() => {
       expect(mockVerify2faApi).toHaveBeenCalledWith({ code: '123456' });
@@ -934,11 +944,25 @@ describe('SettingsPage', () => {
     });
 
     // Backup codes dialog should be displayed
-    await waitFor(() => {
-      expect(screen.getByText('Save Your Backup Codes')).toBeInTheDocument();
-      expect(screen.getByText('code1111')).toBeInTheDocument();
-      expect(screen.getByText('code8888')).toBeInTheDocument();
+    await expectCodesShown();
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'warning' }));
+  });
+
+  it('shows the backup codes and a warning when the other devices could not be signed out', async () => {
+    await turnOn2fa({
+      message: 'Two-factor authentication enabled, but your other devices could not be signed out',
+      data: { backupCodes: issuedCodes, otherSessionsEnded: false },
     });
+
+    await expectCodesShown();
+    expect(mockToast).toHaveBeenCalledWith({
+      title: '2FA enabled, but your other devices could not be signed out',
+      description: 'End their sessions on the Active Sessions page.',
+      type: 'warning',
+      duration: 15_000,
+    });
+    // Never both: the plain success is what used to hide it.
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
   });
 
   it('shows disable 2FA form when Disable is clicked', async () => {

@@ -80,9 +80,10 @@ export function setup2faApi(data: {
   return api.post('/user/2fa/setup', data);
 }
 
+/** `otherSessionsEnded` is sent only when it is `false`: 2FA is on, other devices still in. */
 export function verify2faApi(data: {
   code: string;
-}): Promise<AxiosResponse<ApiResponse<{ backupCodes: string[] }>>> {
+}): Promise<AxiosResponse<ApiResponse<{ backupCodes: string[]; otherSessionsEnded?: false }>>> {
   return api.post('/user/2fa/verify', data);
 }
 

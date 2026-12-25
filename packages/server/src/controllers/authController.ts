@@ -83,6 +83,7 @@ import {
   clearSessionCookies,
   isAnothersSession,
 } from '../utils/sessionCookies.js';
+import { endAllSessions, endOtherSessions, endSessionFamily } from '../utils/sessionRevocation.js';
 import {
   APP_VERSION,
   ERROR_CODES,
@@ -1564,6 +1565,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       const lifetime = resolveRefreshLifetime({
         absoluteExpiresAt: storedToken.absoluteExpiresAt,
       });
+      let ended: boolean;
       try {
         await RefreshToken.create({
           userId: storedToken.userId,
@@ -1573,12 +1575,16 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
           expiresAt: lifetime.expiresAt,
           ...(lifetime.absoluteExpiresAt ? { absoluteExpiresAt: lifetime.absoluteExpiresAt } : {}),
         });
-        claimed = {
-          userId: storedToken.userId,
-          familyId: storedToken.familyId,
-          deviceInfo: storedToken.deviceInfo,
-          maxAgeMs: lifetime.maxAgeMs,
-        };
+        // Nothing here conflicts with a request that ends this session: its delete may
+        // have run between the claim and the line above, and then it has removed the
+        // claimed row and missed the successor. Whatever ends a session deletes that
+        // row, and nothing else does so soon, so its absence is the answer. The one
+        // exception is the caller's own spent row, which `endOtherSessions` and
+        // `revokeSession` keep: a renewal that holds it goes on until the owner's
+        // next refresh reports it. A delete that comes after this read finds the
+        // successor by itself.
+        ended = !(await RefreshToken.exists({ _id: storedToken._id }).read('primary'));
+        if (ended) await RefreshToken.deleteOne({ tokenHash: newRefreshTokenHash });
       } catch (createErr: unknown) {
         // New token creation failed after claim; log loudly. The user must
         // log in again, but reuse detection still guards the old token.
@@ -1589,6 +1595,13 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
         clearRefreshCookie(res);
         throw httpErrors.internalServerError('Failed to issue new refresh token');
       }
+      if (ended) throwRefreshRefusal(res);
+      claimed = {
+        userId: storedToken.userId,
+        familyId: storedToken.familyId,
+        deviceInfo: storedToken.deviceInfo,
+        maxAgeMs: lifetime.maxAgeMs,
+      };
     }
   }
 
@@ -1622,7 +1635,8 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       // replay that found its row claims it, unless another replay's sweep below
       // (which runs only after that replay's own claim) took it first: a reuse is
       // recorded at least once, unless the audit write itself fails (it is logged)
-      // or another request ends every session of the account at that moment. And a failure before the claim leaves the
+      // or the session was ended first, which takes its spent rows along
+      // (`utils/sessionRevocation.ts`). And a failure before the claim leaves the
       // replayed row, and the rest of the family, where the next replay finds them
       // and runs all of this again.
       const unspentRows = await RefreshToken.deleteMany({
@@ -1674,10 +1688,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       // spent row to disappear among racing replays is always taken by a claim, and
       // a claim that lands records: a replay whose row another replay's sweep took
       // first records nothing, and the other one already did.
-      await RefreshToken.deleteMany({
-        userId: existingToken.userId,
-        familyId: existingToken.familyId,
-      });
+      await endSessionFamily(existingToken.userId, existingToken.familyId);
       clearRefreshCookie(res);
       throw httpErrors.unauthorized(ERROR_CODES.TOKEN_REUSE_DETECTED);
     }
@@ -1712,13 +1723,16 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
 /**
  * POST /auth/logout
  *
- * Ends the CALLER's session: the row the refresh cookie names goes only when it is
- * the caller's own. The bearer belongs to one tab and the cookie to the whole
- * browser, so after another tab signed in to a second account the cookie is that
- * account's session, and deleting its row, or clearing the cookies, would sign the
- * other tab out. Both are then left alone, whatever state that row is in: a spent
- * one means the other tab has just rotated, and its new cookie may already be the
- * one a `Set-Cookie` sent from here would wipe.
+ * Ends the CALLER's session, whole: the family of the row the refresh cookie names,
+ * whatever state that row is in, because a spent one means that the session has
+ * renewed since, here or in a copy of the cookie.
+ *
+ * Only when that row is the caller's own. The bearer belongs to one tab and the cookie
+ * to the whole browser, so after another tab signed in to a second account the cookie
+ * is that account's session, and ending it, or clearing the cookies, would sign the
+ * other tab out. Both are then left alone, whatever state that row is in: a spent one
+ * means the other tab has just rotated, and its new cookie may already be the one a
+ * `Set-Cookie` sent from here would wipe.
  *
  * Always 200 and always audited: the caller did sign out, and its own keys and
  * access token are gone from the tab either way.
@@ -1730,8 +1744,12 @@ export const logout = catchAsync(async (req: Request, res: Response): Promise<vo
   let cookieIsAnothers = false;
   if (token) {
     const tokenHash = hashToken(token);
-    const own = await RefreshToken.deleteOne({ tokenHash, userId });
-    cookieIsAnothers = own.deletedCount === 0 && (await isAnothersSession(tokenHash, userId));
+    const own = await RefreshToken.findOne({ tokenHash, userId })
+      .read('primary')
+      .select('familyId')
+      .lean();
+    if (own) await endSessionFamily(userId, own.familyId);
+    else cookieIsAnothers = await isAnothersSession(tokenHash, userId);
   }
 
   if (!cookieIsAnothers) clearSessionCookies(res);
@@ -1774,16 +1792,13 @@ export const lock = catchAsync(async (req: Request, res: Response): Promise<void
 export const logoutAll = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = (req as AuthenticatedRequest).user._id;
 
-  // Exclude the current session's refresh token so the caller stays logged in
+  // The caller stays signed in, as long as the cookie they present is still theirs
+  // alone (`endOtherSessions`).
   const currentToken = readStringCookie(req, REFRESH_COOKIE_NAME);
-  const filter: Record<string, unknown> = { userId };
-
-  if (currentToken) {
-    const currentTokenHash = hashToken(currentToken);
-    filter.tokenHash = { $ne: currentTokenHash };
-  }
-
-  const result = await RefreshToken.deleteMany(filter);
+  const sessionsRevoked = await endOtherSessions(
+    userId,
+    currentToken ? hashToken(currentToken) : null,
+  );
 
   // "Log out everywhere" is an explicit user request to drop every other
   // session, so the second-factor trust granted to those devices must drop with
@@ -1825,7 +1840,7 @@ export const logoutAll = catchAsync(async (req: Request, res: Response): Promise
   await createAuditLog(
     userId,
     'session_revoke',
-    { sessionsRevoked: result.deletedCount, trustedDevicesRevoked },
+    { sessionsRevoked, trustedDevicesRevoked },
     logoutAllCtx.ip,
     logoutAllCtx.userAgent,
   );
@@ -1844,7 +1859,7 @@ export const logoutAll = catchAsync(async (req: Request, res: Response): Promise
     });
   }
 
-  logger.info('All other sessions revoked', { userId, count: result.deletedCount });
+  logger.info('All other sessions revoked', { userId, count: sessionsRevoked });
 
   res.status(200).json({
     success: true,
@@ -2059,7 +2074,7 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
    */
   const revokeOldFooting = async (session?: mongoose.ClientSession) => {
     const scope = session ? { session } : {};
-    await RefreshToken.deleteMany({ userId: user._id }, scope);
+    await endAllSessions(user._id, session);
     // The second-factor trust that let devices skip 2FA drops with the sessions
     // (§1.5 site 1), or a device trusted under the old password would still bypass
     // 2FA after the reset. How many went is recorded on the audit row (F-16).

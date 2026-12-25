@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { catchAsync, httpErrors } from '@hiprax/errors';
-import { createModuleLogger } from '../utils/logger.js';
+import { createModuleLogger, errorMessage } from '../utils/logger.js';
 import bcrypt from 'bcryptjs';
 import { TOTP, Secret } from 'otpauth';
 import { User, type IUserSettings } from '../models/User.js';
@@ -41,6 +41,7 @@ import { vaultQuotaBytes } from '../utils/vaultQuota.js';
 import { readStringCookie } from '../utils/cookies.js';
 import { liveSessionFilter } from '../utils/liveRefreshSessions.js';
 import { clearSessionCookies, isAnothersSession } from '../utils/sessionCookies.js';
+import { endAllSessions, endOtherSessions, endSessionFamily } from '../utils/sessionRevocation.js';
 import { lockoutClearUpdate } from '../utils/lockout.js';
 import {
   verifySecondFactor,
@@ -49,7 +50,7 @@ import {
 } from '../utils/secondFactor.js';
 import { cryptoManager } from '../utils/cryptoManager.js';
 import { config, twoFactorEncryptionKey } from '../config/index.js';
-import { REFRESH_COOKIE_NAME } from '../constants/index.js';
+import { CREDENTIAL_MOVED_MESSAGE, REFRESH_COOKIE_NAME } from '../constants/index.js';
 import {
   APP_NAME,
   ERROR_CODES,
@@ -508,15 +509,6 @@ class SupersededAccountWrite extends Error {
 }
 
 /**
- * What a change is told when a reset or another change replaced the credential it
- * had proved. NOT the wrong-proof sentence: the proof was right when it was checked,
- * and the client treats that sentence as a typo.
- */
-const CREDENTIAL_MOVED_MESSAGE =
-  'Your master password was changed or reset elsewhere while this change was being saved, so ' +
-  'this change was not applied. Sign in with the newer password.';
-
-/**
  * Thrown inside {@link changePassword}'s guarded span when the account carries an
  * interrupted rotation's vault key and the request does not carry its
  * replacement.
@@ -781,7 +773,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       const session = await mongoose.startSession();
       try {
         await session.withTransaction(async () => {
-          await RefreshToken.deleteMany({ userId }, { session });
+          await endAllSessions(userId, session);
           // Changing the master password invalidates every session; the trusted
           // devices granted under the old password must lose their 2FA-skip too
           // (§1.5 site 2). Runs in the same transaction so it commits atomically
@@ -815,7 +807,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       // If the subsequent write fails, the user simply has to log in again with
       // their existing password. The reverse order would leave stale tokens valid
       // for a user whose password has changed.
-      await RefreshToken.deleteMany({ userId });
+      await endAllSessions(userId);
       // Same revocation as the transactional branch (§1.5 site 2): drop trusted
       // devices so none skips 2FA under the new password.
       await revokeTrustedDevices(userId);
@@ -1017,6 +1009,43 @@ export const setup2fa = catchAsync(async (req: Request, res: Response): Promise<
   });
 });
 
+/** The hash of the refresh cookie this request carries, or `null` without a usable one. */
+function presentedTokenHash(req: Request): string | null {
+  const token = readStringCookie(req, REFRESH_COOKIE_NAME);
+  return token ? hashToken(token) : null;
+}
+
+/**
+ * What enabling 2FA takes away from everybody but the caller: every session opened
+ * with the password alone, which would otherwise go on without ever being asked for a
+ * code, and every trusted device, whose trust must be earned under the new factor
+ * (§1.5 site 4; a just-enabled account should hold none, they are minted only at a 2FA
+ * login).
+ *
+ * Never throws: 2FA is on by now, and the answer is the only place that shows the
+ * backup codes. A failure costing the owner those would be worse than the one it
+ * reports, so it is logged and the answer says it.
+ *
+ * @returns whether both were done.
+ */
+async function endSessionsWithoutSecondFactor(
+  userId: string,
+  callerTokenHash: string | null,
+): Promise<boolean> {
+  const outcomes = await Promise.allSettled([
+    endOtherSessions(userId, callerTokenHash),
+    revokeTrustedDevices(userId),
+  ]);
+  const failures = outcomes.filter((outcome) => outcome.status === 'rejected');
+  for (const { reason } of failures) {
+    logger.error('2FA was enabled, but not every other session could be ended', {
+      userId,
+      error: errorMessage(reason),
+    });
+  }
+  return failures.length === 0;
+}
+
 export const verify2fa = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
   const { code } = req.body as { code: string };
@@ -1068,6 +1097,9 @@ export const verify2fa = catchAsync(async (req: Request, res: Response): Promise
   // setup could have replaced it with a secret this code was not checked against.
   const encryptedSecret = user.pendingTwoFactorSecret;
 
+  // Read, and hashed, before the write below, for the reason `disable2fa` gives.
+  const callerTokenHash = presentedTokenHash(req);
+
   // Generate and hash backup codes
   const backupCodes: string[] = [];
   const hashedBackupCodes: string[] = [];
@@ -1114,12 +1146,7 @@ export const verify2fa = catchAsync(async (req: Request, res: Response): Promise
     throw httpErrors.conflict('Two-factor authentication is already enabled');
   }
 
-  // Enabling 2FA changes the second-factor regime, so any pre-existing trust must
-  // be re-established under the new factor rather than carried over (§1.5 site 4).
-  // In practice a just-enabled account holds no trusted devices (they are minted
-  // only at a 2FA login), so this is defence-in-depth against a future path that
-  // could leave a stale record behind.
-  await revokeTrustedDevices(userId);
+  const otherSessionsEnded = await endSessionsWithoutSecondFactor(userId, callerTokenHash);
 
   const enable2faCtx = getRequestContext(req);
   await createAuditLog(userId, '2fa_enable', undefined, enable2faCtx.ip, enable2faCtx.userAgent);
@@ -1129,9 +1156,12 @@ export const verify2fa = catchAsync(async (req: Request, res: Response): Promise
 
   res.status(200).json({
     success: true,
-    message: 'Two-factor authentication enabled',
+    message: otherSessionsEnded
+      ? 'Two-factor authentication enabled'
+      : 'Two-factor authentication enabled, but your other devices could not be signed out',
     data: {
       backupCodes,
+      ...(otherSessionsEnded ? {} : { otherSessionsEnded }),
     },
   });
 });
@@ -1179,10 +1209,10 @@ export const disable2fa = catchAsync(async (req: Request, res: Response): Promis
   // Disabling 2FA is a downgrade in account security. Every refresh token
   // issued under the 2FA-enabled regime must be revoked so those sessions
   // cannot continue under reduced authentication, all except the caller's own
-  // — mirroring the logoutAll pattern.
+  // (`endOtherSessions`, as "log out everywhere" does).
   //
-  // ORDERING IS LOAD-BEARING, and this is the whole reason the filter is built
-  // here rather than beside the `deleteMany` it feeds. The flag OFF, the sessions
+  // ORDERING IS LOAD-BEARING, and this is the whole reason the cookie is read
+  // here rather than beside the revocation it feeds. The flag OFF, the sessions
   // gone, the trusted devices gone and the `2fa_disable` row are one security
   // downgrade, and the cookie read is the only step among them that can fail for
   // a reason that has nothing to do with the database — so it goes FIRST. With it
@@ -1192,18 +1222,14 @@ export const disable2fa = catchAsync(async (req: Request, res: Response): Promis
   //
   // What this does NOT claim is a transaction. `createAuditLog` swallows its own
   // persistence errors on purpose (`services/auditService.ts`) so that auditing
-  // can never break a request, and a `deleteMany` that fails still leaves the flag
+  // can never break a request, and a revocation that fails still leaves the flag
   // cleared. The property bought here is narrower and is the one that was broken:
   // nothing whose failure depends on what the CLIENT sent runs after the write.
   //
   // `readStringCookie` now makes that particular throw impossible; the ordering
   // is kept because "read what the request carries before you write" is the
   // property, not a patch for one known throw.
-  const currentToken = readStringCookie(req, REFRESH_COOKIE_NAME);
-  const revokeFilter: Record<string, unknown> = { userId };
-  if (currentToken) {
-    revokeFilter.tokenHash = { $ne: hashToken(currentToken) };
-  }
+  const callerTokenHash = presentedTokenHash(req);
 
   // One conditional write: the factor is removed only if the code's step is
   // still unspent AND the secret is still the one the code was checked against. A
@@ -1228,7 +1254,7 @@ export const disable2fa = catchAsync(async (req: Request, res: Response): Promis
     throw httpErrors.badRequest('Invalid verification code');
   }
 
-  await RefreshToken.deleteMany(revokeFilter);
+  await endOtherSessions(userId, callerTokenHash);
 
   // Disabling 2FA removes the second factor entirely, so every trusted-device
   // record — which exists solely to skip that factor — is now meaningless and
@@ -1380,8 +1406,7 @@ export const listSessions = catchAsync(async (req: Request, res: Response): Prom
     .lean();
 
   // Identify the current session by comparing refresh token hashes
-  const currentToken = readStringCookie(req, REFRESH_COOKIE_NAME);
-  const currentTokenHash = currentToken ? hashToken(currentToken) : null;
+  const currentTokenHash = presentedTokenHash(req);
 
   const sessions = tokens.map((token) => ({
     _id: String(token._id),
@@ -1401,9 +1426,20 @@ export const revokeSession = catchAsync(async (req: Request, res: Response): Pro
   const userId = getUserId(req);
   const { id } = req.params as { id: string };
 
-  const token = await RefreshToken.findOneAndDelete({ _id: id, userId });
+  // The listed row only NAMES the session: it may have renewed since the list was
+  // read, and then its live row is another one of the same family. A family never
+  // changes, so it can be read ahead; whether anything of it is left is decided by the
+  // delete, so of two requests ending one session only one says it did.
+  const callerTokenHash = presentedTokenHash(req);
+  const listed = await RefreshToken.findOne({ _id: id, userId })
+    .read('primary')
+    .select('familyId')
+    .lean();
+  const ended =
+    listed &&
+    (await endSessionFamily(userId, listed.familyId, { callerTokenHash, endedRow: listed._id }));
 
-  if (!token) {
+  if (!ended) {
     throw httpErrors.notFound('Session not found');
   }
 

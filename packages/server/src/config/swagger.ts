@@ -385,6 +385,11 @@ const SECOND_FACTOR_LOCKED = errorResponse(
   '`ACCOUNT_LOCKED`: the second factor is locked after too many wrong codes. The code is not checked and nothing is counted; the lock ends at its deadline or through the unlock link emailed to the owner.',
 );
 
+/** The 401 of the two writes that store the backup key. */
+const BACKUP_KEY_PROOF_REFUSED = errorResponse(
+  'Not signed in, a wrong master password, an account that is gone or being deleted, or a master password that a reset or a change replaced while this request was being handled. In every case the stored backup keys are left as they were. Only the wrong-password answer leaves the session known to be good.',
+);
+
 /**
  * The 429 of the two breach endpoints: the request tier, or the account's fetch
  * budget. Both send `Retry-After`; in production the tier's `RateLimit-*`
@@ -3102,7 +3107,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Logout current session',
         description:
-          "Ends the caller's own session: deletes the refresh token named by the cookie and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
+          "Ends the caller's own session, whatever it has renewed to since the cookie was issued, and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('Logged out'),
@@ -3152,7 +3157,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Logout all other sessions',
         description:
-          'Revokes all refresh tokens except the current session, every trusted device, and every `__hv_device` proof, including the one this browser presented; a browser that presented a live proof for the account is given a fresh one in its place (single-use for single-use). Cancels every open two-factor challenge of the account. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients).',
+          'Ends every session except the current one, a session that renews at that very moment included, and revokes every trusted device, and every `__hv_device` proof, including the one this browser presented; a browser that presented a live proof for the account is given a fresh one in its place (single-use for single-use). Cancels every open two-factor challenge of the account. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients). The current session is spared only while the refresh cookie sent with the request is unspent: when a copy of it has been renewed elsewhere, that session ends too, and the next refresh with the spent cookie reports the reuse.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('All other sessions revoked'),
@@ -3858,7 +3863,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Complete 2FA setup',
         description:
-          'Verifies a TOTP code to finalize 2FA setup. Returns backup codes. Rate limited: 20 req/user per 15 min.',
+          'Verifies a TOTP code to finalize 2FA setup. Returns backup codes, which no other answer shows. Ends every other session of the account, as POST /auth/logout-all does, and revokes every trusted device. If that fails, two-factor authentication is on all the same: the answer is still 200 with the backup codes, and `otherSessionsEnded` is false. Rate limited: 20 req/user per 15 min.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('Verify2faRequest'),
         responses: {
@@ -3884,6 +3889,12 @@ export const swaggerSpec: JsonObject = {
                           type: 'array',
                           items: { type: 'string' },
                         },
+                        otherSessionsEnded: {
+                          type: 'boolean',
+                          enum: [false],
+                          description:
+                            'Present only when the other sessions or the trusted devices could not all be ended. End them with POST /auth/logout-all.',
+                        },
                       },
                     },
                   },
@@ -3902,7 +3913,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Disable 2FA',
         description:
-          'Disables two-factor authentication. Requires the password and a current TOTP code (not a backup code). ' +
+          'Disables two-factor authentication. Requires the password and a current TOTP code (not a backup code). Ends every other session of the account, as POST /auth/logout-all does, and revokes every trusted device. ' +
           PASSWORD_VERIFY_BUDGET,
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('Disable2faRequest'),
@@ -3981,7 +3992,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'revokeSession',
         tags: ['User'],
         summary: 'Revoke session',
-        description: 'Revokes a specific active session by its refresh token ID.',
+        description:
+          'Ends the session a listed ID belongs to, whatever it has renewed to since the list was read. 404 when it is already over.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         parameters: [ID_PATH_PARAM],
         responses: {
@@ -4302,7 +4314,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: successResponse('Backup configured'),
           400: { $ref: '#/components/responses/ValidationError' },
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: BACKUP_KEY_PROOF_REFUSED,
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
             "The wrapper this request stores is the account's vault key sealed under the backup " +
@@ -4467,7 +4479,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: successResponse('Backup password changed'),
           400: { $ref: '#/components/responses/ValidationError' },
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: BACKUP_KEY_PROOF_REFUSED,
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
             "Re-keying backup encryption re-seals the account's vault key under a new backup " +

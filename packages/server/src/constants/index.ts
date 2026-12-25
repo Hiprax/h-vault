@@ -150,3 +150,13 @@ export const MAX_UPDATE_NOTIFY_EMAILS = 10;
  * one to the client.
  */
 export const SESSION_INVALID_MESSAGE = 'Invalid or expired token';
+
+/**
+ * What a change is told when a reset or another change replaced the credential it
+ * had proved: a master-password change, and the two writes that store the backup key.
+ * NOT the wrong-proof sentence: the proof was right when it was checked, and the
+ * client treats that sentence as a typo.
+ */
+export const CREDENTIAL_MOVED_MESSAGE =
+  'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+  'this change was not applied. Sign in with the newer password.';

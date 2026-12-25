@@ -283,17 +283,44 @@ security posture, not a disclaimer.
   replay is recorded even when replays race: the same value replayed twice at once records one
   entry, and two different spent values of one sign-in replayed at the same moment can record one
   each; an entry's counts may miss what a replay racing it revoked first. What can still leave no
-  entry: a failure to write the audit row itself (it is logged), and every session of the account
-  being ended by another request at that very moment (log out everywhere, a password reset or
-  change), which removes the spent values before the replay can claim one. On a database without
-  transactions (a standalone MongoDB behind PM2), a refresh of the same sign-in that completes at
-  that very moment can keep its new session. A spent value is
-  remembered for 7 days; one presented later is simply refused, with no entry and nothing revoked.
+  entry: a failure to write the audit row itself (it is logged), and the spent values being gone
+  because the sign-in was ended first, by the owner or by whoever holds the copy (next point). A
+  spent value is remembered for 7 days unless that happens; one presented after it is forgotten is
+  simply refused, with no entry, no mail and nothing revoked.
   An access token already issued to the copy is not revoked: it keeps working until it expires
   (`JWT_ACCESS_EXPIRY`, five minutes by default).
+- **Ending a session ends all of it.** A session changes its cookie at every renewal, so what is
+  ended is the sign-in and not one cookie, including a session that has renewed since the page was
+  read and one that is renewing at that very moment.
+  - **Revoking an entry** on the Sessions page ends that sign-in and no other. **Signing out** ends
+    the browser's own sign-in, together with any copy of its cookie that has been renewed elsewhere.
+  - **"Log out everywhere" and turning two-factor sign-in on or off** end every other sign-in. They
+    spare the browser that asks, but only while its own cookie is unspent: if a copy of that cookie
+    has been renewed elsewhere, the copy's session ends with the rest, and the browser's next
+    renewal is reported as a stolen session, as above.
+  - **A password change and a reset** end every session, the asking browser's included.
+
+  Ending a sign-in also forgets its spent cookies, and with them the means to recognise a copy
+  later. So a sign-in that a copy had been renewed from, once it is signed out or revoked, is over
+  for the copy as well, but no theft is reported, whoever ended it: the audit log then shows only
+  the sign-out or the revocation, and trusted devices and device proofs stay as they were. One
+  spent cookie is kept, so that the report still comes: the asking browser's own, when it ends
+  the copy's session from the Sessions page, with "log out everywhere" or by turning two-factor
+  sign-in on or off. If you were signed out and cannot say why, look at the audit log, and change
+  your master password if it shows a sign-out or a revocation that was not yours.
+
+  What else remains: a copy of the asking browser's cookie that has not been renewed yet, or whose
+  renewal is still under way, is spared with that browser by "log out everywhere" and by turning
+  two-factor sign-in on or off. It stays usable until the browser next renews, which is then
+  reported as above when the copy was renewed first, within the 7 days a spent value is remembered. A sign-in that read the account just before
+  two-factor sign-in was turned on, and completes just after, keeps its session. If another tab
+  renews the session in the very moment you ask, the asking browser can be signed out as well and
+  signs in again. Access tokens already issued work until they expire; only a password change or a
+  reset ends them at once.
+
 - **Signing out beside a second account.** All tabs of a browser profile share one refresh cookie,
   so after a second account signs in from another tab the cookie is that account's session. A
-  sign-out deletes a session only when it belongs to the account signing out; when the cookie is
+  sign-out ends a session only when it belongs to the account signing out; when the cookie is
   another account's, that session and both cookies are left as they are. The other tabs are told
   which account signed out by a hash of its id, and only that account's tabs sign out. The first
   account's own session then stays valid on the server until it expires, although the browser no
@@ -706,6 +733,9 @@ The trusted-device model is built to fail safely:
   writes are sequential rather than a single transaction, so a database failure part-way through
   can still leave the setting cleared ahead of the revocations. If that happens, "log out
   everywhere" on the Sessions page drops every other session and every trusted device on its own.
+  Turning the second factor **on** ends every other session too, because those were opened with the
+  password alone. If the database fails there, the second factor stays on, the backup codes are
+  still shown, and the page says that the other devices could not be signed out.
 
 **The real time bound.** Because a trusted-device login mints a fresh 30-day session while the trust
 record keeps its own 30-day expiry, a user who keeps returning can go up to
@@ -1557,7 +1587,9 @@ password is still that one and the account is not being deleted. If the same lin
 twice at once, or a password change finishes first, one of them is applied and the other is refused.
 A master-password change is held to the same condition, and a vault key rotation is applied only
 while the password it proved is still the stored one, so a request that proved the old password can
-put back neither that password nor a wrapped key. With transactions, a refused reset or change
+put back neither that password nor a wrapped key. Setting up backup encryption and changing the
+backup password are held to it as well: a request that proved the old master password stores
+nothing once a reset or a change has replaced it. With transactions, a refused reset or change
 alters nothing. Without them (a standalone MongoDB), the check is repeated before anything
 is revoked, but one overtaken after that check has already ended every session, a new one included,
 forgotten every trusted device and recognised browser, and suspended the other backup recipients (a

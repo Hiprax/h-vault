@@ -557,6 +557,8 @@ describe('Auth API', () => {
 
       await expectSignedOut(res, caller.id);
       expect(ownerReads).toEqual([
+        // Is it the caller's own session, and which family; then, is it anybody's.
+        { model: 'RefreshToken', op: 'findOne', fields: 'familyId', readPreference: 'primary' },
         { model: 'RefreshToken', op: 'findOne', fields: '_id', readPreference: 'primary' },
       ]);
     });
