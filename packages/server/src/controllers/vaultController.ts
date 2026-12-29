@@ -826,9 +826,9 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
   }
 
   // Acquire the per-user vault-key exclusion lock. It prevents concurrent
-  // rotations, it is what login crash-recovery probes (via
-  // `isVaultRotationLockHeld`) to tell a live rotation from a crashed one, and it
-  // is what every other write whose vault-key check cannot be folded into its own
+  // rotations, it is what login crash-recovery takes (via
+  // `tryAcquireVaultRotationLock`) so that it can never lower the fence of a live
+  // one, and it is what every other write whose vault-key check cannot be folded into its own
   // filter holds across its check-to-commit span.
   //
   // Through the shared helper rather than an `acquireJobLock` spelled here, so

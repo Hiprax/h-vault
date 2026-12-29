@@ -145,7 +145,17 @@ security posture, not a disclaimer.
   PM2's cluster mode each worker keeps its own gauge.
 - **Credential stuffing and online guessing.** Rate limiting, account lockout with progressive
   delays, and 2FA — with the lockout and 2FA paths deliberately built so they do not leak
-  whether an account exists. **Each factor has its own lockout.** Ten wrong passwords lock the
+  whether an account exists. **An attempt is counted before it is checked.** The count goes up
+  first, in one database write, and is taken back if the password or code turns out right, so
+  guesses sent at the same moment share one budget like guesses sent one after another. Two
+  costs are accepted: when the wrong passwords already counted and the sign-ins being checked at the
+  same moment together exceed ten, a right password among them can be refused as if it were wrong
+  (after a lockout that has only been waited out, two at once are enough); and a server that stops
+  between the two writes leaves one attempt counted.
+  **A sign-in does not show in the delay.** The delay follows the tries at an address that were
+  refused as a wrong password, whether or not the address is registered, and ends 15 minutes after
+  the last one: no sign-in shortens it, and a browser with a live device proof for the account
+  neither waits nor adds to it. **Each factor has its own lockout.** Ten wrong passwords lock the
   password step; ten wrong two-factor codes, counted at every place a code is checked (the 2FA
   sign-in step, turning 2FA off, regenerating backup codes, deleting the account), lock the
   second-factor step. A wrong password never counts against the second factor and a wrong code
@@ -775,7 +785,9 @@ not the ones you keep using.
   browser already holds; it never mints one). An account holds at most 50 (the one issued longest
   ago is dropped first, however recently it was used), and the database removes each at its expiry.
 - **Its own failure budget.** A wrong password presented with a proof counts against the proof, not
-  against the account, so a typo on your own laptop does not lock out your other new devices. Five
+  against the account, so a typo on your own laptop does not lock out your other new devices. It is
+  counted before the password is checked, as on the account, and once the budget is used up a further
+  attempt counts on the account like any unrecognised browser's. Five
   wrong passwords inside one fifteen-minute window revoke the proof, and that is audited as
   `device_proof_revoked` (the window is fixed and opens at the first wrong password, so up to
   seven can land in quick succession across its boundary without revoking it); the browser is then an ordinary unrecognised one.

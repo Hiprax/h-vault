@@ -187,8 +187,9 @@ export interface IUser {
    * pinned sparse `lockoutUntil` index, read as "no lockout" to an N-1 rollback
    * and invalidate every unlock link in flight (its token is bound to
    * `lockoutEpisodeId`). This sub-document is the same four facts for the second
-   * factor: written ONLY by a wrong TOTP or backup code (through the one verifier
-   * in `utils/secondFactor.ts`), read ONLY by the second-factor step, and cleared
+   * factor: written ONLY by an attempt at a TOTP or backup code (through the one
+   * verifier in `utils/secondFactor.ts`: counted before the code is checked, taken
+   * back when it was right), decided on ONLY by the second-factor step, and cleared
    * only by that factor's own discharges. A wrong password never touches it and a
    * wrong code never touches the password's fields: one shared counter let ten
    * wrong codes refuse the correct password with a distinct answer, which told a
@@ -495,10 +496,10 @@ const userSchema = new Schema<IUser>(
     failedLoginAttempts: { type: Number, default: 0 },
     lockoutUntil: { type: Date },
     // Both default to `undefined` rather than to a value, because their ABSENCE is
-    // the state "no lock episode is running" that the start-or-extend write in
-    // `authController` relies on: its `$ifNull` mints an identity only when the
+    // the state "no lock episode is running" that the reservation in
+    // `utils/lockout.ts` relies on: its `$ifNull` mints an identity only when the
     // field is missing or null, which is what makes exactly one of N concurrent
-    // failed attempts the one that starts the episode.
+    // attempts the one that starts the episode.
     //
     // `select: false` on both, unlike `lockoutUntil` beside them, because
     // `getProfile` answers with a `.lean()` spread of the whole document minus two
@@ -508,7 +509,7 @@ const userSchema = new Schema<IUser>(
     // read them, but they are internal bookkeeping with no client that wants them,
     // and an opt-out projection is the wrong place to decide that. The two readers
     // that DO want `lockoutEpisodeId` ask for it by name, and both are covered by
-    // tests that go red the moment one stops: `registerFailedAuthAttempt`'s
+    // tests that go red the moment one stops: `announceLock`'s
     // read-back would mail no link at all, and `unlockAccount` would reject every
     // link there is.
     lockoutEpisodeId: { type: String, select: false, default: undefined },

@@ -30,9 +30,9 @@ export interface IDeviceProof {
   expiresAt: Date;
   /** Minted by the unlock link: consumed by the next successful sign-in, never rotated. */
   singleUse: boolean;
-  /** Wrong passwords presented with this proof inside the current window. */
+  /** Passwords presented with this proof in the current window that were wrong, or are being checked. */
   failures: number;
-  /** When the current failure window opened; absent until the first failure. */
+  /** When the current failure window opened; absent while nothing is counted. */
   failuresSince?: Date | undefined;
   createdAt: Date;
   updatedAt: Date;

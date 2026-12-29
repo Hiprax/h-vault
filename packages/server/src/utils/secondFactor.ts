@@ -16,18 +16,21 @@
  *    every other site checks the enrolled one.
  *  - **The lock.** Every site but `verify2fa` refuses while the second factor is
  *    locked, WITHOUT reading the code and without counting (a refusal is not a
- *    failure). A lockout whose deadline has passed is discharged first: every
- *    site has proven the master password before it asks for a code, so this is
- *    the same "served lockout" discharge the password step performs, and without
- *    it the first mistyped code after the wait would re-lock at once.
- *  - **The count.** A wrong code counts on the second factor's own state at every
- *    site but `verify2fa`. Enrolment is exempt: its secret is known to whoever
+ *    failure). A lockout whose deadline has passed is over: the attempt that finds
+ *    it is the first of a fresh budget. Every site has proven the master password
+ *    before it asks for a code, and without this the first mistyped code after the
+ *    wait would re-lock at once.
+ *  - **The count.** An attempt is counted on the second factor's own state BEFORE
+ *    the code is checked, and taken back when the code is right, at every site but
+ *    `verify2fa`: counted afterwards, codes sent together were all checked however
+ *    many of them were wrong. Enrolment is exempt: its secret is known to whoever
  *    called `setup2fa` with the master password moments ago, so a failure there
  *    guesses nothing, and counting it would lock out users who mistype while
  *    enrolling.
  *  - **Backup codes** are accepted only where the caller says so (`login2fa`).
  *
- * What it does NOT do is write the success. A correct code is consumed by a
+ * What it does NOT do is spend the code. For a right one it writes only to its own
+ * counter (the attempt taken back); the code itself is consumed by a
  * compare-and-set, and three callers already make a compound atomic write that
  * the consumption must be part of (`verify2fa` enables 2FA in it,
  * `regenerateBackupCodes` stores the new codes, `disable2fa` removes the factor).
@@ -40,10 +43,8 @@ import bcrypt from 'bcryptjs';
 import { TOTP, Secret } from 'otpauth';
 import type { Types } from 'mongoose';
 import { twoFactorEncryptionKey } from '../config/index.js';
-import { User } from '../models/User.js';
 import { cryptoManager } from './cryptoManager.js';
-import { evaluateAccountStatus } from './accountStatus.js';
-import { dischargeServedSecondFactor, registerFailedAuthAttempt } from './lockout.js';
+import { announceLock, refundAttempt, reserveAttempt } from './lockout.js';
 
 /** Every site that verifies a second factor. */
 type SecondFactorSite =
@@ -113,8 +114,9 @@ export async function findMatchingBackupCodeIndex(
 }
 
 /**
- * Checks `code` for `user` at `site`, counting a failure where the site counts.
- * See the module comment for the per-site rules. Never writes a success.
+ * Checks `code` for `user` at `site`, counting the attempt where the site counts.
+ * See the module comment for the per-site rules. Never spends the code: a right
+ * one comes back as the fragment that does.
  */
 export async function verifySecondFactor(
   user: SecondFactorSubject,
@@ -124,22 +126,11 @@ export async function verifySecondFactor(
   const enrolment = site === 'verify2fa';
   const now = new Date();
 
-  if (!enrolment) {
-    // Read afresh and from the primary rather than off the caller's document:
-    // the state is `select: false`, and a caller that forgot to project it would
-    // otherwise read "not locked" for ever.
-    const state = await User.findById(user._id)
-      .read('primary')
-      .select('+secondFactorLockout')
-      .lean();
-    const lockout = state?.secondFactorLockout;
-    if (evaluateAccountStatus({ secondFactorLockout: lockout }, now).secondFactorLocked) {
-      return { ok: false, reason: 'locked' };
-    }
-    if (lockout?.until) {
-      await dischargeServedSecondFactor(user._id, now);
-    }
-  }
+  // Off the stored row and never off the caller's document: the state is
+  // `select: false`, and a caller that forgot to project it would otherwise read
+  // "not locked" for ever.
+  const slot = enrolment ? null : await reserveAttempt(user._id, 'second_factor');
+  if (slot?.kind === 'locked') return { ok: false, reason: 'locked' };
 
   const secretCiphertext = enrolment ? user.pendingTwoFactorSecret : user.twoFactorSecret;
   const totpShaped = TOTP_CODE_PATTERN.test(code);
@@ -202,11 +193,14 @@ export async function verifySecondFactor(
     }
   }
 
-  if (verdict !== null) return verdict;
-  if (enrolment) return { ok: false, reason: 'invalid', attempts: 0 };
+  if (verdict !== null) {
+    if (slot !== null) await refundAttempt(user._id, 'second_factor', slot);
+    return verdict;
+  }
+  if (slot === null) return { ok: false, reason: 'invalid', attempts: 0 };
 
-  const attempts = await registerFailedAuthAttempt(user._id, user.email, 'second_factor');
-  return { ok: false, reason: 'invalid', attempts };
+  await announceLock(user._id, user.email, 'second_factor', slot);
+  return { ok: false, reason: 'invalid', attempts: slot.attempts };
 }
 
 /**

@@ -555,3 +555,92 @@ describe('invitation claims', () => {
     expect((await invitations().findOne({ email: 'claimed@example.com' }))?.consumedAt).toBeFalsy();
   });
 });
+
+describe('two registrations of one address racing for the unique index (SEC-11)', () => {
+  /** Holds each registration between its account lookup and its insert, until `n` are there. */
+  function meetAtTheHash(n: number): void {
+    const realHash = bcrypt.hash.bind(bcrypt);
+    let arrived = 0;
+    let open!: () => void;
+    const together = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    vi.spyOn(bcrypt, 'hash').mockImplementation((async (value: string, rounds: number) => {
+      arrived += 1;
+      if (arrived === n) open();
+      await together;
+      return realHash(value, rounds);
+    }) as unknown as typeof bcrypt.hash);
+  }
+
+  beforeEach(async () => {
+    // A spy an earlier test left on `bcrypt.hash` would be captured as the real one
+    // below and call itself for ever.
+    vi.restoreAllMocks();
+    // The race is decided by the unique index, so it has to exist.
+    await User.createIndexes();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('answers both with the same 201: one account, one verification mail, no word to the loser', async () => {
+    setRegistration({ mode: 'open' });
+    meetAtTheHash(2);
+
+    const [first, second] = await Promise.all([
+      register(registrationBody('both-at-once@example.com')),
+      register(registrationBody('both-at-once@example.com')),
+    ]);
+
+    expect([first.status, second.status]).toEqual([201, 201]);
+    expect(first.body).toEqual(GENERIC_SUCCESS);
+    expect(second.body).toEqual(GENERIC_SUCCESS);
+    expect(await User.countDocuments({ email: 'both-at-once@example.com' })).toBe(1);
+    expect(await AuditLog.countDocuments({ action: 'registration' })).toBe(1);
+    expect(sendVerificationEmail).toHaveBeenCalledTimes(1);
+    expect(sendRegistrationAttemptEmail).not.toHaveBeenCalled();
+  });
+
+  it('hands the invitation back to an invitee who lost the race', async () => {
+    const inviter = await createTestUser({ email: 'inviter@example.com' });
+    setRegistration({ mode: 'invite', inviters: ['inviter@example.com'] });
+    const token = tokenOf((await mint(inviter, 'overtaken@example.com')).body.data.link);
+    const realHash = bcrypt.hash.bind(bcrypt);
+    // The address is registered by somebody else between the lookup and the insert.
+    vi.spyOn(bcrypt, 'hash').mockImplementationOnce((async (value: string, rounds: number) => {
+      const hash = await realHash(value, rounds);
+      await createTestUser({ email: 'overtaken@example.com' });
+      return hash;
+    }) as unknown as typeof bcrypt.hash);
+
+    const res = await register(
+      registrationBody('overtaken@example.com', { invitationToken: token }),
+    );
+
+    expect(res.status).toBe(201);
+    expect(res.body).toEqual(GENERIC_SUCCESS);
+    expect(await User.countDocuments({ email: 'overtaken@example.com' })).toBe(1);
+    expect(
+      (await invitations().findOne({ email: 'overtaken@example.com' }))?.consumedAt,
+    ).toBeFalsy();
+    expect(sendVerificationEmail).not.toHaveBeenCalled();
+    expect(sendRegistrationAttemptEmail).not.toHaveBeenCalled();
+  });
+
+  it('still reports a duplicate of anything but the address as the failure it is', async () => {
+    setRegistration({ mode: 'open' });
+    vi.spyOn(User, 'create').mockRejectedValueOnce(
+      Object.assign(new Error('E11000 duplicate key'), { code: 11000, keyPattern: { _id: 1 } }),
+    );
+
+    const res = await register(registrationBody('other-index@example.com'));
+
+    // The error middleware's own answer to a duplicate key, not the generic success.
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+    expect(await User.countDocuments({ email: 'other-index@example.com' })).toBe(0);
+    expect(sendVerificationEmail).not.toHaveBeenCalled();
+  });
+});

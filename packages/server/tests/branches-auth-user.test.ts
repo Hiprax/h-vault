@@ -267,6 +267,8 @@ describe('authController — a backup code is consumed exactly once under a conc
     // before the other reads the account, which then sees no such code and is
     // rightly told TWO_FA_INVALID. The race is the case where BOTH have verified
     // the code, so each is held at the write that spends it until both are there.
+    // An attempt is also COUNTED before its code is read, by an update that is an
+    // aggregation pipeline; those are not the write under test and pass straight on.
     const real = User.findOneAndUpdate.bind(User) as (...args: unknown[]) => {
       select: (fields: string) => Promise<unknown>;
     };
@@ -275,14 +277,17 @@ describe('authController — a backup code is consumed exactly once under a conc
     const bothArrived = new Promise<void>((resolve) => {
       release = resolve;
     });
-    vi.spyOn(User, 'findOneAndUpdate').mockImplementation(((...args: unknown[]) => ({
-      select: async (fields: string) => {
-        arrived += 1;
-        if (arrived === 2) release();
-        await bothArrived;
-        return real(...args).select(fields);
-      },
-    })) as never);
+    vi.spyOn(User, 'findOneAndUpdate').mockImplementation(((...args: unknown[]) => {
+      if (Array.isArray(args[1])) return real(...args);
+      return {
+        select: async (fields: string) => {
+          arrived += 1;
+          if (arrived === 2) release();
+          await bothArrived;
+          return real(...args).select(fields);
+        },
+      };
+    }) as never);
 
     const [a, b] = await Promise.all([
       post2fa(request.agent(app), await makeTempToken(user.id), rawCode),

@@ -10,10 +10,13 @@
  * the CORRECT password with a distinct `ACCOUNT_LOCKED`, which confirmed the
  * password to whoever presented it.
  *
- * Every write the brake makes lives here, so the two controllers that count
- * failures (`authController` for the password and the 2FA step,
- * `utils/secondFactor.ts` for every code check) cannot drift apart again, and
- * every discharge goes through {@link lockoutClearUpdate} or its document twin.
+ * An attempt is counted BEFORE its credential is compared and undone when it was
+ * right: {@link reserveAttempt}, then {@link refundAttempt} or {@link announceLock}.
+ *
+ * Every write the brake makes lives here, so the two places that check a credential
+ * (`authController.login` for the password, `utils/secondFactor.ts` for every code)
+ * cannot drift apart again, and every discharge goes through
+ * {@link lockoutClearUpdate} or its document twin.
  */
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
@@ -43,9 +46,9 @@ const LOCKOUT_DURATION_MS = LOCKOUT_DURATION_MINUTES * 60 * 1000;
  *
  * During a password lockout every unproven attempt extends the deadline, so the
  * brake holds for as long as guessing continues, but at most once per this
- * interval: the extension is a conditional write whose filter only matches a
- * deadline at least this old, so a flood of attempts costs the account ONE
- * modified User write a minute rather than one per request. Unbounded User
+ * interval: the reserving write moves only a deadline at least this old and
+ * otherwise stores the row unchanged, so a flood of attempts costs the account
+ * ONE modified User write a minute rather than one per request. Unbounded User
  * writes would also abort the owner's own vault-key rotation, whose transaction
  * writes the User document last.
  */
@@ -55,7 +58,7 @@ const LOCKOUT_EXTENSION_INTERVAL_MS = 60 * 1000;
  * How long an emailed unlock link stays usable.
  *
  * ONE definition, because three things have to agree on it: the JWT's own
- * `expiresIn`, the re-mail decision in {@link lockFactor} (which asks whether
+ * `expiresIn`, the re-mail decision in {@link announceLock} (which asks whether
  * the outstanding token will still verify when the new lockout ends), and the
  * sentence a user reads in `utils/email.ts` — "This link will expire in 1 hour".
  * The last of those is prose and no test can pin it, so the value must not be
@@ -140,11 +143,13 @@ export function factorStateOf(
  * it — and every site that discharges a lockout has to clear all four. Leaving
  * the episode behind would keep a spent unlock link alive; leaving the mail
  * timestamp behind would suppress the next episode's mail. The discharge sites
- * are: `login`'s served-deadline discharge, the completion of a sign-in (only
- * for a factor that is not locked at that moment: a client that proved itself
- * past a running lockout does not clear what strangers built), the one
- * verifier's served second-factor discharge, `unlockAccount`, and `resetPassword`,
- * which merges it into the one write that stores the new credential.
+ * are: a right password that finds a served lockout ({@link refundAttempt}, and
+ * `login` itself for a browser with a device proof, which reserves nothing here),
+ * the completion of a sign-in (only for a factor that is not locked at that moment:
+ * a client that proved itself past a running lockout does not clear what strangers
+ * built), `unlockAccount`, and `resetPassword`, which merges it into the one write
+ * that stores the new credential. A served SECOND-factor lockout is replaced by the
+ * reservation that finds it.
  *
  * A fresh object per call: Mongoose may annotate the update it is handed, and a
  * shared literal would carry that annotation into the next caller.
@@ -212,29 +217,270 @@ function signUnlockToken(userId: string, episodeId: string, factor: LockoutFacto
 }
 
 /**
- * Starts or extends `factor`'s lock episode, then guarantees a usable unlock
- * link is outstanding for it.
+ * What {@link reserveAttempt} did, read off the row as the reserving write found it.
+ */
+export interface AttemptReservation {
+  /**
+   * - `counted`: the attempt has a slot; the credential may be compared.
+   * - `locked`: the factor's lockout is running, so there was no slot.
+   * - `gone`: no such account, or one that is being erased. Nothing was written.
+   */
+  kind: 'counted' | 'locked' | 'gone';
+  /** The counter with this attempt in it; the threshold where nothing was counted. */
+  attempts: number;
+  /**
+   * The deadline this write stored: it started a lockout (`counted`, the attempt
+   * that reached the threshold) or pushed a running one out (`locked`). Null when
+   * it left the deadline alone.
+   */
+  deadlineSet: Date | null;
+  /** The deadline of an ended PASSWORD lockout this attempt found still stored. */
+  endedUntil: Date | null;
+}
+
+const NOTHING_RESERVED: AttemptReservation = {
+  kind: 'gone',
+  attempts: MAX_LOGIN_ATTEMPTS,
+  deadlineSet: null,
+  endedUntil: null,
+};
+
+interface ReservationTimes {
+  now: Date;
+  /** Where a lockout that starts, or is extended, by this attempt ends. */
+  deadline: Date;
+  /** A running deadline before this instant is due for an extension. */
+  extendBefore: Date;
+}
+
+function reservationTimes(): ReservationTimes {
+  const now = new Date();
+  const deadline = new Date(now.getTime() + LOCKOUT_DURATION_MS);
+  return {
+    now,
+    deadline,
+    extendBefore: new Date(deadline.getTime() - LOCKOUT_EXTENSION_INTERVAL_MS),
+  };
+}
+
+/**
+ * The reserving update: one aggregation stage, so whether there is a slot, the
+ * count, the deadline and the episode are decided together, on the stored row.
  *
- * ## The three writes, and why each is a conditional update rather than a read
+ * A PASSWORD lockout that is running is left exactly as it is, except that its
+ * deadline moves when that is due. One that has ended keeps its count, so the
+ * attempt that finds it reaches the threshold again and re-arms it: one attempt is
+ * admitted, and a wrong one locks for another period. (A plain "count if below the
+ * threshold" would refuse everybody who ever served a lockout, for ever.) A counter
+ * left at the threshold without a deadline is treated the same way.
  *
- * 1. **Start-or-extend the episode, in ONE statement.** An aggregation-pipeline
- *    update, so the deadline and the episode identity are decided in a single
- *    atomic write and the account is never observable as locked with no episode.
- *    `$ifNull` keeps a running episode's identity and mints one only when the
- *    field is null or missing, so exactly ONE of N concurrent threshold-crossing
- *    requests starts the episode and every other one inherits it. The identity is
- *    never replaced, which is what makes the link already in the owner's inbox
- *    survive a re-lock. `extraFilter` narrows the write: the locked-branch
- *    extension passes a filter that matches only a deadline at least
- *    {@link LOCKOUT_EXTENSION_INTERVAL_MS} old, and when it matches nothing there
- *    is nothing more to do.
- * 2. **Read back which episode won.** Pinned to the PRIMARY: `MONGODB_URI` is the
+ * The SECOND FACTOR differs twice. A running lockout is never extended, because it
+ * is refused before a code is read. One that has ended starts over: the attempt is
+ * the first of a fresh ten, with no deadline, episode or mail stamp left, because
+ * codes fail for honest reasons (a phone clock that is off) and the password is
+ * already proven at that step.
+ *
+ * `$ifNull` keeps an episode that exists and mints one only where there is none, so
+ * exactly one of N concurrent attempts starts it and the link already in the
+ * owner's inbox survives a re-lock. Every instant is passed in: the caller reads
+ * the returned row against the same ones.
+ */
+function reservationStage(
+  factor: LockoutFactor,
+  { now, deadline, extendBefore }: ReservationTimes,
+): { $set: Record<string, unknown> } {
+  const paths = FACTOR_PATHS[factor];
+  const attempts = `$${paths.attempts}`;
+  const until = `$${paths.until}`;
+  const running = { $gt: [until, now] };
+  const episode = { $ifNull: [`$${paths.episode}`, crypto.randomUUID()] };
+  const oneMoreThan = (counted: unknown) => ({
+    $min: [{ $add: [counted, 1] }, MAX_LOGIN_ATTEMPTS],
+  });
+
+  if (factor === 'second_factor') {
+    const state = '$secondFactorLockout';
+    // A missing deadline sorts below every date, so "has ended" asks for one first.
+    const ended = { $and: [{ $gt: [until, null] }, { $lte: [until, now] }] };
+    const count = oneMoreThan({ $cond: [ended, 0, { $ifNull: [attempts, 0] }] });
+    const counted = {
+      $mergeObjects: [
+        { $cond: [ended, {}, { $ifNull: [state, {}] }] },
+        { failedAttempts: count },
+        {
+          $cond: [
+            { $gte: [count, MAX_LOGIN_ATTEMPTS] },
+            { until: deadline, episodeId: episode },
+            {},
+          ],
+        },
+      ],
+    };
+    return { $set: { secondFactorLockout: { $cond: [running, state, counted] } } };
+  }
+
+  const count = oneMoreThan({ $ifNull: [attempts, 0] });
+  const setsDeadline = {
+    $cond: [running, { $lt: [until, extendBefore] }, { $gte: [count, MAX_LOGIN_ATTEMPTS] }],
+  };
+  return {
+    $set: {
+      [paths.attempts]: { $cond: [running, attempts, count] },
+      [paths.until]: { $cond: [setsDeadline, deadline, until] },
+      [paths.episode]: { $cond: [setsDeadline, episode, `$${paths.episode}`] },
+    },
+  };
+}
+
+async function reserve(
+  userId: mongoose.Types.ObjectId | null,
+  factor: LockoutFactor,
+): Promise<AttemptReservation> {
+  const times = reservationTimes();
+  const found = await User.findOneAndUpdate(
+    // Never on an account being erased: the erasure must find the row as it left it.
+    { _id: userId, deletionPending: { $ne: true } },
+    [reservationStage(factor, times)],
+    // `updatePipeline`: Mongoose takes a pipeline only when asked to, because it does
+    // not cast one. `timestamps: false`: it would append `updatedAt` to the pipeline,
+    // and a locked account must cost no modified row between two extensions.
+    { returnDocument: 'before', updatePipeline: true, timestamps: false },
+  ).select(FACTOR_PATHS[factor].projection);
+  if (!found) return NOTHING_RESERVED;
+
+  // The same decisions as the stage above, on the row it started from.
+  const { failedAttempts, until } = factorStateOf(found, factor);
+  if (until && until > times.now) {
+    const extended = factor === 'password' && until < times.extendBefore;
+    return {
+      kind: 'locked',
+      attempts: MAX_LOGIN_ATTEMPTS,
+      deadlineSet: extended ? times.deadline : null,
+      endedUntil: null,
+    };
+  }
+  const startsOver = factor === 'second_factor' && until !== undefined;
+  const attempts = Math.min((startsOver ? 0 : failedAttempts) + 1, MAX_LOGIN_ATTEMPTS);
+  return {
+    kind: 'counted',
+    attempts,
+    deadlineSet: attempts === MAX_LOGIN_ATTEMPTS ? times.deadline : null,
+    endedUntil: factor === 'password' ? (until ?? null) : null,
+  };
+}
+
+/**
+ * Counts ONE attempt on `factor`, BEFORE the credential it brings is compared.
+ *
+ * Counting a failure after the comparison bounded nothing: every request that had
+ * read the account before the threshold was stored still had its guess checked. With
+ * the count first, no more than {@link MAX_LOGIN_ATTEMPTS} credentials are ever
+ * being compared for one budget, however many requests arrive together.
+ *
+ * The caller compares, and then settles the reservation in one of two ways: a right
+ * credential undoes it ({@link refundAttempt}), a wrong one keeps it and announces a
+ * lockout it started ({@link announceLock}). A process that dies in between leaves
+ * one attempt counted, which is the safe side.
+ */
+export async function reserveAttempt(
+  userId: mongoose.Types.ObjectId,
+  factor: LockoutFactor,
+): Promise<AttemptReservation> {
+  return reserve(userId, factor);
+}
+
+/**
+ * The same awaited round trip {@link reserveAttempt} makes for a password, for a
+ * login that named no account or one being erased: it can match nothing, so an
+ * unregistered address costs what a registered one does and writes nothing.
+ */
+export async function reserveNothing(): Promise<AttemptReservation> {
+  return reserve(null, 'password');
+}
+
+/**
+ * Undoes exactly the attempt `reservation` counted, for a credential that was right.
+ *
+ * - The attempt started a lockout: matched on the deadline it wrote, so a lockout
+ *   that is no longer its own (extended since, or discharged and started again) is
+ *   left alone.
+ * - It found a password lockout that had ended: that lockout was served, and a right
+ *   password discharges it whole, counter included.
+ * - Otherwise one is taken off the counter, unless something cleared it meanwhile.
+ *
+ * Every other attempt counted in between keeps its place.
+ */
+export async function refundAttempt(
+  userId: mongoose.Types.ObjectId,
+  factor: LockoutFactor,
+  { kind, deadlineSet, endedUntil }: AttemptReservation,
+): Promise<void> {
+  if (kind !== 'counted') return;
+  const paths = FACTOR_PATHS[factor];
+
+  if (endedUntil !== null) {
+    await User.updateOne(
+      { _id: userId, [paths.until]: deadlineSet ?? endedUntil },
+      lockoutClearUpdate(factor),
+      { timestamps: false },
+    );
+    return;
+  }
+  // Its own lockout is recognised by the deadline it wrote and goes with the attempt.
+  const armed = deadlineSet !== null;
+  const mine = {
+    _id: userId,
+    ...(armed ? { [paths.until]: deadlineSet } : { [paths.attempts]: { $gt: 0 } }),
+  };
+  const attempts = `$${paths.attempts}`;
+  if (factor === 'password') {
+    // Never below zero: the counter may have been cleared since some of the attempts
+    // taken back before this one were counted.
+    const count = { $max: [{ $subtract: [attempts, 1] }, 0] };
+    const lock = [paths.until, paths.episode, paths.notified];
+    await User.updateOne(
+      mine,
+      [{ $set: { [paths.attempts]: count } }, ...(armed ? [{ $unset: lock }] : [])],
+      { updatePipeline: true, timestamps: false },
+    );
+    return;
+  }
+  // The second factor's state exists only while there is something to remember: the
+  // last attempt taken back removes it, unless a lockout started meanwhile.
+  const last = { $lte: [attempts, 1] };
+  const left = { failedAttempts: { $subtract: [attempts, 1] } };
+  const state = armed
+    ? { $cond: [last, '$$REMOVE', left] }
+    : {
+        $cond: [
+          { $and: [last, { $not: [`$${paths.until}`] }] },
+          '$$REMOVE',
+          { $mergeObjects: ['$secondFactorLockout', left] },
+        ],
+      };
+  await User.updateOne(mine, [{ $set: { secondFactorLockout: state } }], {
+    updatePipeline: true,
+    timestamps: false,
+  });
+}
+
+/**
+ * Guarantees that a usable unlock link is outstanding for the lockout `reservation`
+ * started or extended, and does nothing for one that did neither.
+ *
+ * Called only AFTER the comparison. The attempt that reaches the threshold may still
+ * turn out right, and then there is no lockout to mail about. An attempt that
+ * extended a running password lockout calls it whether its password was right or
+ * wrong, so the two cost the same, and an owner under steady guessing never holds
+ * only expired links.
+ *
+ * 1. **Read back which episode won.** Pinned to the PRIMARY: `MONGODB_URI` is the
  *    operator's, and a `readPreference=secondaryPreferred` on it would make this
- *    a read that may predate the write above — the account would be locked with
+ *    a read that may predate the reserving write — the account would be locked with
  *    NO unlock link ever mailed. The episode path is `select: false`, so it is
  *    asked for by name.
- * 3. **Claim the mail.** A link is "outstanding" only while it will still verify
- *    at the moment the new lockout ends, i.e. while
+ * 2. **Claim the mail.** A link is "outstanding" only while it will still verify
+ *    at the moment the lockout ends, i.e. while
  *    `notifiedAt >= until - UNLOCK_TOKEN_TTL_MS`. The claim is a filter rather
  *    than a read-then-write so exactly one concurrent request wins it, and it is
  *    scoped to the episode it would mail for, so a discharge in the gap declines
@@ -243,35 +489,17 @@ function signUnlockToken(userId: string, episodeId: string, factor: LockoutFacto
  * Several live tokens can name one episode and that is harmless: they are the
  * same capability, and the first one spent clears the episode and kills the rest.
  */
-async function lockFactor(
+export async function announceLock(
   userId: mongoose.Types.ObjectId,
   email: string,
   factor: LockoutFactor,
-  extraFilter: Record<string, unknown> = {},
+  { deadlineSet: until }: AttemptReservation,
 ): Promise<void> {
+  if (until === null) return;
   const paths = FACTOR_PATHS[factor];
-  const now = new Date();
-  const until = new Date(now.getTime() + LOCKOUT_DURATION_MS);
-
-  const locked = await User.updateOne(
-    { _id: userId, ...extraFilter },
-    [
-      {
-        $set: {
-          [paths.until]: until,
-          [paths.episode]: { $ifNull: [`$${paths.episode}`, crypto.randomUUID()] },
-        },
-      },
-    ],
-    // Mongoose refuses an update pipeline unless it is asked for by name, because
-    // it does not cast one. Nothing here needs casting: `until` is already a
-    // `Date` and the minted identity is already a string.
-    { updatePipeline: true },
-  );
-  if (locked.matchedCount === 0) return;
 
   const current = await User.findById(userId).read('primary').select(paths.projection);
-  // Deleted, or discharged since that write: there is no episode to name, and a
+  // Deleted, or discharged since the reserving write: there is no episode to name, and a
   // link bound to the empty string would match every account with no episode.
   const episodeId = current ? unlockEpisodeOf(current, factor) : undefined;
   if (!episodeId) return;
@@ -285,7 +513,7 @@ async function lockFactor(
         { [paths.notified]: { $lt: new Date(until.getTime() - UNLOCK_TOKEN_TTL_MS) } },
       ],
     },
-    { $set: { [paths.notified]: now } },
+    { $set: { [paths.notified]: new Date() } },
   );
   if (!claimed) return;
 
@@ -316,96 +544,6 @@ async function lockFactor(
       });
     }
   });
-}
-
-/**
- * Records ONE failed attempt on `factor`'s state, locks that factor when the
- * counter reaches {@link MAX_LOGIN_ATTEMPTS}, and returns the counter.
- *
- * The increment is capped: it matches only a counter below the threshold, so a
- * counter never grows past MAX however long guessing continues. For the
- * password, a counter left AT the threshold by a lockout that expired unserved
- * (nobody presented the right credential after the deadline) re-locks on the
- * next failure, which is the brake working. A served lockout is discharged at that factor's own step:
- * the password's only by a correct password, the second factor's by the next
- * code check (the master password is already proven there), before the code
- * is read.
- *
- * Called only for a factor that is NOT locked: a locked password answers
- * unproven clients through {@link extendPasswordLockout}, and a locked second
- * factor refuses before a code is read.
- */
-export async function registerFailedAuthAttempt(
-  userId: mongoose.Types.ObjectId,
-  email: string,
-  factor: LockoutFactor,
-): Promise<number> {
-  const paths = FACTOR_PATHS[factor];
-  const incremented = await User.findOneAndUpdate(
-    {
-      _id: userId,
-      $or: [{ [paths.attempts]: { $lt: MAX_LOGIN_ATTEMPTS } }, { [paths.attempts]: null }],
-    },
-    { $inc: { [paths.attempts]: 1 } },
-    { returnDocument: 'after' },
-  ).select(paths.projection);
-
-  // No match means the counter is already at the cap (or the account is gone, in
-  // which case the lock below matches nothing and returns).
-  const attempts = incremented
-    ? factorStateOf(incremented, factor).failedAttempts
-    : MAX_LOGIN_ATTEMPTS;
-  if (attempts < MAX_LOGIN_ATTEMPTS) return attempts;
-
-  await lockFactor(userId, email, factor);
-  return attempts;
-}
-
-/**
- * The bounded accounting of an unproven login during a running PASSWORD
- * lockout: no increment (the counter is already at the cap), and the deadline
- * pushed out at most once per {@link LOCKOUT_EXTENSION_INTERVAL_MS}, so the
- * lockout lasts as long as the guessing does while costing one modified write a
- * minute. When the extension happens it also re-runs the mail claim, so a usable
- * link stays outstanding however long the lockout is renewed (the claim itself
- * limits that to one mail per `UNLOCK_TOKEN_TTL_MS - LOCKOUT_DURATION_MS`).
- */
-export async function extendPasswordLockout(
-  userId: mongoose.Types.ObjectId,
-  email: string,
-): Promise<void> {
-  const threshold = new Date(Date.now() + LOCKOUT_DURATION_MS - LOCKOUT_EXTENSION_INTERVAL_MS);
-  await lockFactor(userId, email, 'password', { lockoutUntil: { $lt: threshold } });
-}
-
-/**
- * The same awaited round trip {@link extendPasswordLockout} makes, for a login
- * that named no account: a conditional write that cannot match anything, so an
- * unregistered address costs what a locked one does and writes nothing.
- */
-export async function extendNothing(): Promise<void> {
-  await User.updateOne(
-    { _id: null, lockoutUntil: { $lt: new Date(0) } },
-    [{ $set: { lockoutUntil: new Date(0) } }],
-    { updatePipeline: true },
-  );
-}
-
-/**
- * Discharges a SERVED second-factor lockout: the deadline has passed while the
- * counter still sits at the cap. Conditional on the deadline being past, so a
- * concurrent re-lock is never wiped. Without it the first wrong code after the
- * wait would re-lock at once, and TOTP fails systematically (a drifted clock, a
- * replayed step), so a user would be kept out by their own phone.
- */
-export async function dischargeServedSecondFactor(
-  userId: mongoose.Types.ObjectId,
-  now: Date,
-): Promise<void> {
-  await User.updateOne(
-    { _id: userId, 'secondFactorLockout.until': { $lte: now } },
-    lockoutClearUpdate('second_factor'),
-  );
 }
 
 /**

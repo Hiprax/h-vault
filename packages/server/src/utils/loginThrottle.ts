@@ -91,11 +91,6 @@ export function recordFailedLoginAttempt(email: string): number {
   return count;
 }
 
-/** Clears the count for `email` (called once credentials verify successfully). */
-export function resetLoginAttempts(email: string): void {
-  attempts.delete(normalizeEmail(email));
-}
-
 /** Current count for `email`; 0 when untracked or expired. */
 export function peekLoginAttempts(email: string): number {
   const entry = attempts.get(normalizeEmail(email));

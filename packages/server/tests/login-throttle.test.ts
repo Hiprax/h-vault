@@ -11,7 +11,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   recordFailedLoginAttempt,
-  resetLoginAttempts,
   peekLoginAttempts,
   loginThrottleSize,
   clearLoginThrottle,
@@ -53,39 +52,9 @@ describe('loginThrottle', () => {
     });
   });
 
-  describe('peek and reset', () => {
+  describe('peek and clear', () => {
     it('peeks 0 for an email that was never recorded', () => {
       expect(peekLoginAttempts('unknown@example.com')).toBe(0);
-    });
-
-    it('resets a single email back to 0 without touching the others', () => {
-      recordFailedLoginAttempt('a@example.com');
-      recordFailedLoginAttempt('a@example.com');
-      recordFailedLoginAttempt('b@example.com');
-
-      resetLoginAttempts('a@example.com');
-
-      expect(peekLoginAttempts('a@example.com')).toBe(0);
-      expect(peekLoginAttempts('b@example.com')).toBe(1);
-    });
-
-    it('restarts at 1 after a reset', () => {
-      recordFailedLoginAttempt('a@example.com');
-      recordFailedLoginAttempt('a@example.com');
-      resetLoginAttempts('a@example.com');
-
-      expect(recordFailedLoginAttempt('a@example.com')).toBe(1);
-    });
-
-    it('tolerates resetting an email that was never recorded', () => {
-      recordFailedLoginAttempt('tracked@example.com');
-
-      resetLoginAttempts('never@example.com');
-
-      // Absent from the map: reads as zero, is not created as an entry, and
-      // the unrelated email's counter is untouched.
-      expect(peekLoginAttempts('never@example.com')).toBe(0);
-      expect(peekLoginAttempts('tracked@example.com')).toBe(1);
     });
 
     it('clears every tracked email', () => {

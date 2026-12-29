@@ -3,7 +3,6 @@ import bcrypt from 'bcryptjs';
 import { ErrorHandler, httpErrors } from '@hiprax/errors';
 import { User } from '../models/User.js';
 import { Folder } from '../models/Folder.js';
-import { JobLock } from '../models/JobLock.js';
 import { acquireJobLock, releaseJobLock } from './jobLock.js';
 import { createModuleLogger, errorMessage } from './logger.js';
 import { withdrawCountedRow, type CountedKind } from './vaultQuota.js';
@@ -257,11 +256,13 @@ export function assertTenantRowLive<T extends { deletionPending?: boolean | unde
  * what the generation check is for, nor about one that CRASHED, which is what
  * the fence read is for.
  *
- * ## What it costs the probe
+ * ## The sign-in that recovers a crashed rotation
  *
- * {@link isVaultRotationLockHeld} can no longer read a held lock as "a rotation
- * is live"; it reads it as "some holder is mid-span". That is the fail-closed
- * direction for its one caller and is spelled out there.
+ * `authController.login` takes it too, for the one write that lowers a fence a
+ * crashed rotation left raised, through {@link tryAcquireVaultRotationLock}. It is
+ * not counted among the five: it checks no vault key and seals nothing, and it gives
+ * way instead of refusing. A held lock does not mean "a rotation is live", only that
+ * some holder is mid-span, and then the clean-up waits for the next sign-in.
  */
 export function vaultRotationLockName(userId: string): string {
   return `vault-rotation:${userId}`;
@@ -293,10 +294,10 @@ export function vaultRotationLockName(userId: string): string {
  * master-password change specifically that is not a new cost: a crashed rotation
  * also leaves `rotationInProgress` raised, and the fence refuses that endpoint
  * until a LOGIN lowers it — which cannot happen until this same TTL lapses,
- * because login crash-recovery declines while the lock is live.
+ * because login crash-recovery gives way while the lock is live.
  *
  * Module-private, exactly like {@link VAULT_ROTATION_LOCK_BUSY_MESSAGE} below
- * and for the same reason: {@link acquireVaultRotationLock} is the ONE thing
+ * and for the same reason: {@link tryAcquireVaultRotationLock} is the ONE thing
  * that applies it, so there is nothing outside this file that may legitimately
  * read it — and an export nobody imports is how a second, divergent TTL gets
  * introduced at a call site. Other modules refer to it by NAME in prose, which
@@ -367,7 +368,7 @@ const VAULT_ROTATION_LOCK_BUSY_MESSAGE =
  *   written.
  */
 export async function acquireVaultRotationLock(userId: string): Promise<string> {
-  const lockId = await acquireJobLock(vaultRotationLockName(userId), VAULT_ROTATION_LOCK_TTL_MS);
+  const lockId = await tryAcquireVaultRotationLock(userId);
   if (lockId === null) {
     throw httpErrors.conflict(VAULT_ROTATION_LOCK_BUSY_MESSAGE);
   }
@@ -375,7 +376,15 @@ export async function acquireVaultRotationLock(userId: string): Promise<string> 
 }
 
 /**
- * Releases a lock taken with {@link acquireVaultRotationLock}.
+ * The same lock for a caller that gives way instead of refusing: `null` when another
+ * holder has it. For sign-in, which must never fail because somebody is mid-span.
+ */
+export async function tryAcquireVaultRotationLock(userId: string): Promise<string | null> {
+  return acquireJobLock(vaultRotationLockName(userId), VAULT_ROTATION_LOCK_TTL_MS);
+}
+
+/**
+ * Releases a lock taken with either of the two functions above.
  *
  * Scoped to the acquisition id by `releaseJobLock`, so a holder whose TTL lapsed
  * mid-span cannot free the lock a later holder has since taken.
@@ -494,48 +503,6 @@ export function documentInitLockName(userId: string): string {
  */
 export function documentCompleteLockName(userId: string, uploadId: string): string {
   return `document-complete:${userId}:${uploadId}`;
-}
-
-/**
- * True while SOME holder of {@link vaultRotationLockName} is mid-span for
- * `userId` — which includes, but is no longer limited to, a vault-key rotation
- * that is actively processing.
- *
- * `bulkReEncrypt` acquires the JobLock BEFORE it raises the `rotationInProgress`
- * flag and releases it AFTER clearing that flag, so a live rotation holds this
- * lock for the entire flag-true window; a rotation that crashed mid-flight leaves
- * a lock whose `expiresAt` has passed (the TTL reaper may not have removed the
- * row yet, hence the explicit `expiresAt` range predicate rather than mere
- * existence).
- *
- * This is the discriminator login crash-recovery needs. `rotationInProgress`
- * doubles as the live write-fence read by {@link assertVaultNotRotating}, so
- * login must clear it ONLY for a genuinely crashed rotation (no live lock) and
- * never for one still in progress — clearing a live fence would readmit a
- * second session's stale-key write that the rotation's enumerated set does not
- * cover, stranding that row under the superseded key.
- *
- * ## The implication that runs one way only
- *
- * "A live rotation holds this lock" is still true. "This lock is held, therefore
- * a rotation is live" is NOT, and has not been since the lock acquired its other
- * four holders (see {@link vaultRotationLockName}). What the caller gets from a
- * `true` answer is therefore weaker than it used to be: it means "do not touch
- * the flag right now", not "a rotation is running". That is the direction the
- * one caller needs. An import, a restore, a completion or a password change
- * holding the lock makes login recovery DEFER the cleanup of a stuck flag to the
- * next login, which is free — those holders are all refused by that same stuck
- * flag anyway, so none of them can hold the lock for long while it is raised,
- * and the flag's cleanup has never been urgent. The opposite error, clearing a
- * live rotation's fence, is the one that costs a row, and this predicate still
- * cannot make it.
- */
-export async function isVaultRotationLockHeld(userId: string): Promise<boolean> {
-  const lock = await JobLock.exists({
-    jobName: vaultRotationLockName(userId),
-    expiresAt: { $gt: new Date() },
-  });
-  return lock !== null;
 }
 
 /**
