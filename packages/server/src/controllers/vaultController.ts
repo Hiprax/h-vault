@@ -994,8 +994,9 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
 
   // The byte quota's touch (F-24): installs a missing counter and marks the account
   // busy for the recount BEFORE any row is rewritten. A rotation is never refused
-  // for size (its growth is bounded by one request body, which the completeness
-  // check makes cover every row); its exact change is counted below.
+  // for size: each one can add up to one request body, and repeated ones can add
+  // more, because an omitted `passwordHistory` keeps the stored one. Its exact change
+  // is counted below.
   let quotaDelta = 0;
   try {
     await reserveVaultWrite(userId, { bytes: 0 });

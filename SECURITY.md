@@ -947,17 +947,22 @@ list (at most 500 small rows) is answered whole and holds no slot.
 Every account's vault items and folders count against **one storage quota**
 (`VAULT_STORAGE_QUOTA_MB_PER_USER`, 512 MB by default), trashed ones included until they are
 purged; documents have their own. A change that would grow the vault past it is refused (400,
-"Storage limit reached"), and a change that does not grow it never is, however far over the
-quota the account is: deleting, purging, emptying the trash, shrinking an entry, rotating or
-re-sealing the vault key, and every read keep working. A backup restore that runs out of room
-restores what fits and reports the rest as `storage_limit`.
+"Storage limit reached"), except a vault key rotation or re-seal (see below). A change that adds
+no item or folder and makes none larger never is, however far over the quota the account is:
+deleting, purging, emptying the trash, shrinking an entry, and every read keep working. A backup
+restore that runs out of room restores what fits and reports the rest as `storage_limit`.
 
 The server keeps a running count per account and decides each growing write against it with one
 conditional update before the first row is written, so concurrent requests cannot together take
 an account past the quota. What this does not bound exactly:
 
-- **A rotation or re-seal is never refused**, so an account can end one rotation above its quota
-  by that rotation's own growth (at most one request body, 30 MB). It can then only shrink.
+- **A rotation or re-seal is never refused for the quota**, so each one can take an account above
+  it, or further above it, by its own growth (at most one request body, 30 MB). The app's own
+  rotations write the same entries again and add at most a few bytes for each field still in the
+  older format. A client other than the app can send larger entries and can repeat this: the names
+  and contents of all entries must fit in one request, but the old passwords kept with them can
+  add up over several, to the limit of each entry. Every other change that adds an entry or makes
+  one larger is checked against the quota before it is written.
 - **The count can drift** when the server stops between writing a row and counting it, or when a
   write's outcome is unknown (the count then keeps the reservation, which errs towards refusing
   early). An hourly job recounts accounts that have been quiet for ten minutes from what the

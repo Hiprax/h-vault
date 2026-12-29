@@ -22,9 +22,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
-- **The API documentation names the right request for storing a new vault key's copy after a rotation (server).** It said `POST /backup/change-password`; the route is `PUT`. The entries for a rotation and a restore now also list the answers to a body that is too large (413) or in an encoding the server does not read (415).
+- **The API documentation names the right request for storing a new vault key's copy after a rotation (server).** It said `POST /backup/change-password`; the route is `PUT`. The entries for a rotation and a restore now also list the answers to a body that is too large (413) or in an encoding the server does not read (415). The account's storage quota is now described as it works: a vault key rotation is not refused for it.
 - **Requests with an empty `User-Agent` header are recorded in the audit log (server).** Most of their entries were refused by the database model and lost, with an error in the server's log. They now say `unknown`, as they do when the header is missing.
-- **A backup too large to be restored is no longer made (server, deployment).** `BACKUP_MAX_SIZE_MB` could be set up to 100 although a restore accepts at most 25 MB. A larger value is now lowered to 25 at startup, with a warning in the log; a vault whose backup would be larger is told so when the backup is made, instead of when it is needed.
+- **A vault backup over the 25 MB a restore accepts is no longer made (server, deployment).** `BACKUP_MAX_SIZE_MB` could be set up to 100 although a restore accepts at most 25 MB. A larger value is now lowered to 25 at startup, with a warning in the log; a vault whose backup would be larger is told so when the backup is made, instead of when it is needed. The number of entries is not checked when the backup is made: a restore still refuses more than 10,000 items and folders together.
 
 ### Security
 

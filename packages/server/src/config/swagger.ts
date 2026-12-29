@@ -494,7 +494,7 @@ const RESEAL_LOCK_BUSY =
  * `ValidationError` response, whose shape the quota refusal shares.
  */
 const VAULT_QUOTA_NOTE =
-  'A write that would grow the vault past the account storage quota (`VAULT_STORAGE_QUOTA_MB_PER_USER`, counting the items and folders the account stores, trashed ones included until they are purged) is refused with 400 and the message "Storage limit reached: delete items or empty the trash to make room, then try again. ...". A write that does not grow the vault is never refused for the quota.';
+  'A write that would grow the vault past the account storage quota (`VAULT_STORAGE_QUOTA_MB_PER_USER`, counting the items and folders the account stores, trashed ones included until they are purged) is refused with 400 and the message "Storage limit reached: delete items or empty the trash to make room, then try again. ...". A write that adds no item or folder and makes none larger is never refused for the quota.';
 
 /**
  * The per-account row caps (F-15), said once for the two creates that spend one.
@@ -1289,7 +1289,7 @@ export const swaggerSpec: JsonObject = {
             type: 'integer',
             minimum: 0,
             description:
-              'The storage quota in bytes (VAULT_STORAGE_QUOTA_MB_PER_USER). A write that would take vaultBytes past it is refused with 400; a write that does not grow the vault never is.',
+              'The storage quota in bytes (VAULT_STORAGE_QUOTA_MB_PER_USER). A write that would take vaultBytes past it is refused with 400, except a vault key rotation or re-seal; a write that adds no item or folder and makes none larger never is.',
           },
           settings: { $ref: '#/components/schemas/UserSettings' },
           createdAt: { type: 'string', format: 'date-time' },

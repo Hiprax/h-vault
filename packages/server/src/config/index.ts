@@ -478,10 +478,10 @@ const envSchema = z
     DOCUMENT_STORAGE_QUOTA_MB_PER_USER: z.coerce.number().int().min(1).max(1_048_576).default(2048),
     // Per-account quota over the VAULT, in MB (F-24): the bytes every vault item and
     // folder row occupies, trashed rows included until they are purged. Documents
-    // have their own quota above. A write that would cross it is refused; nothing
-    // that does not grow the vault (a delete, a purge, a rotation) ever is. The
-    // default fits the largest vault the per-account row caps allow at typical item
-    // sizes many times over.
+    // have their own quota above. A write that would cross it is refused, except a
+    // vault key rotation or re-seal; one that adds no row and makes none larger (a
+    // delete, a purge) never is. The default fits the largest vault the per-account
+    // row caps allow at typical item sizes many times over.
     VAULT_STORAGE_QUOTA_MB_PER_USER: z.coerce.number().int().min(1).max(1_048_576).default(512),
     // How long an account whose address was never verified is kept (F-21). Such an
     // account cannot sign in, but it holds its address: whoever registered first,
