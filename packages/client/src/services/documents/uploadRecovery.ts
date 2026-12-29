@@ -36,6 +36,9 @@
  *    a minute: a restarting app during a deploy, and the inner nginx turns the
  *    app's own 503 into a 502 without `Retry-After`.
  *  - **Server** (any other 5xx) keeps the original 1 s / 2 s / 4 s.
+ *  - **Spent** (a part's 409 with the shared `DOCUMENT_TRANSFER_BUDGET_MESSAGE`): the
+ *    upload has sent every byte the server will take for it, so no retry of it can
+ *    succeed. The store cancels it and starts the file again, once.
  *  - 404 and a session that is over abandon; 429 and every other refusal fail
  *    resumably; anything that is not an HTTP failure at all fails at once, so no
  *    bug in this client can turn into an endless loop.
@@ -48,7 +51,7 @@
  */
 
 import { isAxiosError } from 'axios';
-import { documentUploadResponseSchema } from '@hvault/shared';
+import { DOCUMENT_TRANSFER_BUDGET_MESSAGE, documentUploadResponseSchema } from '@hvault/shared';
 import { ensureCsrfToken } from '../api/client.js';
 import {
   completeDocumentUploadApi,
@@ -139,6 +142,8 @@ export const LEDGER_UNREADABLE_MESSAGE =
   "The server's record of this upload could not be read, so it was not resumed. Select Retry to try again.";
 export const FILE_UNREADABLE_MESSAGE =
   'The file could not be read any more (it may have been moved, changed or deleted). Choose it again to upload it.';
+export const TRANSFER_SPENT_MESSAGE =
+  'This upload had to be sent too many times to be continued. Upload the file again.';
 export const GENERIC_UPLOAD_MESSAGE = 'The upload stopped. Select Retry to try again.';
 
 /**
@@ -163,6 +168,20 @@ export class UnresumableUploadError extends Error {
   ) {
     super(describeUploadFailure(cause, step));
     this.name = 'UnresumableUploadError';
+  }
+}
+
+/**
+ * The server will take no more bytes for this upload. Never seen outside the store,
+ * which starts the file again once or reports it through {@link toStoppedError}.
+ */
+export class TransferBudgetSpentError extends Error {
+  constructor(
+    readonly uploadId: string,
+    readonly cause: unknown,
+  ) {
+    super(TRANSFER_SPENT_MESSAGE);
+    this.name = 'TransferBudgetSpentError';
   }
 }
 
@@ -220,6 +239,9 @@ function quoting(before: string, server: string, after: string): string {
 /** `error` as an {@link UploadStoppedError}, keeping one that already is. */
 export function toStoppedError(error: unknown, step: RecoveryStep = 'part'): UploadStoppedError {
   if (error instanceof UploadStoppedError) return error;
+  if (error instanceof TransferBudgetSpentError) {
+    return new UploadStoppedError(error.message, error.cause);
+  }
   return new UploadStoppedError(describeUploadFailure(error, step), error);
 }
 
@@ -247,7 +269,8 @@ interface AttemptRecord {
   ourAbort: 'offline' | 'manual' | null;
 }
 
-type Verdict = 'unreached' | 'interrupted' | 'gateway' | 'server' | 'stale' | 'fail' | 'abandon';
+type Verdict =
+  'unreached' | 'interrupted' | 'gateway' | 'server' | 'stale' | 'spent' | 'fail' | 'abandon';
 
 function isBrowserOnline(): boolean {
   return navigator.onLine;
@@ -274,6 +297,13 @@ export function classifyFailure(
   if (status >= 500) return 'server';
   if (step === 'complete' && status === 409) {
     return staleVaultKeyVersion(error) === null ? 'gateway' : 'stale';
+  }
+  if (
+    step === 'part' &&
+    status === 409 &&
+    getApiErrorMessage(error, '') === DOCUMENT_TRANSFER_BUDGET_MESSAGE
+  ) {
+    return 'spent';
   }
   return 'fail';
 }
@@ -433,6 +463,7 @@ export async function retryStep<T>(
       const verdict = classifyFailure(error, step, record);
       if (verdict === 'abandon') throw new UnresumableUploadError(error, step);
       if (verdict === 'stale') throw error;
+      if (verdict === 'spent') throw new TransferBudgetSpentError(ctx.uploadId, error);
       if (verdict === 'fail') throw toStoppedError(error, step);
 
       if (verdict === 'unreached') {

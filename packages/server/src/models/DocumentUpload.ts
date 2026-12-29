@@ -52,6 +52,21 @@ interface IDocumentUploadPart {
   etag?: string | undefined;
   /** The stored size of the part, which is one sealed segment. */
   bytes: number;
+  /**
+   * The SHA-256 the SERVER computed over the bytes the engine accepted, so a re-send
+   * of the same bytes is acknowledged without storing them again (the engine keeps
+   * every copy of a part until the upload ends).
+   *
+   * ABSENT on an entry written before the field existed, and withdrawn while another
+   * send of the part is under way: a present digest means "the engine holds exactly
+   * these bytes", and a send whose outcome is unknown may have replaced them.
+   *
+   * That holds for sends of one part made one after another, as the browser makes
+   * them. Two DIFFERENT sends of the same part that overlap are recorded in the order
+   * their answers arrive, which need not be the order the engine kept them in, so the
+   * entry can describe the copy that lost. Only that caller's own upload is affected.
+   */
+  digest?: string | undefined;
 }
 
 // ----- Main Interface -----
@@ -113,6 +128,15 @@ export interface IDocumentUpload extends IWrappedDekFields, IStreamFramingFields
   parts: IDocumentUploadPart[];
   /** The sum of `parts[].bytes`, kept for the quota check against bytes actually received. */
   receivedBytes: number;
+  /**
+   * Bytes this upload has asked the engine to store, over every attempt: charged
+   * before the engine is called, and given back only for a failure
+   * `isDefiniteStorageFailure` names. `receivedBytes` cannot stand in for it, because a re-sent part replaces
+   * its ledger entry while the engine keeps the earlier copy as well.
+   *
+   * ABSENT on a row opened before the field existed, and reads as 0.
+   */
+  attemptedBytes?: number | undefined;
   folderId?: Types.ObjectId | undefined;
   createdAt: Date;
   /**
@@ -150,6 +174,9 @@ const documentUploadPartSchema = new Schema<IDocumentUploadPart>(
       min: DOCUMENT_TAG_BYTES,
       max: DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
     },
+    // 64 hexadecimal characters, computed by the part handler and never taken from
+    // the client. Not defaulted: its absence means "nothing vouches for this part".
+    digest: { type: String, maxlength: 64, default: undefined },
   },
   { _id: false },
 );
@@ -174,6 +201,8 @@ const documentUploadSchema = new Schema<IDocumentUpload>(
     vaultKeyVersion: { type: Number, required: true, min: 0 },
     parts: { type: [documentUploadPartSchema], default: [] },
     receivedBytes: { type: Number, required: true, default: 0, min: 0 },
+    // NOT `required`: a row an earlier release opened has none, and must go on working.
+    attemptedBytes: { type: Number, default: 0, min: 0 },
     folderId: { type: Schema.Types.ObjectId, ref: 'Folder', default: undefined },
     expiresAt: { type: Date, required: true },
   },

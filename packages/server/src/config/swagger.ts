@@ -2614,7 +2614,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'Store one sealed segment',
         description:
-          'Stores one part of a transfer. The body is the raw sealed segment as application/octet-stream, `Content-Length` is required (411 without it), and `x-hv-part-sha256` carries the SHA-256 the server recomputes over the bytes it received. Every part must be exactly the size the declaration of the transfer frames: the ciphertext chunk size for every part but the last, and for the last the declared plaintext length minus the full segments before it, plus one 16-byte tag. The storage engine accepts a short middle part, and one would shift every later segment boundary and leave the document permanently undecryptable, so the server is what refuses it; holding the last part to the declaration also means a transfer can never stage more bytes than init reserved for it. Re-sending a part number replaces its ledger entry rather than adding a second one, which is what makes a retried part safe. Two refusals on this route are about CAPACITY rather than the request: 503 when this account already holds its share of the parts the server buffers at once (retry in a second — the header says so), and a dropped connection when the body does not arrive inside the deadline this route sets for it. Both leave the transfer resumable, and neither stores anything.',
+          'Stores one part of a transfer. The body is the raw sealed segment as application/octet-stream, `Content-Length` is required (411 without it), and `x-hv-part-sha256` carries the SHA-256 the server recomputes over the bytes it received. Every part must be exactly the size the declaration of the transfer frames: the ciphertext chunk size for every part but the last, and for the last the declared plaintext length minus the full segments before it, plus one 16-byte tag. The storage engine accepts a short middle part, and one would shift every later segment boundary and leave the document permanently undecryptable, so the server is what refuses it; holding the last part to the declaration also means the ledger of a transfer can never exceed what init reserved for it. Re-sending a part number replaces its ledger entry rather than adding a second one, which is what makes a retried part safe, and re-sending exactly the bytes already stored is acknowledged without storing them again. The storage engine keeps every other copy it is sent until the transfer ends, so what a transfer sends is counted over all its attempts, and past four times its declared size it is refused with 409 and has to be opened again. Two refusals on this route are about CAPACITY rather than the request: 503 when this account already holds its share of the parts the server buffers at once (retry in a second — the header says so), and a dropped connection when the body does not arrive inside the deadline this route sets for it. Both leave the transfer resumable, and neither stores anything.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         parameters: [
           UPLOAD_ID_PARAM,
@@ -2660,6 +2660,9 @@ export const swaggerSpec: JsonObject = {
             },
           }),
           ...DOCUMENT_ITEM_WRITE_ERRORS,
+          409: errorResponse(
+            'This transfer has sent as many bytes as it may, counted over every attempt, and nothing of this request was stored. Waiting does not help: cancel the transfer and open a new one',
+          ),
           411: errorResponse('The request declared no Content-Length'),
           413: errorResponse('The body is larger than one sealed segment'),
           415: errorResponse('The body was not sent as unencoded application/octet-stream'),

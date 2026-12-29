@@ -77,7 +77,8 @@ const { config } = await import('../src/config/index.js');
 // `getStorage` is deliberately NOT imported here: its two behaviours (the 503 and
 // the memoisation) are asserted against FRESH module instances, because the memo is
 // process-lifetime and the suite runs in shuffled order.
-const { resolveStorageOptions } = await import('../src/services/storage/index.js');
+const { isDefiniteStorageFailure, resolveStorageOptions } =
+  await import('../src/services/storage/index.js');
 
 type S3StorageOptions = Parameters<typeof createS3Provider>[0];
 
@@ -805,6 +806,90 @@ describe('createS3Provider — the one place a storage failure is given a meanin
       tokens: [],
       status: undefined,
     });
+  });
+});
+
+/**
+ * `isDefiniteStorageFailure`, asked about what the provider REALLY throws for each
+ * failure, so a change to the mapping that loses the cause is caught here.
+ */
+describe('services/storage/index — whether a failed write certainly stored nothing', () => {
+  async function failureOf(cause: unknown): Promise<unknown> {
+    sdk.send.mockRejectedValueOnce(cause);
+    return createS3Provider(OPTIONS)
+      .uploadPart(KEY, 'upload-id', 1, Buffer.from('part'))
+      .then(
+        () => expect.fail('the part was stored'),
+        (error: unknown) => error,
+      );
+  }
+
+  it.each([
+    [
+      'a refusal of the request',
+      sdkError('InvalidRequest', { $metadata: { httpStatusCode: 400 } }),
+    ],
+    ['a missing upload', sdkError('NoSuchUpload', { $metadata: { httpStatusCode: 404 } })],
+    ['an engine error', sdkError('InternalError', { $metadata: { httpStatusCode: 500 } })],
+    ['an overloaded engine', sdkError('SlowDown', { $metadata: { httpStatusCode: 503 } })],
+    ['a redirect', sdkError('PermanentRedirect', { $metadata: { httpStatusCode: 301 } })],
+    [
+      'the lowest status that is not a success',
+      sdkError('Odd', { $metadata: { httpStatusCode: 300 } }),
+    ],
+    ['a refused connection', sdkError('Error', { code: 'ECONNREFUSED' })],
+    ['a name that does not resolve', sdkError('Error', { code: 'ENOTFOUND' })],
+    ['a resolver that is busy', sdkError('Error', { code: 'EAI_AGAIN' })],
+    [
+      'a refused connection the SDK wrapped',
+      sdkError('Error', { cause: sdkError('Error', { code: 'ECONNREFUSED' }) }),
+    ],
+  ])('says yes to %s', async (_what, cause) => {
+    expect(isDefiniteStorageFailure(await failureOf(cause))).toBe(true);
+  });
+
+  it.each([
+    // The SDK renames a reset, a broken pipe and both of its timeouts to this one.
+    ['a timeout', sdkError('TimeoutError')],
+    [
+      'a timeout that carries a refused connection',
+      sdkError('TimeoutError', { code: 'ECONNREFUSED' }),
+    ],
+    [
+      'a timeout that carries a status',
+      sdkError('TimeoutError', { $metadata: { httpStatusCode: 500 } }),
+    ],
+    ['a connection reset', sdkError('Error', { code: 'ECONNRESET' })],
+    ['a broken pipe', sdkError('Error', { code: 'EPIPE' })],
+    ['an unreadable success', sdkError('SyntaxError', { $metadata: { httpStatusCode: 200 } })],
+    ['the last status that is a success', sdkError('Odd', { $metadata: { httpStatusCode: 299 } })],
+    ['a failure that says nothing', sdkError('Error')],
+    ['a value that is not an error', 'the engine fell over'],
+  ])('says no to %s', async (_what, cause) => {
+    expect(isDefiniteStorageFailure(await failureOf(cause))).toBe(false);
+  });
+
+  it('says no when the engine accepted the part and only its receipt was missing', async () => {
+    sdk.send.mockResolvedValueOnce({});
+    const failure = await createS3Provider(OPTIONS)
+      .uploadPart(KEY, 'upload-id', 1, Buffer.from('part'))
+      .then(
+        () => expect.fail('the part was stored'),
+        (error: unknown) => error,
+      );
+
+    expect(failure).toMatchObject({ statusCode: 500 });
+    expect(isDefiniteStorageFailure(failure)).toBe(false);
+  });
+
+  it('says no to an error that did not come through the provider', () => {
+    // A bare SDK error, or a stranger with the right fields, was not classified by
+    // the one mapping, so nothing vouches for what it says.
+    expect(isDefiniteStorageFailure(sdkError('Error', { code: 'ECONNREFUSED' }))).toBe(false);
+    expect(
+      isDefiniteStorageFailure({ statusCode: 503, cause: { $metadata: { httpStatusCode: 503 } } }),
+    ).toBe(false);
+    expect(isDefiniteStorageFailure(undefined)).toBe(false);
   });
 });
 

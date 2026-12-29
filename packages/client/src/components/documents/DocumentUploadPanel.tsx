@@ -92,13 +92,24 @@ function reportFailure(
 ): (error: unknown) => void {
   return (error: unknown) => {
     if (error instanceof UploadCancelledError) return;
-    // A start that could not reach the server says so in words, the way every
-    // other request in the client does, rather than as axios's "Network Error".
-    toast({
-      title: describeTransientFailure(error) ?? getApiErrorMessage(error, fallback),
-      type: 'error',
-    });
+    toast({ title: failureSentence(error, fallback), type: 'error' });
   };
+}
+
+/**
+ * A start that could not reach the server says so in words, the way every other
+ * request in the client does, rather than as axios's "Network Error".
+ */
+function failureSentence(error: unknown, fallback: string): string {
+  return describeTransientFailure(error) ?? getApiErrorMessage(error, fallback);
+}
+
+/**
+ * Whether a transfer stopped, as opposed to a start being refused. By NAME: the class
+ * lives in the recovery engine, which this panel only ever loads ahead of time.
+ */
+function isStoppedTransfer(error: unknown): boolean {
+  return error instanceof Error && error.name === 'UploadStoppedError';
 }
 
 /** The details of a selection nothing has been typed into yet. */
@@ -423,7 +434,9 @@ export function DocumentUploadPanel({
       setStarting(false);
       if (clear) clearSelection();
     };
-    const report = reportFailure('The upload could not be started.', toast);
+    const fallback = 'The upload could not be started.';
+    const report = reportFailure(fallback, toast);
+    let registered = false;
     void startUpload({
       source,
       ...described,
@@ -432,6 +445,7 @@ export function DocumentUploadPanel({
       // outside every folder and had to be moved by hand.
       ...(folder === undefined ? {} : { folderId: folder.id }),
       onRegistered: () => {
+        registered = true;
         finishStarting(true);
       },
     }).then(
@@ -441,7 +455,17 @@ export function DocumentUploadPanel({
       (error: unknown) => {
         // A lock or a cancel before registration clears the selection: the vault
         // closed, and nothing was refused. Any other refusal keeps it.
-        finishStarting(error instanceof UploadCancelledError);
+        const cancelled = error instanceof UploadCancelledError;
+        finishStarting(cancelled);
+        if (registered && !cancelled && !isStoppedTransfer(error)) {
+          // The store sent the file again as a new upload and that one was refused at
+          // its start: the selection went with the first, and no row is left to retry.
+          toast({
+            title: `The upload had to start over and could not, so choose the file again. ${failureSentence(error, fallback)}`,
+            type: 'error',
+          });
+          return;
+        }
         report(error);
       },
     );

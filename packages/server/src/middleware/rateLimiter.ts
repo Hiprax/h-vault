@@ -761,6 +761,14 @@ export const DOCUMENT_RATE_LIMIT_WINDOW_MS = FIFTEEN_MINUTES_MS;
  * answered after this limiter has counted it), and an attempt the client abandons
  * mid-body when the browser goes offline may still have been counted. Past the
  * budget the answer is a 429, which stops the transfer resumably and never loops.
+ *
+ * The part handler applies the same number to BYTES (`chargePart`): over all its
+ * attempts, one upload may ask the storage engine to keep at most this many times its
+ * declared ciphertext. That one counts the calls the handler makes, less the ones the
+ * engine refused, and the storage SDK may itself send one call up to three times. An
+ * attempt counts there only once its body has arrived whole and may have been stored,
+ * so the retries above do not reach it unless the engine itself keeps failing without
+ * an answer, and past it the answer is a 409 that only a new upload gets out of.
  */
 export const DOCUMENT_PART_RETRY_ALLOWANCE = 4;
 

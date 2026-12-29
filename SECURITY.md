@@ -949,6 +949,29 @@ fit as `storage_limit`). Only an insert adds to the count and only a permanent r
 the trash, emptying it, the nightly purge, deleting a folder) takes from it. The drift and rolling
 upgrade caveats above apply to these counts too, and the same hourly recount corrects them.
 
+Documents have a quota of their own (`DOCUMENT_STORAGE_QUOTA_MB_PER_USER`), measured from stored
+documents plus the declared size of the uploads in progress. The storage service, however, keeps
+every copy of a piece it is sent until the upload finishes or is cancelled, and a piece sent again
+replaces the earlier one in the server's own record. So the server also counts, with one
+conditional update before anything reaches the storage service, the bytes each upload sends over
+all its attempts, and refuses it past four times its declared size. A piece sent again with
+exactly the same bytes as the copy on record is acknowledged without being stored a second time,
+and a count is given back only when the storage service refused the request or could not be reached.
+What remains is stated rather than hidden:
+
+- **Uploads in progress** can together hold **about four times the document quota** of their account.
+- **Abandoned uploads add to that.** An upload stops counting against the quota the moment it
+  expires (`DOCUMENT_UPLOAD_TTL_HOURS`), but the hourly cleanup removes its pieces one to two hours
+  later (longer when very many uploads are unfinished at once), and new uploads can be opened in
+  between. Allow **at least twice the figure above** for each account, or three times if you set the
+  expiry to one hour, when you size the storage volume of an instance whose users you do not know.
+- **A file small enough to be sent in one piece** (8 MB) keeps a single copy, but an abandoned one can
+  stay about a day, longer on a very large bucket. With an expiry of a few hours and a small quota
+  these add up to more than the figures above: allow up to about 650 MB more for each account.
+- **One count covers one request to the storage service**, which the server's storage client may
+  repeat up to twice by itself when it gets no answer or a server error. A storage service that keeps
+  failing that way can be left holding more than the count says.
+
 ### Log files
 
 The full log stream is the server's console output, which the Docker stack's container runtime

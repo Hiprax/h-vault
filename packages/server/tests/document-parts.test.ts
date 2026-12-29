@@ -37,8 +37,11 @@ import {
   DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
   DOCUMENT_PLAINTEXT_CHUNK_BYTES,
   DOCUMENT_TAG_BYTES,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   MAX_IN_FLIGHT_PART_UPLOADS,
+  documentCiphertextBytesFor,
 } from '@hvault/shared';
+import { httpErrors } from '@hiprax/errors';
 
 vi.mock('../src/config/index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/config/index.js')>();
@@ -72,6 +75,7 @@ import { acquireJobLock, releaseJobLock } from '../src/utils/jobLock.js';
 import { documentCompleteLockName } from '../src/utils/controllerHelpers.js';
 import { PART_DIGEST_HEADER, uploadPart } from '../src/controllers/documentController.js';
 import { PART_BODY_LIMIT_BYTES } from '../src/middleware/documentPartBody.js';
+import { DOCUMENT_PART_RETRY_ALLOWANCE } from '../src/middleware/rateLimiter.js';
 import { partUploadSemaphore } from '../src/utils/partSemaphore.js';
 import { buildObjectKey } from '../src/utils/documentObjects.js';
 import { createInMemoryStorage } from './helpers/inMemoryStorage.js';
@@ -651,12 +655,44 @@ describe('refusing a part', () => {
   });
 });
 
+/** One authenticated request to the upload itself, with a real CSRF pair. */
+async function send(
+  method: 'delete' | 'post',
+  path: string,
+  body: Record<string, unknown> = {},
+): Promise<request.Response> {
+  const agent = request.agent(app);
+  const pair = await getCsrf(agent);
+  return agent[method](path)
+    .set('Authorization', authHeader(user.accessToken))
+    .set('Cookie', pair.cookie)
+    .set('x-csrf-token', pair.token)
+    .send(body);
+}
+
+const complete = (seeded: Seeded): Promise<request.Response> =>
+  send('post', `/api/v1/documents/uploads/${seeded.id}/complete`, {
+    encryptedMeta: 'document-metadata-ciphertext',
+    metaIv: 'meta-iv',
+    metaTag: 'meta-tag',
+    encryptedDek: 'completion-dek-ciphertext',
+    dekIv: 'completion-dek-iv',
+    dekTag: 'completion-dek-tag',
+    vaultKeyVersion: 0,
+  });
+
 // ---------------------------------------------------------------------------
 // A part that outlives its staging row
 // ---------------------------------------------------------------------------
 
 describe('a single-segment part whose staging row disappears while its bytes are being stored', () => {
   const BODY = pattern(1024, 4);
+  /**
+   * What an earlier send of the same part carried: the same length, other bytes. An
+   * identical re-send is acknowledged without reaching `putObject`, where these cases
+   * park the second one.
+   */
+  const FIRST_SEND = pattern(1024, 9);
 
   afterEach(() => {
     vi.restoreAllMocks();
@@ -689,36 +725,10 @@ describe('a single-segment part whose staging row disappears while its bytes are
     };
   }
 
-  /** One authenticated request to the upload itself, with a real CSRF pair. */
-  async function send(
-    method: 'delete' | 'post',
-    path: string,
-    body: Record<string, unknown> = {},
-  ): Promise<request.Response> {
-    const agent = request.agent(app);
-    const pair = await getCsrf(agent);
-    return agent[method](path)
-      .set('Authorization', authHeader(user.accessToken))
-      .set('Cookie', pair.cookie)
-      .set('x-csrf-token', pair.token)
-      .send(body);
-  }
-
   async function cancel(seeded: Seeded): Promise<void> {
     const res = await send('delete', `/api/v1/documents/uploads/${seeded.id}`);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
   }
-
-  const complete = (seeded: Seeded): Promise<request.Response> =>
-    send('post', `/api/v1/documents/uploads/${seeded.id}/complete`, {
-      encryptedMeta: 'document-metadata-ciphertext',
-      metaIv: 'meta-iv',
-      metaTag: 'meta-tag',
-      encryptedDek: 'completion-dek-ciphertext',
-      dekIv: 'completion-dek-iv',
-      dekTag: 'completion-dek-tag',
-      vaultKeyVersion: 0,
-    });
 
   async function expectDownloads(seeded: Seeded): Promise<void> {
     const segment = await request(app)
@@ -793,7 +803,7 @@ describe('a single-segment part whose staging row disappears while its bytes are
     // released its lock; its insert has not landed yet. No row, no lock, no staging
     // row: everything the part can see says "nobody's", and it is somebody's.
     const seeded = await seedSingle();
-    expect((await putPart(user, seeded.id, 1, { body: BODY })).status).toBe(200);
+    expect((await putPart(user, seeded.id, 1, { body: FIRST_SEND })).status).toBe(200);
     const part = await holdPart(seeded);
     const [, networkTimeout] = UNKNOWN_OUTCOMES[0]!;
     const land = failNextInsertBeforeItLands(networkTimeout());
@@ -814,7 +824,7 @@ describe('a single-segment part whose staging row disappears while its bytes are
 
   it('keeps the bytes of a completion that outlived its own lock', async () => {
     const seeded = await seedSingle();
-    expect((await putPart(user, seeded.id, 1, { body: BODY })).status).toBe(200);
+    expect((await putPart(user, seeded.id, 1, { body: FIRST_SEND })).status).toBe(200);
     const part = await holdPart(seeded);
     const inserting = gate();
     const resume = gate();
@@ -1018,6 +1028,427 @@ describe('the final part is exactly what the declaration frames (I-17)', () => {
     });
     const last = await putPart(user, full.id, 2, { body: fullPart() });
     expect(last.status, JSON.stringify(last.body)).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SEC-06: what one upload may send, counted before the engine is asked
+// ---------------------------------------------------------------------------
+
+describe('what one upload may send to the storage engine (SEC-06)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The plaintext bytes in the last segment of both shapes below. */
+  const LAST_PLAINTEXT = 1024 - DOCUMENT_TAG_BYTES;
+
+  /**
+   * The two ways a part reaches the engine. Both send a 1 KB part, so a case can send
+   * several: the one part of a one-part file, and the last part of a two-part one.
+   */
+  const SHAPES = [
+    ['a one-part file, through putObject', { chunks: 1, partNumber: 1, call: 'putObject' }],
+    [
+      'a part of a larger file, through uploadPart',
+      { chunks: 2, partNumber: 2, call: 'uploadPart' },
+    ],
+  ] as const;
+  type Shape = (typeof SHAPES)[number][1];
+
+  const seedShape = (shape: Shape): Promise<Seeded> =>
+    seedUpload(user, { chunks: shape.chunks, finalPlaintextBytes: LAST_PLAINTEXT });
+
+  /** Everything an upload of this shape may send, over all its attempts. */
+  const allowanceOf = (shape: Shape): number =>
+    documentCiphertextBytesFor(
+      (shape.chunks - 1) * DOCUMENT_PLAINTEXT_CHUNK_BYTES + LAST_PLAINTEXT,
+      shape.chunks,
+    ) * DOCUMENT_PART_RETRY_ALLOWANCE;
+
+  /** Read from the collection itself: a column the schema lacks is invisible through the model. */
+  async function chargedTo(seeded: Seeded): Promise<unknown> {
+    const row = await DocumentUpload.collection.findOne({
+      _id: new mongoose.Types.ObjectId(seeded.id),
+    });
+    expect(row, 'the staging row is gone').not.toBeNull();
+    return row!['attemptedBytes'];
+  }
+
+  async function setCharged(seeded: Seeded, attemptedBytes: number): Promise<void> {
+    const written = await DocumentUpload.collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(seeded.id) },
+      { $set: { attemptedBytes } },
+    );
+    expect(written.matchedCount).toBe(1);
+  }
+
+  const engineCall = (shape: Shape) => vi.spyOn(storageRef.current!, shape.call);
+
+  function expectOverBudget(res: request.Response): void {
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.message).toBe(DOCUMENT_TRANSFER_BUDGET_MESSAGE);
+  }
+
+  /** An engine failure as `mapStorageError` hands it over: the SDK's own error on `cause`. */
+  const engineFailure = (cause: Record<string, unknown>): Error =>
+    httpErrors.serviceUnavailable('Object storage is unavailable', {
+      cause: Object.assign(new Error('simulated engine failure'), cause),
+    });
+  const TIMED_OUT = { name: 'TimeoutError', $metadata: { attempts: 3 } };
+
+  it('refuses the fifth fresh copy of part 1 of a two-part file, before the engine sees it', async () => {
+    // The audit's proof: fifteen copies of part 1, each with fresh bytes, grew the
+    // bucket by 126 MB while the ledger went on saying 8 MB, because the engine keeps
+    // every copy of a part until the upload is completed or aborted.
+    const seeded = await seedUpload(user, { chunks: 2 });
+    const store = vi.spyOn(storageRef.current!, 'uploadPart');
+    for (let copy = 1; copy <= DOCUMENT_PART_RETRY_ALLOWANCE; copy += 1) {
+      const res = await putPart(user, seeded.id, 1, {
+        body: pattern(DOCUMENT_CIPHERTEXT_CHUNK_BYTES, copy),
+      });
+      expect(res.status, `copy ${String(copy)}: ${JSON.stringify(res.body)}`).toBe(200);
+    }
+    const before = await stateOf(seeded);
+
+    const res = await putPart(user, seeded.id, 1, {
+      body: pattern(DOCUMENT_CIPHERTEXT_CHUNK_BYTES, 99),
+    });
+
+    expectOverBudget(res);
+    expect(store).toHaveBeenCalledTimes(DOCUMENT_PART_RETRY_ALLOWANCE);
+    expect(await stateOf(seeded)).toEqual(before);
+    expect(await chargedTo(seeded)).toBe(
+      DOCUMENT_PART_RETRY_ALLOWANCE * DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
+    );
+  });
+
+  it('refuses the fifth fresh copy of a one-part file, and keeps the fourth', async () => {
+    const shape = SHAPES[0][1];
+    const seeded = await seedShape(shape);
+    const store = engineCall(shape);
+    for (let copy = 1; copy <= DOCUMENT_PART_RETRY_ALLOWANCE; copy += 1) {
+      const res = await putPart(user, seeded.id, 1, { body: pattern(1024, copy) });
+      expect(res.status, `copy ${String(copy)}: ${JSON.stringify(res.body)}`).toBe(200);
+    }
+
+    expectOverBudget(await putPart(user, seeded.id, 1, { body: pattern(1024, 99) }));
+
+    expect(store).toHaveBeenCalledTimes(DOCUMENT_PART_RETRY_ALLOWANCE);
+    const kept = storageRef.current!.readObject(seeded.objectKey)!;
+    expect(digestOf(kept)).toBe(digestOf(pattern(1024, DOCUMENT_PART_RETRY_ALLOWANCE)));
+  });
+
+  describe.each(SHAPES)('%s', (_name, shape) => {
+    it('is charged before the engine is called', async () => {
+      const seeded = await seedShape(shape);
+      const engine = storageRef.current!;
+      let chargedAtCall: unknown;
+      const real = engine[shape.call].bind(engine) as (...args: unknown[]) => Promise<never>;
+      engineCall(shape).mockImplementationOnce((async (...args: unknown[]) => {
+        chargedAtCall = await chargedTo(seeded);
+        return real(...args);
+      }) as never);
+
+      const res = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(chargedAtCall).toBe(1024);
+      expect(await chargedTo(seeded)).toBe(1024);
+    });
+
+    it('is accepted up to the last byte of the allowance, and refused one byte past it', async () => {
+      const exact = await seedShape(shape);
+      await setCharged(exact, allowanceOf(shape) - 1024);
+      const past = await seedShape(shape);
+      await setCharged(past, allowanceOf(shape) - 1024 + 1);
+      const store = engineCall(shape);
+      const send = (seeded: Seeded) =>
+        putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      const accepted = await send(exact);
+      const refused = await send(past);
+
+      expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+      expect(await chargedTo(exact)).toBe(allowanceOf(shape));
+      expectOverBudget(refused);
+      expect(store).toHaveBeenCalledTimes(1);
+      // A refusal is not itself a charge: the account of the upload stays readable.
+      expect(await chargedTo(past)).toBe(allowanceOf(shape) - 1024 + 1);
+      expect(await stateOf(past)).toMatchObject({ parts: [], receivedBytes: 0, engineParts: 0 });
+    });
+
+    it('acknowledges an identical re-send without a second engine call or a charge', async () => {
+      const seeded = await seedShape(shape);
+      const store = engineCall(shape);
+      const send = () => putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+      const first = await send();
+      const before = await stateOf(seeded);
+      // Nothing is left to spend, which must not matter: these bytes are already held.
+      await setCharged(seeded, allowanceOf(shape));
+
+      const again = await send();
+
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+      expect(again.body).toEqual(first.body);
+      expect(store).toHaveBeenCalledTimes(1);
+      expect(await chargedTo(seeded)).toBe(allowanceOf(shape));
+      expect(await stateOf(seeded)).toEqual(before);
+    });
+
+    it.each([
+      ['an HTTP 400', { name: 'InvalidRequest', $metadata: { httpStatusCode: 400 } }],
+      ['an HTTP 503', { name: 'SlowDown', $metadata: { httpStatusCode: 503 } }],
+      ['ECONNREFUSED', { code: 'ECONNREFUSED' }],
+      ['ENOTFOUND', { code: 'ENOTFOUND' }],
+      ['EAI_AGAIN', { code: 'EAI_AGAIN' }],
+    ])(
+      'gives the charge back when the engine definitely stored nothing: %s',
+      async (_why, cause) => {
+        const seeded = await seedShape(shape);
+        const before = allowanceOf(shape) - 1024;
+        await setCharged(seeded, before);
+        const store = engineCall(shape).mockRejectedValueOnce(engineFailure(cause));
+        const send = () => putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+        const failed = await send();
+
+        expect(failed.status).toBe(503);
+        expect(await chargedTo(seeded)).toBe(before);
+        expect((await stateOf(seeded)).parts).toEqual([]);
+        // The room it gave back is really usable: this is the last part that fits.
+        expect((await send()).status).toBe(200);
+        expect(store).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each([
+      ['a timeout', TIMED_OUT],
+      ['a connection reset', { code: 'ECONNRESET' }],
+      [
+        'a timeout with a refused connection behind it',
+        {
+          ...TIMED_OUT,
+          cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }),
+        },
+      ],
+    ])('keeps the charge when the engine may have stored the bytes: %s', async (_why, cause) => {
+      const seeded = await seedShape(shape);
+      const before = allowanceOf(shape) - 1024;
+      await setCharged(seeded, before);
+      const store = engineCall(shape).mockRejectedValueOnce(engineFailure(cause));
+      const send = () => putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      expect((await send()).status).toBe(503);
+
+      expect(await chargedTo(seeded)).toBe(allowanceOf(shape));
+      expectOverBudget(await send());
+      expect(store).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets only one of two concurrent sends take the last of the allowance', async () => {
+      // What tells one conditional update from a read, a comparison and a write: the
+      // first send is parked INSIDE the engine, so nothing it stored is on record yet.
+      const seeded = await seedShape(shape);
+      await setCharged(seeded, allowanceOf(shape) - 1024);
+      const engine = storageRef.current!;
+      const real = engine[shape.call].bind(engine) as (...args: unknown[]) => Promise<never>;
+      const parked = gate();
+      const released = gate();
+      const store = engineCall(shape).mockImplementationOnce((async (...args: unknown[]) => {
+        parked.open();
+        await released.opened;
+        return real(...args);
+      }) as never);
+      const first = putPart(user, seeded.id, shape.partNumber, { body: pattern(1024, 1) });
+      await untilParked(parked.opened, first, 'first send');
+
+      const second = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024, 2) });
+      released.open();
+
+      expectOverBudget(second);
+      expect((await first).status).toBe(200);
+      expect(store).toHaveBeenCalledTimes(1);
+      expect(await chargedTo(seeded)).toBe(allowanceOf(shape));
+    });
+
+    it('sends a part again when a later, different send of it may have replaced it', async () => {
+      // A is stored, B replaces it in the engine and its answer is lost, A is sent
+      // again. Answering from A's old entry would say "held" about bytes the engine
+      // may no longer have, and the document would commit and never open.
+      const seeded = await seedShape(shape);
+      const engine = storageRef.current!;
+      const real = engine[shape.call].bind(engine) as (...args: unknown[]) => Promise<never>;
+      const store = engineCall(shape);
+      const send = (seed: number) =>
+        putPart(user, seeded.id, shape.partNumber, { body: pattern(1024, seed) });
+      expect((await send(1)).status).toBe(200);
+      store.mockImplementationOnce((async (...args: unknown[]) => {
+        await real(...args);
+        throw engineFailure(TIMED_OUT);
+      }) as never);
+      expect((await send(2)).status).toBe(503);
+
+      const again = await send(1);
+
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+      expect(store).toHaveBeenCalledTimes(3);
+      const sent = store.mock.calls[2]!.at(-1) as Buffer;
+      expect(digestOf(sent)).toBe(digestOf(pattern(1024, 1)));
+      expect((await stateOf(seeded)).parts).toHaveLength(1);
+    });
+
+    it('completes into the copy stored last, after a failure, a replacement and a repeat', async () => {
+      // The ledger and the engine have to agree on the part after all of it, or the
+      // completion is refused, and the object has to hold the bytes sent last.
+      const seeded = await seedShape(shape);
+      if (shape.chunks === 2) {
+        expect((await putPart(user, seeded.id, 1, { body: fullPart() })).status).toBe(200);
+      }
+      engineCall(shape).mockRejectedValueOnce(engineFailure({ code: 'ECONNREFUSED' }));
+      const statuses: number[] = [];
+      for (const seed of [1, 1, 2, 2]) {
+        const res = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024, seed) });
+        statuses.push(res.status);
+      }
+      expect(statuses).toEqual([503, 200, 200, 200]);
+
+      const res = await complete(seeded);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+      const stored = storageRef.current!.readObject(seeded.objectKey)!;
+      expect(stored.length).toBe((shape.chunks - 1) * DOCUMENT_CIPHERTEXT_CHUNK_BYTES + 1024);
+      expect(digestOf(stored.subarray(-1024))).toBe(digestOf(pattern(1024, 2)));
+      expect(await DocumentUpload.countDocuments({ _id: seeded.id })).toBe(0);
+    });
+
+    it('still works on an upload opened before the charge existed', async () => {
+      const seeded = await seedShape(shape);
+      await DocumentUpload.collection.updateOne(
+        { _id: new mongoose.Types.ObjectId(seeded.id) },
+        { $unset: { attemptedBytes: '' } },
+      );
+
+      const res = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect((await stateOf(seeded)).receivedBytes).toBe(1024);
+      // It reads as nothing spent, and is counted from here on.
+      expect(await chargedTo(seeded)).toBe(1024);
+    });
+
+    it('answers 404 without touching the engine when the upload ends before the charge', async () => {
+      // Cancelled between the lookup and the charge. This request stored nothing, so
+      // there is nothing of its own to delete either.
+      const seeded = await seedShape(shape);
+      const realExec = mongoose.Query.prototype.exec;
+      vi.spyOn(mongoose.Query.prototype, 'exec').mockImplementation(async function (
+        this: mongoose.Query<unknown, unknown>,
+      ) {
+        const { op } = this as unknown as { op?: string };
+        if (this.model.modelName === 'DocumentUpload' && op === 'updateOne') {
+          await DocumentUpload.collection.deleteOne({
+            _id: new mongoose.Types.ObjectId(seeded.id),
+          });
+        }
+        return realExec.call(this);
+      } as never);
+      const store = engineCall(shape);
+      const remove = vi.spyOn(storageRef.current!, 'deleteObject');
+
+      const res = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(404);
+      expect(res.body.message).toBe('Upload not found');
+      expect(store).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    });
+
+    it('answers with the engine failure, and logs, when the charge cannot be given back', async () => {
+      const seeded = await seedShape(shape);
+      const failures = vi.spyOn(createModuleLogger('document-controller'), 'error');
+      const realExec = mongoose.Query.prototype.exec;
+      const failing = vi.fn(() => Promise.reject(new Error('the database is restarting')));
+      engineCall(shape).mockImplementationOnce(() => {
+        // Only from here on, so the charge itself is written.
+        vi.spyOn(mongoose.Query.prototype, 'exec').mockImplementation(function (
+          this: mongoose.Query<unknown, unknown>,
+        ) {
+          const { op } = this as unknown as { op?: string };
+          return this.model.modelName === 'DocumentUpload' && op === 'updateOne'
+            ? failing()
+            : realExec.call(this);
+        } as never);
+        return Promise.reject(engineFailure({ code: 'ECONNREFUSED' }));
+      });
+
+      const res = await putPart(user, seeded.id, shape.partNumber, { body: pattern(1024) });
+
+      expect(res.status).toBe(503);
+      expect(res.body.message).toBe('Object storage is unavailable');
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(failures).toHaveBeenCalledTimes(1);
+      // The safe side of not knowing: it stays counted.
+      expect(await chargedTo(seeded)).toBe(1024);
+    });
+  });
+
+  it('charges nothing for a part it refuses on its own account', async () => {
+    const seeded = await seedUpload(user, { chunks: 1, finalPlaintextBytes: LAST_PLAINTEXT });
+
+    const wrongSize = await putPart(user, seeded.id, 1, { body: pattern(1023) });
+    const wrongDigest = await putPart(user, seeded.id, 1, {
+      body: pattern(1024),
+      digest: digestOf(pattern(1024, 5)),
+    });
+    const outside = await putPart(user, seeded.id, 2, { body: pattern(1024) });
+
+    expect([wrongSize.status, wrongDigest.status, outside.status]).toEqual([400, 400, 400]);
+    expect(await chargedTo(seeded)).toBe(0);
+
+    // Nor for one the engine was never asked to take.
+    const unusable = await seedUpload(user, { chunks: 2, multipart: false });
+    expect((await putPart(user, unusable.id, 1, { body: fullPart() })).status).toBe(500);
+    expect(await chargedTo(unusable)).toBe(0);
+  });
+
+  it('reads what vouches for a part, and what decides a refusal, from the primary', async () => {
+    // A lagging secondary could still show the digest an unanswered send withdrew, or
+    // an upload the owner has just cancelled.
+    const seeded = await seedShape(SHAPES[0][1]);
+    await setCharged(seeded, allowanceOf(SHAPES[0][1]));
+    const reads = recordReads();
+
+    expectOverBudget(await putPart(user, seeded.id, 1, { body: pattern(1024) }));
+
+    const lookups = reads.filter(
+      (read) => read.model === 'DocumentUpload' && read.op === 'findOne',
+    );
+    expect(lookups).toHaveLength(2);
+    for (const read of lookups) expect(read.readPreference, read.fields).toBe('primary');
+  });
+
+  it('tells the owner of an upload neither what it was charged nor the stored digests', async () => {
+    const seeded = await seedUpload(user, { chunks: 2, finalPlaintextBytes: LAST_PLAINTEXT });
+    expect((await putPart(user, seeded.id, 2, { body: pattern(1024) })).status).toBe(200);
+    const get = (path: string) =>
+      request(app).get(path).set('Authorization', authHeader(user.accessToken));
+
+    const one = await get(`/api/v1/documents/uploads/${seeded.id}`);
+    const all = await get('/api/v1/documents/uploads');
+
+    for (const res of [one, all]) {
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const wire = JSON.stringify(res.body);
+      expect(wire).toContain('"receivedBytes":1024');
+      expect(wire).not.toContain('attemptedBytes');
+      expect(wire).not.toContain('digest');
+    }
+    // The digest is on record, which is what the silence above has to be measured against.
+    const row = await DocumentUpload.collection.findOne({
+      _id: new mongoose.Types.ObjectId(seeded.id),
+    });
+    expect(row!['parts'][0].digest).toBe(digestOf(pattern(1024)));
   });
 });
 

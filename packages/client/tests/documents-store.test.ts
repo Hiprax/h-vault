@@ -42,6 +42,7 @@ import {
   DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
   DOCUMENT_PLAINTEXT_CHUNK_BYTES,
   DOCUMENT_TAG_BYTES,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   MAX_DOCUMENT_NAME_LENGTH,
   documentChunkCountFor,
 } from '@hvault/shared';
@@ -102,6 +103,7 @@ import {
 import {
   INTERRUPTED_MESSAGE,
   SERVER_UNAVAILABLE_MESSAGE,
+  TRANSFER_SPENT_MESSAGE,
   UPLOAD_GONE_MESSAGE,
   UploadStoppedError,
 } from '../src/services/documents/uploadRecovery.js';
@@ -126,6 +128,8 @@ let trashRows: DocumentResponse[] = [];
 
 /** The id `POST /documents/uploads` mints, and the framing it advertises. */
 let uploadId = '';
+/** The ids minted before {@link uploadId}, first in first out, when a file is sent twice. */
+let mintedFirst: string[] = [];
 let advertisedChunkPlaintextBytes = DOCUMENT_PLAINTEXT_CHUNK_BYTES;
 let advertisedVaultKeyVersion = 0;
 
@@ -356,7 +360,7 @@ const adapter: AxiosAdapter = (config) => {
         {
           success: true,
           data: {
-            uploadId,
+            uploadId: mintedFirst.shift() ?? uploadId,
             vaultKeyVersion: advertisedVaultKeyVersion,
             chunkPlaintextBytes: advertisedChunkPlaintextBytes,
           },
@@ -711,6 +715,7 @@ beforeEach(async () => {
   listEnvelopeFails = false;
   progressReportsTotal = true;
   uploadId = ID_A;
+  mintedFirst = [];
   advertisedChunkPlaintextBytes = DOCUMENT_PLAINTEXT_CHUNK_BYTES;
   advertisedVaultKeyVersion = 0;
   captured32 = [];
@@ -744,8 +749,11 @@ beforeEach(async () => {
   // sends this session's number, so leaving it to a default would make every
   // assertion about that number incidental — and would let a rotated version leak
   // from a neighbouring test under the suite's shuffled order.
+  // So is `user`: a token refresh is adopted only for the account signed in here, so
+  // one another case signed in would fail whichever case refreshes after it.
   useAuthStore.setState({
     accessToken: 'access-token',
+    user: null,
     vaultKey,
     mek,
     vaultKeyVersion: 0,
@@ -3706,6 +3714,281 @@ describe('documentsStore — a transfer that loses its connection', () => {
     for (let turn = 0; turn < 10; turn += 1) await realTurn();
 
     expect(requestsFor('DELETE', `/documents/uploads/${ID_A}`)).toHaveLength(1);
+  });
+});
+
+// ===========================================================================
+// An upload the server says has sent all it may
+// ===========================================================================
+
+describe('documentsStore — an upload the server will take no more bytes for', () => {
+  const CONTENT = bytes(104, 118, 97, 117, 108, 116); // "hvault"
+  /** The one refusal no retry of the same upload survives. */
+  const SPENT = {
+    status: 409,
+    data: { success: false, message: DOCUMENT_TRANSFER_BUDGET_MESSAGE, statusCode: 409 },
+  };
+
+  const start = (onRegistered?: (id: string) => void): Promise<string> =>
+    useDocumentsStore.getState().startUpload({
+      source: new Blob([CONTENT]),
+      name: 'notes.txt',
+      mime: 'text/plain',
+      folderId: ID_C,
+      ...(onRegistered === undefined ? {} : { onRegistered }),
+    });
+
+  const opened = (): RecordedRequest[] =>
+    requests.filter((r) => r.method === 'POST' && r.url === '/documents/uploads');
+  const cancelled = (): string[] =>
+    requestsFor('DELETE', '/documents/uploads/').map((r) => r.url.split('/').at(-1)!);
+
+  /** The first upload is `ID_A`; whatever is opened after it is `ID_B`. */
+  beforeEach(async () => {
+    mintedFirst = [ID_A];
+    uploadId = ID_B;
+    partOutcomes = [SPENT];
+    committedRow = await makeRow(ID_B, 'notes.txt', { plaintextBytes: CONTENT.length });
+  });
+
+  /** Answers the cancel of `ID_A` with `answer`, once `release` has been called. */
+  function holdCancel(
+    answer: (config: InternalAxiosRequestConfig) => Promise<AxiosResponse> = (config) =>
+      adapter(config),
+  ): { reached: () => boolean; timeout: () => number | undefined; release: () => void } {
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let seen: InternalAxiosRequestConfig | undefined;
+    api.defaults.adapter = async (config) => {
+      if (config.method?.toUpperCase() !== 'DELETE' || seen !== undefined) return adapter(config);
+      seen = config;
+      await gate;
+      return answer(config);
+    };
+    return { reached: () => seen !== undefined, timeout: () => seen?.timeout, release };
+  }
+
+  it('sends the file again as ONE new upload, in the same folder, once the old one is cancelled', async () => {
+    const before = captured32.length;
+    const registered: string[] = [];
+
+    await expect(start((id) => registered.push(id))).resolves.toBe(ID_B);
+
+    // The caller followed the transfer to its new id.
+    expect(registered).toEqual([ID_A, ID_B]);
+    expect(opened()).toHaveLength(2);
+    for (const init of opened()) {
+      expect(JSON.parse(init.data as string)).toMatchObject({ folderId: ID_C });
+    }
+    // The old upload was released first: it holds one of the account's few slots, and
+    // the bytes that spent its allowance.
+    expect(cancelled()).toEqual([ID_A]);
+    const order = requests
+      .filter((r) => r.method === 'DELETE' || opened().includes(r))
+      .map((r) => r.method);
+    expect(order).toEqual(['POST', 'DELETE', 'POST']);
+    // A new id means new keys: nothing sealed for the old upload is sent to the new one.
+    const [first, second] = partRequests();
+    expect(partRequests()).toHaveLength(2);
+    expect(first!.url).toContain(ID_A);
+    expect(second!.url).toContain(ID_B);
+    expect(new Uint8Array(second!.data as ArrayBuffer)).not.toEqual(
+      new Uint8Array(first!.data as ArrayBuffer),
+    );
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(2);
+    expect(useDocumentsStore.getState().documents.map((d) => d.id)).toEqual([ID_B]);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('gives up when the second upload is refused the same way', async () => {
+    const before = captured32.length;
+    partOutcomes = [SPENT, SPENT];
+
+    const failure = await start().then(
+      () => expect.fail('the upload finished'),
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(UploadStoppedError);
+    expect((failure as Error).message).toBe(TRANSFER_SPENT_MESSAGE);
+    expect(((failure as UploadStoppedError).cause as AxiosError).response?.status).toBe(409);
+    expect(opened()).toHaveLength(2);
+    await until(() => cancelled().length === 2, 'the second cancel');
+    expect(cancelled()).toEqual([ID_A, ID_B]);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+    expect(captured32.slice(before).filter(isAllZero)).toHaveLength(2);
+    expect(completeBodies).toHaveLength(0);
+  });
+
+  it('counts a cancel answered 404 as done: the old upload is gone either way', async () => {
+    const cancel = holdCancel((config) => fail(404, config));
+    cancel.release();
+
+    await expect(start()).resolves.toBe(ID_B);
+
+    expect(opened()).toHaveLength(2);
+  });
+
+  it.each([
+    ['is refused', 0, (config: InternalAxiosRequestConfig) => fail(503, config)],
+    [
+      'times out',
+      1,
+      (config: InternalAxiosRequestConfig) =>
+        Promise.reject(
+          new AxiosError('timeout of 5000ms exceeded', AxiosError.ECONNABORTED, config),
+        ),
+    ],
+    ['gets no answer', 1, (config: InternalAxiosRequestConfig) => offline(config)],
+    // Not a request that went unanswered, so there is nothing to ask for again.
+    ['fails before it is sent', 0, () => Promise.reject(new Error('no such adapter'))],
+  ])(
+    'starts nothing when the cancel %s, and says to upload the file again',
+    async (_how, repeats, answer) => {
+      // Unreleased, the old upload still holds its slot and up to four times its size.
+      const before = captured32.length;
+      const cancel = holdCancel(answer);
+      cancel.release();
+
+      const failure = await start().then(
+        () => expect.fail('the upload finished'),
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(UploadStoppedError);
+      expect((failure as Error).message).toBe(TRANSFER_SPENT_MESSAGE);
+      expect(((failure as UploadStoppedError).cause as AxiosError).response?.status).toBe(409);
+      expect(cancel.timeout()).toBe(5_000);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+      expect(captured32.slice(before).filter(isAllZero)).toHaveLength(1);
+
+      // A cancel nobody answered is asked for once more when the network is back, and
+      // that is all: the file is not sent again behind the reader's back.
+      window.dispatchEvent(new Event('online'));
+      for (let turn = 0; turn < 20; turn += 1) await realTurn();
+      expect(cancelled()).toEqual(Array.from({ length: repeats }, () => ID_A));
+      expect(opened()).toHaveLength(1);
+    },
+  );
+
+  it('asks for an unanswered cancel once more, and never a third time', async () => {
+    let cancels = 0;
+    api.defaults.adapter = (config) => {
+      if (config.method?.toUpperCase() !== 'DELETE') return adapter(config);
+      cancels += 1;
+      return offline(config);
+    };
+    await expect(start()).rejects.toBeInstanceOf(UploadStoppedError);
+    expect(cancels).toBe(1);
+
+    for (let round = 0; round < 3; round += 1) {
+      window.dispatchEvent(new Event('online'));
+      for (let turn = 0; turn < 20; turn += 1) await realTurn();
+    }
+
+    expect(cancels).toBe(2);
+    expect(opened()).toHaveLength(1);
+  });
+
+  it.each([
+    ['the vault locks', false, 'answered'],
+    ['the vault locks', false, 'refused'],
+    ['another account signs in', true, 'answered'],
+  ] as const)(
+    'opens no second upload when %s while the cancel is out (someone else: %s, cancel %s)',
+    async (_what, someoneElse, how) => {
+      const cancel = holdCancel(how === 'answered' ? undefined : (config) => fail(503, config));
+      const pending = start();
+      const outcome = pending.then(
+        () => expect.fail('the upload finished'),
+        (error: unknown) => error,
+      );
+      await until(cancel.reached, 'the cancel');
+
+      useDocumentsStore.getState().clearStore();
+      if (someoneElse) {
+        advanceSessionEpoch();
+        useAuthStore.setState({ user: { userId: 'someone-else', email: 'else@example.com' } });
+      }
+      cancel.release();
+
+      // Cancelled, not failed: nobody is shown an error for a session that is over.
+      expect(await outcome).toBeInstanceOf(UploadCancelledError);
+      for (let turn = 0; turn < 10; turn += 1) await realTurn();
+      expect(opened()).toHaveLength(1);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+    },
+  );
+
+  it('opens no second upload when the vault locks while its first key is being wrapped', async () => {
+    // The second run looks again before it sends anything, like the first: the check
+    // after the cancel is long past by then.
+    const wrap = holdSeal(isKeyWrap, 2);
+    const pending = start();
+    const outcome = pending.then(
+      () => expect.fail('the upload finished'),
+      (error: unknown) => error,
+    );
+    await until(wrap.reached, 'the second key wrap');
+
+    useDocumentsStore.getState().clearStore();
+    wrap.release();
+
+    expect(await outcome).toBeInstanceOf(UploadCancelledError);
+    expect(opened()).toHaveLength(1);
+    expect(cancelled()).toEqual([ID_A]);
+  });
+
+  it('cancels the NEW upload when the user stops it after the restart', async () => {
+    partOutcomes = [SPENT, 'hang'];
+    const pending = start();
+    const outcome = pending.then(
+      () => expect.fail('the upload finished'),
+      (error: unknown) => error,
+    );
+    await untilParts(2);
+    expect(Object.keys(useDocumentsStore.getState().uploads)).toEqual([ID_B]);
+
+    useDocumentsStore.getState().cancelUpload(ID_B);
+
+    expect(await outcome).toBeInstanceOf(UploadCancelledError);
+    expect(cancelled()).toEqual([ID_A, ID_B]);
+    expect(opened()).toHaveLength(2);
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('starts nothing for a Retry, which no longer has the choices the file was added with', async () => {
+    partOutcomes = [{ status: 400, data: { success: false, message: 'nope' } }, SPENT];
+    await expect(start()).rejects.toBeInstanceOf(UploadStoppedError);
+    uploadId = ID_A;
+
+    const failure = await useDocumentsStore
+      .getState()
+      .retryUpload(ID_A)
+      .then(
+        () => expect.fail('the upload finished'),
+        (error: unknown) => error,
+      );
+
+    expect(failure).toBeInstanceOf(UploadStoppedError);
+    expect((failure as Error).message).toBe(TRANSFER_SPENT_MESSAGE);
+    expect(opened()).toHaveLength(1);
+    await until(() => cancelled().length === 1, 'the cancel');
+    expect(cancelled()).toEqual([ID_A]);
+    // Not left as a failed row either: a Retry of it could only be refused again.
+    expect(useDocumentsStore.getState().uploads).toEqual({});
+  });
+
+  it('does not restart for any other 409: that upload stays, to be retried', async () => {
+    partOutcomes = [{ status: 409, data: { success: false, message: 'Something else.' } }];
+
+    await expect(start()).rejects.toBeInstanceOf(UploadStoppedError);
+
+    expect(opened()).toHaveLength(1);
+    expect(cancelled()).toEqual([]);
+    expect(useDocumentsStore.getState().uploads[ID_A]?.status).toBe('failed');
   });
 });
 

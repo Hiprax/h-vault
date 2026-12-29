@@ -179,6 +179,15 @@ export const DOCUMENT_FRAMING_MISMATCH_MESSAGE =
   'chunkCount must equal ceil(plaintextBytes / chunkPlaintextBytes), and at least 1';
 
 /**
+ * What the part route answers, with a 409, once an upload has sent as many bytes as
+ * it may. Shared because the client recognises this ONE refusal by its text: no
+ * retry of the same upload can succeed after it, so the browser starts a new upload
+ * of the same file instead.
+ */
+export const DOCUMENT_TRANSFER_BUDGET_MESSAGE =
+  'This upload has sent more data than its file size allows. Start the upload again.';
+
+/**
  * Is `chunkCount` the count this plaintext size implies?
  *
  * ABSTAINS (returns true) when `chunkPlaintextBytes` is not a positive integer.

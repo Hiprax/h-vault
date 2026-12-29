@@ -12,7 +12,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { AxiosError, AxiosHeaders, type InternalAxiosRequestConfig } from 'axios';
-import { DOCUMENT_PLAINTEXT_CHUNK_BYTES, DOCUMENT_TAG_BYTES } from '@hvault/shared';
+import {
+  DOCUMENT_PLAINTEXT_CHUNK_BYTES,
+  DOCUMENT_TAG_BYTES,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
+} from '@hvault/shared';
 import { installTestClock } from './clock.js';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
@@ -57,7 +61,9 @@ import {
   UPLOAD_GONE_MESSAGE,
   FILE_UNREADABLE_MESSAGE,
   GENERIC_UPLOAD_MESSAGE,
+  TRANSFER_SPENT_MESSAGE,
   VAULT_KEY_CHANGED_AGAIN_MESSAGE,
+  TransferBudgetSpentError,
   UnresumableUploadError,
   UploadStoppedError,
   classifyFailure,
@@ -278,6 +284,34 @@ describe('classifyFailure — decided on evidence of reaching the server', () =>
       label: 'a 409 on a part',
       error: answered(409),
       step: 'part',
+      record: quiet,
+      verdict: 'fail',
+    },
+    {
+      label: 'a part of an upload that has sent all it may',
+      error: answered(409, { message: DOCUMENT_TRANSFER_BUDGET_MESSAGE }),
+      step: 'part',
+      record: quiet,
+      verdict: 'spent',
+    },
+    {
+      label: 'the same words with another status',
+      error: answered(400, { message: DOCUMENT_TRANSFER_BUDGET_MESSAGE }),
+      step: 'part',
+      record: quiet,
+      verdict: 'fail',
+    },
+    {
+      label: 'the same refusal of a step that sends no part',
+      error: answered(409, { message: DOCUMENT_TRANSFER_BUDGET_MESSAGE }),
+      step: 'complete',
+      record: quiet,
+      verdict: 'gateway',
+    },
+    {
+      label: 'the same refusal of a read of the ledger',
+      error: answered(409, { message: DOCUMENT_TRANSFER_BUDGET_MESSAGE }),
+      step: 'resume',
       record: quiet,
       verdict: 'fail',
     },
@@ -627,6 +661,37 @@ describe('retryStep — what ends a wait', () => {
 // The sentences
 // ---------------------------------------------------------------------------
 
+describe('an upload that has sent all it may', () => {
+  const refusal = answered(409, { message: DOCUMENT_TRANSFER_BUDGET_MESSAGE });
+
+  it('ends the part at once, naming the upload, with the refusal behind it', async () => {
+    const { ctx, reports } = fakeContext();
+    const attempt = vi.fn(() => Promise.reject(refusal));
+
+    const failure = await retryStep(ctx, 'part', attempt).then(
+      () => expect.fail('the part was sent'),
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(TransferBudgetSpentError);
+    expect(failure).toMatchObject({ uploadId: ID, cause: refusal });
+    // No retry of it can succeed, so none is made and no wait is shown.
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(reports).toEqual([]);
+  });
+
+  it('reaches a caller of the store as an ordinary stop that says what to do', () => {
+    const stopped = toStoppedError(new TransferBudgetSpentError(ID, refusal));
+
+    expect(stopped).toBeInstanceOf(UploadStoppedError);
+    expect(stopped.message).toBe(TRANSFER_SPENT_MESSAGE);
+    expect(stopped.message).toMatch(/upload the file again/i);
+    // The REFUSAL, not the wrapper: callers read the status off the cause.
+    expect(stopped.cause).toBe(refusal);
+    expect(stopped.message.length).toBeLessThanOrEqual(MAX_ERROR_MESSAGE_LENGTH);
+  });
+});
+
 describe('describeUploadFailure — one sentence per kind of failure', () => {
   it.each([
     {
@@ -843,7 +908,7 @@ describe('every sentence reaches a toast whole', () => {
       .filter(([name, value]) => name.endsWith('_MESSAGE') && typeof value === 'string')
       .map(([, value]) => value as string);
     expect(sentences).toContain(INTERRUPTED_MESSAGE);
-    expect(sentences).toHaveLength(8);
+    expect(sentences).toHaveLength(9);
     for (const sentence of sentences) {
       // Through the very function the three toasts use, not a length compare.
       expect(getApiErrorMessage(new UploadStoppedError(sentence, null), 'fallback')).toBe(sentence);

@@ -831,6 +831,36 @@ describe('saving to Documents', () => {
     expect(mockStartUpload).toHaveBeenCalledTimes(1);
   });
 
+  it('says where to follow the upload once, even when the upload is started again under a new id', async () => {
+    mockStartUpload.mockImplementationOnce((input: { onRegistered?: (id: string) => void }) => {
+      input.onRegistered?.('up-1');
+      input.onRegistered?.('up-2');
+      return Promise.resolve('doc-1');
+    });
+    await renderFlow();
+    await readExport();
+    await screen.findByText('Acme');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /save all to documents/i }));
+    });
+
+    const notices = mockToast.mock.calls.filter(
+      ([toast]) => (toast as { type: string }).type === 'info',
+    );
+    expect(notices).toEqual([
+      [
+        {
+          title: 'Saving the codes to Documents. You can follow the upload on the Documents page.',
+          type: 'info',
+        },
+      ],
+    ]);
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'success' }) as unknown as Record<string, unknown>,
+    );
+  });
+
   it('stores the codes once when the button is pressed twice before it can disable itself', async () => {
     await renderFlow();
     await readExport();

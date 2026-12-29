@@ -2951,6 +2951,73 @@ describe('DocumentUploadPanel — details typed before the upload', () => {
     expect(screen.getByLabelText('File to upload')).toBeEnabled();
   });
 
+  it.each([
+    ['is refused', new Error('Storage quota exceeded'), 'Storage quota exceeded'],
+    [
+      'cannot reach the server',
+      new AxiosError('Network Error', AxiosError.ERR_NETWORK),
+      'Could not reach the server. Check your connection and try again.',
+    ],
+  ])(
+    'says to choose the file again when a registered upload is started over and that %s',
+    async (_how, failure, reason) => {
+      // The store starts a file again when the server will take no more of its first
+      // upload. The selection went with that first one, and nothing is on screen for a
+      // second that never registered, so the reason alone would leave the reader to
+      // find out that the file is no longer chosen.
+      startUpload.mockImplementation((input) => {
+        input.onRegistered?.('up-1');
+        return Promise.reject(failure);
+      });
+      renderPanel();
+      pick('report.pdf', 4096);
+
+      fireEvent.click(screen.getByRole('button', { name: /^Upload$/ }));
+
+      await waitFor(() => {
+        expect(harness.toast).toHaveBeenCalledWith({
+          title: `The upload had to start over and could not, so choose the file again. ${reason}`,
+          type: 'error',
+        });
+      });
+      expect(harness.toast).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('button', { name: /^Upload$/ })).not.toBeInTheDocument();
+    },
+  );
+
+  it('says nothing when a registered upload is cancelled, or ends with the vault', async () => {
+    startUpload.mockImplementation((input) => {
+      input.onRegistered?.('up-1');
+      return Promise.reject(new UploadCancelledError());
+    });
+    renderPanel();
+    pick('report.pdf', 4096);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Upload$/ }));
+    await act(async () => {
+      await Promise.allSettled(startUpload.mock.results.map((result) => result.value as unknown));
+    });
+
+    expect(startUpload).toHaveBeenCalledTimes(1);
+    expect(harness.toast).not.toHaveBeenCalled();
+  });
+
+  it('repeats the words of an upload that stopped after it was registered, and adds none', async () => {
+    startUpload.mockImplementation((input) => {
+      input.onRegistered?.('up-1');
+      return Promise.reject(new UploadStoppedError(INTERRUPTED_MESSAGE, new Error('reset')));
+    });
+    renderPanel();
+    pick('report.pdf', 4096);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Upload$/ }));
+
+    await waitFor(() => {
+      expect(harness.toast).toHaveBeenCalledWith({ title: INTERRUPTED_MESSAGE, type: 'error' });
+    });
+    expect(harness.toast).toHaveBeenCalledTimes(1);
+  });
+
   it('puts the Upload button after the details, where the reading and tab order end', () => {
     renderPanel();
     pick('report.pdf', 4096);

@@ -138,8 +138,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * own error, so `ECONNREFUSED` is routinely one or two levels down, and a
  * classifier that only read the top-level `name` would report a wedged endpoint as
  * a 500.
+ *
+ * Exported for `isDefiniteStorageFailure` alone, which asks a second question of the
+ * same error (did the write certainly not happen?) and must not read its shape a
+ * second way.
  */
-function describeError(error: unknown): { tokens: Set<string>; status: number | undefined } {
+export function describeError(error: unknown): { tokens: Set<string>; status: number | undefined } {
   const tokens = new Set<string>();
   let status: number | undefined;
   let current: unknown = error;
