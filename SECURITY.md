@@ -991,6 +991,17 @@ What remains is stated rather than hidden:
 - **A file small enough to be sent in one piece** (8 MB) keeps a single copy, but an abandoned one can
   stay about a day, longer on a very large bucket. With an expiry of a few hours and a small quota
   these add up to more than the figures above: allow up to about 650 MB more for each account.
+- **The hourly cleanup can be stopped, and then these single copies stay.** It deletes a stored file
+  because no database entry names it, which is also true of every file an older, restored database
+  does not know. So it stops before it deletes any when there is no document entry at all, or when at
+  least three and more than half of the files one run looks at have no entry (the files of a deleted
+  account do not count, and one less than about a day old, or longer with a raised `DOCUMENT_UPLOAD_TTL_HOURS`, counts only if it
+  has no entry). It then logs an error
+  every hour, restarts included, until the operator sets `DOCUMENT_ORPHAN_SWEEP_FORCE`. Abandoned
+  uploads can cause this too, mostly on a small installation, and add up until then. The check
+  is a safety net: a database that lacks only a few files, or no more than half of the up to 1,000
+  one run looks at, is not recognised, and those files are deleted; with a recent dump of a large
+  installation that is the usual case. README, "Restore", has the order that avoids it.
 - **One count covers one request to the storage service**, which the server's storage client may
   repeat up to twice by itself when it gets no answer or a server error. A storage service that keeps
   failing that way can be left holding more than the count says.
@@ -1723,7 +1734,8 @@ orders look interchangeable and are not:
   have left an entry naming it: the sweep runs only once the whole erasure has finished. Because
   the entries are already gone, a file the sweep cannot reach is already unreadable rather than a
   document still standing. The erasure is reported as complete in that case — it is — and the
-  failure is logged for the operator, with the remainder reclaimed by the scheduled clean-up. On a
+  failure is logged for the operator, with the remainder reclaimed by the scheduled clean-up (once
+  that has been allowed to go on, if it had stopped itself). On a
   deployment with no document store configured the sweep does nothing at all.
 
 The erasure is **forward-only rather than all-or-nothing**. An account's history can be large (a
@@ -1768,7 +1780,7 @@ deletes the file only when the entry was certainly not saved, because the file m
 of a document that now exists. What follows depends on what the database did:
 
 - **The entry was never saved.** Nothing names the file, and the hourly clean-up removes it once it
-  can prove that, after about a day with the default settings.
+  can prove that, after about a day with the default settings, unless it has stopped itself.
 - **The entry was saved.** The browser's next attempt is answered with the document once the entry is
   there; an attempt that comes before that ends the upload, and the document appears in the list later.
   If the entry
@@ -1941,9 +1953,11 @@ how old it is, whenever it is less than a day old, whenever any entry at all nam
 active, in the trash, or part-way through being purged — and whenever the transfer that
 created it could still be completed. Every one of those is a reason to do nothing, because an
 unreclaimed file costs storage while a file deleted in error costs a document the server cannot
-bring back. The clean-up also stops early once the storage service has refused
+bring back. It also leaves alone the files of an account whose deletion is still running, which that
+deletion removes itself. The clean-up also stops early once the storage service has refused
 several operations in a row, so a failing service produces one short run an hour rather than a
-run that never ends.
+run that never ends. And it stops deleting such files altogether, until the operator decides, when the
+database looks like an older one restored under newer files.
 
 ### Importing codes from Google Authenticator
 

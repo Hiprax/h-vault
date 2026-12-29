@@ -29,6 +29,7 @@ import { Document } from '../src/models/Document.js';
 import { DocumentUpload } from '../src/models/DocumentUpload.js';
 import { DocumentUploadAbort } from '../src/models/DocumentUploadAbort.js';
 import { UpdateCheckState } from '../src/models/UpdateCheckState.js';
+import { DocumentSweepRefusal } from '../src/models/DocumentSweepRefusal.js';
 
 export const indexedModels = [
   { name: 'User', model: User },
@@ -48,4 +49,5 @@ export const indexedModels = [
   { name: 'DocumentUpload', model: DocumentUpload },
   { name: 'DocumentUploadAbort', model: DocumentUploadAbort },
   { name: 'UpdateCheckState', model: UpdateCheckState },
+  { name: 'DocumentSweepRefusal', model: DocumentSweepRefusal },
 ];

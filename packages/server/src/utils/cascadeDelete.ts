@@ -107,6 +107,17 @@ async function eraseUserObjects(userId: string): Promise<void> {
   }
 }
 
+/**
+ * The actions of the system row that records an erasure: the owner's own request,
+ * the zombie loop finishing an interrupted one, and the reaper erasing an account
+ * that was never verified (F-21).
+ */
+const ACCOUNT_ERASURE_ACTIONS = [
+  'account_delete',
+  'deletion_cleanup',
+  'unverified_account_reaped',
+] as const;
+
 interface CascadeDeleteOptions {
   userId: mongoose.Types.ObjectId | string;
   userEmail: string;
@@ -114,12 +125,8 @@ interface CascadeDeleteOptions {
   ip: string;
   /** User agent for audit log */
   userAgent: string;
-  /**
-   * The action of the system row recording the erasure: the owner's own request,
-   * the zombie loop finishing an interrupted one, or the reaper erasing an account
-   * that was never verified (F-21).
-   */
-  auditAction: 'account_delete' | 'deletion_cleanup' | 'unverified_account_reaped';
+  /** The action of the system row recording the erasure. */
+  auditAction: (typeof ACCOUNT_ERASURE_ACTIONS)[number];
 }
 
 /** Rows per batch when erasing the bulky collections. */
@@ -260,6 +267,49 @@ function deletionRecord(userId: string, userEmail: string): Record<string, unkno
   return { deletedUserId: userId, maskedEmail: maskEmail(userEmail) };
 }
 
+/** Which of some accounts are erased, and which are being erased right now. */
+export interface AccountErasures {
+  /** No `users` row, and a {@link deletionRecord} that says why. */
+  finished: ReadonlySet<string>;
+  /** A `users` row carrying `deletionPending`: its rows, then its files, are going. */
+  running: ReadonlySet<string>;
+}
+
+/**
+ * Sorts out, for the orphan sweep, the accounts whose missing `documents` rows are
+ * explained by an erasure. An account that has neither a row nor a record is in
+ * NEITHER set: an older database also lacks the accounts created after it.
+ *
+ * The order of the two reads is load-bearing. The user row goes together with the
+ * record, or just before it, so an erasure that finishes between them is found by
+ * the second read; the other way round it would be found by neither. (Without
+ * transactions there is an instant between row and record in which it is found by
+ * neither here too; it then counts as missing, which at worst stops the sweep.) Both read the
+ * primary: a lagging secondary can still hold the row or not yet the record.
+ */
+export async function findAccountErasures(userIds: string[]): Promise<AccountErasures> {
+  const rows = await User.find({ _id: { $in: userIds } })
+    .select('deletionPending')
+    .read('primary')
+    .lean();
+  const present = new Set(rows.map((row) => String(row._id)));
+  const missing = userIds.filter((userId) => !present.has(userId));
+  const records = await AuditLog.find({
+    userId: null,
+    action: { $in: ACCOUNT_ERASURE_ACTIONS },
+    'metadata.deletedUserId': { $in: missing },
+  })
+    .select('metadata.deletedUserId')
+    .read('primary')
+    .lean();
+  return {
+    finished: new Set(records.map((record) => String(record.metadata?.deletedUserId))),
+    running: new Set(
+      rows.filter((row) => row.deletionPending === true).map((row) => String(row._id)),
+    ),
+  };
+}
+
 /**
  * Erase everything an account owns: its rows, then its stored objects.
  *
@@ -314,7 +364,9 @@ export async function cascadeDeleteUser(opts: CascadeDeleteOptions): Promise<boo
   //     already have erased some `documents` rows (the batches are forward-only),
   //     but their objects stay until a run completes: an object is never deleted
   //     while a row that names it can still exist, and one whose row is gone is
-  //     reclaimed by the re-run's sweep or by the collector's orphan sweep.
+  //     reclaimed by the re-run's sweep. The collector's orphan sweep leaves the
+  //     objects of an account that is still being erased alone, and takes over
+  //     only once the erasure is recorded.
   //   * it runs on BOTH paths from one call site, so a third path (or a caller that
   //     stops going through the transactional branch) cannot quietly lose it.
   if (erased) {

@@ -761,6 +761,27 @@ describe('Server Config Validation', () => {
       );
     });
 
+    it.each([
+      [undefined, false],
+      ['', false],
+      ['false', false],
+      ['true', true],
+    ])('DOCUMENT_ORPHAN_SWEEP_FORCE=%s resolves to %s (it defaults OFF)', async (value, on) => {
+      // It switches off the check that stops the hourly clean-up from deleting every
+      // file an older database does not know, so nothing but `true` may turn it on.
+      const { config } = await loadConfigWithEnv({ DOCUMENT_ORPHAN_SWEEP_FORCE: value });
+      expect(config.DOCUMENT_ORPHAN_SWEEP_FORCE).toBe(on);
+    });
+
+    it.each(['1', 'TRUE', 'yes', 'on', ' true'])(
+      'refuses DOCUMENT_ORPHAN_SWEEP_FORCE=%s rather than guessing what it meant',
+      async (value) => {
+        await expect(loadConfigWithEnv({ DOCUMENT_ORPHAN_SWEEP_FORCE: value })).rejects.toThrow(
+          'DOCUMENT_ORPHAN_SWEEP_FORCE',
+        );
+      },
+    );
+
     // -------------------------------------------------------------------------
     // The release check
     // -------------------------------------------------------------------------

@@ -498,6 +498,16 @@ const envSchema = z
     // stored object and the engine-side multipart upload are only reclaimed after
     // it expires.
     DOCUMENT_UPLOAD_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+    // Lets the hourly clean-up delete every stored file no row names WITHOUT the
+    // check that stops it after an older database was restored (SEC-09,
+    // `jobs/documentCleanup.ts`), and ends a stored refusal. OFF by default, and
+    // only the explicit string `true` turns it on: it is the switch that makes an
+    // unrecoverable deletion possible, so an empty assignment leaves it off and
+    // anything else refuses to boot rather than guessing.
+    DOCUMENT_ORPHAN_SWEEP_FORCE: z
+      .enum(['true', 'false', ''])
+      .optional()
+      .transform((val) => val === 'true'),
     // Comma-separated extension allowlist for uploads, empty meaning every type is
     // allowed. It is ADVISORY and enforced in the browser: the server receives
     // ciphertext and cannot see a filename, so it could not enforce this even if it
