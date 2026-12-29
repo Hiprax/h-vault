@@ -756,8 +756,11 @@ flowchart TD
 ```
 
 `data` is an **internal** network: no published port, and no route to the internet. Nginx is not
-on it at all, and neither the database nor the object storage can be reached from outside the
-stack or reach out of it.
+on it at all, and neither the database nor the object storage can be reached from another machine
+or reach out of the stack. **The host itself is not kept out.** On an ordinary Docker installation
+any process on the host, under any account, can open a connection to a container's address, on an
+internal network too, and what stops it there are the credentials that both of them ask for. With
+[rootless Docker](https://docs.docker.com/engine/security/rootless/) the host has no route to them.
 
 The storage engine is [Garage](https://garagehq.deuxfleurs.fr) (AGPL-3.0), pinned by digest and
 running as a separate container — one static binary, about 6 MiB idle. `docker compose up` brings
@@ -918,8 +921,9 @@ bundle's one-year lifetime, from `hvault-pm2.locations.conf`) at
 - **One exposed surface.** Only Nginx publishes a port, on `127.0.0.1`. Neither MongoDB nor the
   object storage has a published port; both sit on an internal network with no route to the
   internet, so the storage engine's S3 API — which authenticates with a static key pair and has
-  none of the app's rate limiting, CSRF or session handling in front of it — is reachable only
-  from the containers on that internal network, and only the app holds its key pair.
+  none of the app's rate limiting, CSRF or session handling in front of it — is out of reach of
+  other machines, and only the app holds its key pair. Processes on the host itself can still open a
+  connection to both, unless Docker runs rootless (see the note under the diagram above).
 - **Security headers stay intact.** Nginx serves the content-hashed `/assets/*` straight from disk
   (immutable caching, gzip, `nosniff`), but every **HTML document** is proxied to Express, which
   owns its CSP: helmet's, with a per-request nonce, `X-Frame-Options` and `Referrer-Policy`, for the
@@ -1088,22 +1092,51 @@ is immutable, so a row that arrived after the storage snapshot is the only thing
 missing, and that is the failure mode the client already renders as a document whose object is
 missing. Snapshots taken **days** apart are not.
 
-The database half is a `mongodump`, which is consistent while the stack runs:
+The database half is a `mongodump`, taken **with the application stopped**. It reads the collections
+at different moments, so a dump of a database in use can hold a vault key from before a change and
+items from after it, and those items would not open again. (`--oplog`, which exists for that, cannot
+be combined with `--db`.) Paste the block as a whole into **bash**; the site is down until it ends:
 
 ```bash
-docker compose exec -T hvault-db sh -c '
-  umask 077 && printf "password: \"%s\"\n" "$MONGO_INITDB_ROOT_PASSWORD" > /tmp/hvault-tools.yml &&
-  mongodump --config /tmp/hvault-tools.yml --username "$MONGO_INITDB_ROOT_USERNAME" \
-    --authenticationDatabase admin --db hvault --archive
-  status=$?; rm -f /tmp/hvault-tools.yml; exit $status' | gzip > hvault-$(date +%F).gz
+(
+  umask 077          # the file is for your account only
+  set -o pipefail
+  docker compose stop hvault-nginx hvault-app || exit
+  docker compose exec -T hvault-db sh -c '
+    umask 077 && printf "password: \"%s\"\n" "$MONGO_INITDB_ROOT_PASSWORD" > /tmp/hvault-tools.yml &&
+    mongodump --config /tmp/hvault-tools.yml --username "$MONGO_INITDB_ROOT_USERNAME" \
+      --authenticationDatabase admin --db hvault --archive
+    status=$?; rm -f /tmp/hvault-tools.yml; exit $status' | gzip > "hvault-$(date +%F).gz"
+  dumped=$?
+  docker compose up -d --wait || exit          # after a failed dump too
+  [ "$dumped" -eq 0 ] && echo "Dump finished."
+)
 ```
 
-This command never puts the root password on a command line: the single-quoted script runs inside the
+**Keep the dump only if `Dump finished.` is the last line.** If it is not, put the cause right, make
+sure that the site is up again (`docker compose up -d --wait`), and run the block once more: it
+replaces the file. Nginx is stopped together with the application on purpose: left running without it,
+it turns unhealthy after about a minute, and the `up` at the end would then report a failure.
+
+The block never puts the root password on a command line: the single-quoted script runs inside the
 database container, where `printf` (a shell builtin, so no new process) writes it from the
 container's own environment into a file only root can read, and `mongodump --config` reads it
 from there. A password given to `mongodump` as a command-line flag would sit in the argv of the
 host's `docker` client and of `mongodump`, which every account on the host can read
 (`/proc/<pid>/cmdline`).
+
+A dump holds every password hash, two-factor secret and session, and the storage archive below every
+stored file, so both are written for one account only (`umask 077`). A file that already exists keeps
+the permissions it has. Close the ones made by earlier versions of these commands, wherever you keep
+them, with `sudo chmod 600 hvault-*.gz hvault-*.tgz`; `sudo` because an archive made on an ordinary
+Docker installation belongs to root.
+
+**Under PM2** the same dump is taken with `mongo-tools.yml`, a file that holds one line,
+`uri: "<your MONGODB_URI>"`, so that the password is on no command line. Create it with `chmod 600`
+and delete it afterwards. Run `pm2 stop ecosystem.config.cjs`, then
+`(umask 077; set -o pipefail; mongodump --config mongo-tools.yml --archive | gzip > "hvault-$(date +%F).gz" && echo "Dump finished.")`,
+then `pm2 start ecosystem.config.cjs --env production`. If you use object storage, copy the bucket at
+the same time.
 
 The storage half is the two volumes, and here the method matters more than the destination:
 
@@ -1116,25 +1149,43 @@ The storage half is the two volumes, and here the method matters more than the d
 Stopped, it is an ordinary archive of both volumes:
 
 ```bash
-set -a && . ./.env && set +a
-STACK="${HVAULT_STACK_NAME:-hvault}"      # Compose prefixes every volume with the project name
-docker compose stop
-docker run --rm \
-  -v "${STACK}_hvault-s3-meta":/meta:ro \
-  -v "${STACK}_hvault-s3-data":/data:ro \
-  -v "$PWD":/out alpine \
-  tar czf "/out/hvault-storage-$(date +%F).tgz" -C / meta data
-docker compose up -d --wait
+(
+  # Compose prefixes every volume with the project name. The $( ) keeps the values of .env
+  # out of your terminal, where they would outrank the file at the next update.
+  STACK=$(. ./.env; printf %s "${HVAULT_STACK_NAME:-hvault}")
+  docker volume inspect "${STACK}_hvault-s3-meta" "${STACK}_hvault-s3-data" > /dev/null || exit
+  docker compose stop || exit
+  docker run --rm -e ARCHIVE="hvault-storage-$(date +%F).tgz" \
+    -v "${STACK}_hvault-s3-meta":/meta:ro \
+    -v "${STACK}_hvault-s3-data":/data:ro \
+    -v "$PWD":/out alpine \
+    sh -c 'umask 077 && tar czf "/out/$ARCHIVE" -C / meta data'
+  archived=$?
+  docker compose up -d --wait || exit          # after a failed archive too
+  [ "$archived" -eq 0 ] && echo "Archive finished."
+)
 ```
 
-(`docker volume ls` confirms the names on your host. `docker compose down` does **not** remove
-them; only `down -v` does, and that is the command that destroys every uploaded document.)
+Here too, keep the file only if `Archive finished.` is the last line. `no such volume` means that the
+stack has another name than the one read from `.env` (`hvault` if there is none): `docker volume ls`
+shows the right one.
+
+On an ordinary Docker installation the archive then belongs to root, and nobody else can read it. To
+copy it elsewhere under your own account, run `sudo chown "$USER" hvault-storage-<date>.tgz`. With
+rootless Docker it is yours already.
+
+To take both halves in one stop, leave out the line with `docker compose up` in the first block and
+run the second block straight after it. If either of them fails, the site can be left down: start it
+with `docker compose up -d --wait`.
+
+(`docker compose down` does **not** remove the volumes; only `down -v` does, and that is the command
+that destroys every uploaded document.)
 
 #### Restore
 
 **Nothing but the database may run while the dump loads.** The storage goes back first, then the
-database, and the application starts only when both are in place. If only one of the two is lost, read
-the cases below the block first: the block replaces both.
+database, then every session is ended, and the application starts only after that. If only one of the
+two is lost, read the cases below the block first: the block replaces both.
 
 Go to the directory of `docker-compose.yml`, with the two backup files in it, put their names in, and
 paste the block as a whole into **bash**. It stops at the first step that fails, and it reads both
@@ -1169,7 +1220,11 @@ files through before it deletes or loads anything.
       --authenticationDatabase admin --archive --drop
     status=$?; rm -f /tmp/hvault-tools.yml; exit $status'
 
-  # 3. Everything else.
+  # 3. The dump brought back the sessions and trusted devices of its day, those ended
+  #    since among them. End them all before the application can serve one.
+  docker compose run --rm hvault-app node packages/server/dist/cli/endSessions.js --all
+
+  # 4. Everything else.
   echo "Everything is in place, starting."
   docker compose up -d --wait
   echo "Restore finished."
@@ -1179,10 +1234,20 @@ files through before it deletes or loads anything.
 If `Restore finished.` is not the last line, a step failed. What to do depends on how far it came:
 
 - **`Everything is in place, starting.` is missing:** put the cause right and run exactly what you ran
-  before again, leaving out what you had left out. Do not start the application before that.
+  before again, leaving out what you had left out. Do not start the application before that. If step 3
+  cannot find `endSessions.js`, `HVAULT_VERSION` in `.env` names a release older than that command:
+  set it to the release of this checkout.
 - **`Everything is in place, starting.` is there:** do **not** run the block again. The application may
   already be in use, and a second run would throw away what was saved and uploaded since. Put the cause
   right and run only `docker compose up -d --wait`.
+
+**Everything else about the accounts is back at the date of the dump too:** the master passwords, the
+two-factor settings, the backup recipients, and accounts deleted since. Everybody signs in with the
+master password they had on that day. Step 3 signs everybody out, but it cannot know that somebody
+has changed a password since because it was no longer a secret. Tell your users the date of the dump,
+and that whatever they changed after it has to be changed again. A storage archive from before a
+change of the storage key brings the old key back in the same way: delete it again (see "Rotating
+secrets").
 
 Four cases differ:
 
@@ -1190,7 +1255,7 @@ Four cases differ:
   first: it creates the volumes without starting anything.
 - **If you took a snapshot** of the storage volumes instead of an archive, stop the stack, roll the
   snapshot back, and leave out step 1.
-- **If only the storage is lost**, the database is intact and newer: leave out step 2 and its
+- **If only the storage is lost**, the database is intact and newer: leave out steps 2 and 3 and the
   `gunzip -t` line, or everything saved since the dump is lost. Documents uploaded after the archive
   stay listed, without their file. If the application has been running on new, empty storage since,
   putting the old one back also deletes what was uploaded to that: have users download it first.
@@ -1204,9 +1269,8 @@ Four cases differ:
 `pm2 stop ecosystem.config.cjs` and check the dump with `gunzip -t`. Then, if you use object storage,
 put it back to the date of the dump, unless only the database was lost or the clean-up has stopped: the
 storage is then the good half and stays as it is. (If only the storage was lost, read that case above,
-put it back, leave the database alone and run only the `pm2 start` line below.) Then load the dump;
-`mongo-tools.yml` (`chmod 600`, delete it afterwards) holds one line, `uri: "<your MONGODB_URI>"`, so
-that the password is on no command line:
+put it back, leave the database alone and run only the `pm2 start` line below.) Then load the dump,
+with `mongo-tools.yml` as described under the backup above:
 
 ```bash
 (
@@ -1216,13 +1280,15 @@ that the password is on no command line:
   pm2 stop ecosystem.config.cjs
   gunzip -c "$DUMP" | mongorestore --config mongo-tools.yml --archive --drop
   npm run create-indexes -w packages/server   # the dump may be older than this version
+  npm run end-sessions -w packages/server -- --all   # those of the dump's day are back
   echo "Everything is in place, starting."
   pm2 start ecosystem.config.cjs --env production
   echo "Restore finished."
 )
 ```
 
-The two rules above hold here too; the command to repeat alone is the `pm2 start` line.
+The two rules above hold here too, and so does what is said there about passwords; the command to
+repeat alone is the `pm2 start` line.
 
 > **Never start the application on storage that is NEWER than the database while a newer dump
 > exists.** Once an hour it deletes stored files, more than a day old, that no database entry names:
@@ -1274,10 +1340,12 @@ does not end that, and neither do new uploads.
    the clean-up deletes them later.
 
    **To keep that state, keep both halves of it first**, because a dump holds the keys but not the
-   files. Dump the database while it is still running: under Docker with the backup command above, under
-   PM2 with `mongodump --config mongo-tools.yml --archive | gzip > hvault-before-reload.gz`. Then copy
-   the storage: under Docker with the archive command above **without its last line**, which would start
-   the application, under PM2 by copying the bucket to another place. **Give both files new names**, such
+   files. The application stays stopped meanwhile. Under Docker run the two backup blocks above, the dump
+   first, and **leave out the line with `docker compose up` in both**, because it would start the
+   application; if one of them fails, run it again without starting the application in between. Under
+   PM2 dump with
+   `(umask 077; set -o pipefail; mongodump --config mongo-tools.yml --archive | gzip > hvault-before-reload.gz && echo "Dump finished.")`
+   and copy the bucket to another place. **Give both files new names**, such
    as `hvault-before-reload.gz` and `hvault-storage-before-reload.tgz`, because the commands above name
    their files by the day and would overwrite good ones of today, and check that neither is nearly empty
    (`ls -l`).
@@ -1320,22 +1388,24 @@ the wrapped key is the only way in, and it lives in the database.
 
 Keep a backup of `.env` **with** the data. The vault is decryptable only with each user's master
 password, but `TWO_FACTOR_ENCRYPTION_KEY` is what makes the stored 2FA secrets readable, and
-`S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` are what let the restored stack open its own bucket.
+`S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` are what let the restored stack open its own bucket. Copy
+it again whenever you rotate a secret: with a storage key that has been deleted since, the storage
+engine does not start.
 
 </details>
 
 <details>
 <summary><b>Rotating secrets</b></summary>
 
-| Secret                                     | Effect of rotating it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`  | Every session is invalidated; users log in again. Safe, and the right move after any suspected exposure.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Edit `.env`, `docker compose up -d`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `SESSION_SECRET`                           | In-flight CSRF tokens are rejected once (the client re-fetches automatically). **Also the fallback 2FA key** — read the next row first.                                                                                                                                                                                                                                                                                                                                                                                                                                              | Edit `.env`, `docker compose up -d`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `TWO_FACTOR_ENCRYPTION_KEY`                | **Destructive.** It decrypts the stored TOTP secrets. Rotate it and every 2FA user is locked out of their authenticator and must use a one-time backup code.                                                                                                                                                                                                                                                                                                                                                                                                                         | Don't, unless you must. Set a dedicated key on day one so you never have to.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `MONGO_ROOT_PASSWORD`                      | `MONGO_INITDB_ROOT_*` only creates the user on the **first** boot against an empty data dir; changing `.env` later just breaks authentication.                                                                                                                                                                                                                                                                                                                                                                                                                                       | Rotate it inside the database first, with the new value passed by NAME so it is on no command line: `export NEW_ROOT_PASSWORD="$(openssl rand -hex 32)"`, then `docker compose exec -e NEW_ROOT_PASSWORD hvault-db mongosh --quiet --eval 'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); db.getSiblingDB("admin").changeUserPassword(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.NEW_ROOT_PASSWORD)'`. Then set `MONGO_ROOT_PASSWORD` in `.env` to the same value (`echo "$NEW_ROOT_PASSWORD"` prints it) and run `docker compose up -d --wait`, which recreates the two services that hold it. |
-| `MONGO_APP_PASSWORD`                       | `hvault-db-init` reconciles the user's **roles** on every `up` but never rewrites an existing password, so changing `.env` alone breaks the app's authentication on the next deploy — the same trap as the root password.                                                                                                                                                                                                                                                                                                                                                            | Rotate inside the database first: `export NEW_APP_PASSWORD="$(openssl rand -hex 32)"`, then `docker compose exec -e NEW_APP_PASSWORD hvault-db mongosh --quiet --eval 'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); db.getSiblingDB("hvault").changeUserPassword("hvault_app", process.env.NEW_APP_PASSWORD)'`. Then set `MONGO_APP_PASSWORD` in `.env` to that value (`echo "$NEW_APP_PASSWORD"` prints it) and run `docker compose up -d`.                                                                                                                                                           |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Rotate the two **together**, always. Measured against the pinned engine: changing the **secret alone** makes it exit 1 on the next `up` with `Access key <id> is associated with a secret key different than the one given in GARAGE_DEFAULT_SECRET_KEY` — it refuses to adopt the new secret rather than rewriting the key, and `restart: unless-stopped` turns that into a crash loop. Changing **both** mints a new key that reads and writes the pre-existing bucket. Documents themselves are unaffected either way: they are sealed with keys the storage service never holds. | Edit **both** values in `.env`, `docker compose up -d`, confirm `docker compose ps` shows `hvault-s3` healthy, then remove the superseded key: `docker compose exec hvault-s3 /garage key delete <old-id>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `S3_RPC_SECRET`                            | The storage engine's cluster RPC secret. Single-node, so nothing else holds it and rotating it is safe.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Edit `.env`, `docker compose up -d`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Secret                                     | Effect of rotating it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`  | Access tokens already issued stop working at once, and so do links already mailed (verification, password reset, unlock, backup recipient) and open invitations and sign-ins waiting for a second factor. **It signs nobody out:** what keeps a browser signed in is a random value that the database knows by its hash, and no secret signs it, so its next renewal goes through. After a suspected exposure, change both secrets **and** end every session.                                                                                                                        | Edit `.env`, `docker compose up -d --wait`. To end every session: `docker compose exec hvault-app node packages/server/dist/cli/endSessions.js --all`, or `npm run end-sessions -w packages/server -- --all` outside Docker (the `--` before the option is required). `--email someone@example.com` instead of `--all` does it for one account. Trusted devices and sign-ins waiting for a second factor go too. Run on its own, without new secrets, it leaves access tokens already issued valid until they expire (`JWT_ACCESS_EXPIRY`, 5 minutes by default).                                                                                                                                                           |
+| `SESSION_SECRET`                           | In-flight CSRF tokens are rejected once (the client re-fetches automatically). **Also the fallback 2FA key** — read the next row first.                                                                                                                                                                                                                                                                                                                                                                                                                                              | Edit `.env`, `docker compose up -d`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `TWO_FACTOR_ENCRYPTION_KEY`                | **Destructive.** It decrypts the stored TOTP secrets. Rotate it and every 2FA user is locked out of their authenticator and must use a one-time backup code.                                                                                                                                                                                                                                                                                                                                                                                                                         | Don't, unless you must. Set a dedicated key on day one so you never have to.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `MONGO_ROOT_PASSWORD`                      | `MONGO_INITDB_ROOT_*` only creates the user on the **first** boot against an empty data dir; changing `.env` later just breaks authentication.                                                                                                                                                                                                                                                                                                                                                                                                                                       | Rotate it inside the database first, with the new value passed by NAME so it is on no command line: `export NEW_ROOT_PASSWORD="$(openssl rand -hex 32)"`, then `docker compose exec -e NEW_ROOT_PASSWORD hvault-db mongosh --quiet --eval 'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); db.getSiblingDB("admin").changeUserPassword(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.NEW_ROOT_PASSWORD)'`. Then set `MONGO_ROOT_PASSWORD` in `.env` to the same value (`echo "$NEW_ROOT_PASSWORD"` prints it) and run `docker compose up -d --wait`, which recreates the two services that hold it.                                                    |
+| `MONGO_APP_PASSWORD`                       | `hvault-db-init` reconciles the user's **roles** on every `up` but never rewrites an existing password, so changing `.env` alone breaks the app's authentication on the next deploy — the same trap as the root password.                                                                                                                                                                                                                                                                                                                                                            | Rotate inside the database first: `export NEW_APP_PASSWORD="$(openssl rand -hex 32)"`, then `docker compose exec -e NEW_APP_PASSWORD hvault-db mongosh --quiet --eval 'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD); db.getSiblingDB("hvault").changeUserPassword("hvault_app", process.env.NEW_APP_PASSWORD)'`. Then set `MONGO_APP_PASSWORD` in `.env` to that value (`echo "$NEW_APP_PASSWORD"` prints it) and run `docker compose up -d`.                                                                                                                                                                                                              |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Rotate the two **together**, always. Measured against the pinned engine: changing the **secret alone** makes it exit 1 on the next `up` with `Access key <id> is associated with a secret key different than the one given in GARAGE_DEFAULT_SECRET_KEY` — it refuses to adopt the new secret rather than rewriting the key, and `restart: unless-stopped` turns that into a crash loop. Changing **both** mints a new key that reads and writes the pre-existing bucket. Documents themselves are unaffected either way: they are sealed with keys the storage service never holds. | Edit **both** values in `.env`, `docker compose up -d --wait`, and confirm that `docker compose ps` shows `hvault-s3` healthy and that a document opens. Only then delete the superseded key with `docker compose exec hvault-s3 /garage key delete --yes <old-id>` (without `--yes` nothing is deleted), and check with `docker compose exec hvault-s3 /garage key list` that it is gone. **That is final:** the engine refuses a deleted id for ever, so an older `.env` that names it stops the storage from starting. Do not go back to one; mint a new pair instead. Copy the new `.env` to your backup. A storage archive made before the deletion brings the old key back when it is restored: delete it again then. |
+| `S3_RPC_SECRET`                            | The storage engine's cluster RPC secret. Single-node, so nothing else holds it and rotating it is safe.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Edit `.env`, `docker compose up -d`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 </details>
 
@@ -1354,7 +1424,7 @@ password, but `TWO_FACTOR_ENCRYPTION_KEY` is what makes the stored 2FA secrets r
 | App exits with code 0 and no log output                                                                                      | Almost always a config error thrown before the app installs its error handling. `docker compose logs hvault-app`, and check `.env` has every required secret.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `MongoParseError` / auth failures on boot                                                                                    | `MONGO_ROOT_PASSWORD` or `MONGO_APP_PASSWORD` contains a character that is URI syntax (`@ : / ? #`). Regenerate it with `openssl rand -hex 32`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Upgrading an existing deployment: `docker compose up` aborts with `S3_BUCKET is required` (or one of the other three `S3_*`) | Expected, and it fails **before** any container is created. The stack now runs an object storage service (`hvault-s3`) for the document store, and it guards its four values the same way it guards the database passwords — a placeholder would be a working bucket credential published in this repository. Add `S3_BUCKET`, `S3_ACCESS_KEY_ID` (8+ characters), `S3_SECRET_ACCESS_KEY` and `S3_RPC_SECRET` to `.env`, leave `S3_ENDPOINT` empty, then `docker compose pull && docker compose up -d --wait` (or `docker compose up -d --build --wait` for a source build). The bucket and key are created on that first `up`; existing data is untouched.                                                                                                                                        |
-| `hvault-s3` crash-loops after you change `S3_SECRET_ACCESS_KEY`                                                              | You changed the secret without changing the id. Measured: the engine exits 1 with `Access key <id> is associated with a secret key different than the one given in GARAGE_DEFAULT_SECRET_KEY` rather than adopting the new secret, and `restart: unless-stopped` retries forever. Set a **new `S3_ACCESS_KEY_ID` as well**, `docker compose up -d`, then drop the old one with `docker compose exec hvault-s3 /garage key delete <old-id>`. Reverting to the previous secret also works. Documents are unharmed either way — the bytes are sealed with keys the storage engine never holds.                                                                                                                                                                                                        |
+| `hvault-s3` crash-loops after you change `S3_SECRET_ACCESS_KEY`                                                              | You changed the secret without changing the id. Measured: the engine exits 1 with `Access key <id> is associated with a secret key different than the one given in GARAGE_DEFAULT_SECRET_KEY` rather than adopting the new secret, and `restart: unless-stopped` retries forever. Set a **new `S3_ACCESS_KEY_ID` as well**, `docker compose up -d --wait`, and once the stack is healthy drop the old one with `docker compose exec hvault-s3 /garage key delete --yes <old-id>`, as described under "Rotating secrets". Going back to the previous secret works too, but only until the old key is deleted: the engine refuses a deleted id for ever. Documents are unharmed either way — the bytes are sealed with keys the storage engine never holds.                                          |
 | Uploads fail, or the Documents page reports storage unavailable, while the vault works fine                                  | By design the app depends on the storage container having **started**, never on it being **healthy**, so the stack comes up and serves the vault even when storage does not. Check `docker compose ps hvault-s3` and `docker compose logs hvault-s3`. If the deployment is not meant to have documents at all, that is not this stack: leave the feature to a PM2 deployment, which has no storage engine.                                                                                                                                                                                                                                                                                                                                                                                         |
 | Upgrading an existing deployment: `docker compose up` aborts with `MONGO_APP_PASSWORD is required`                           | Expected, and it fails **before** any container is created. The app no longer authenticates as database root — it uses a least-privilege `readWrite`-on-`hvault` user that the new one-shot `hvault-db-init` provisions. Add `MONGO_APP_USERNAME` / `MONGO_APP_PASSWORD` (URL-safe, `openssl rand -hex 32`) to `.env`, then `docker compose pull && docker compose up -d --wait` (or `docker compose up -d --build --wait` for a source build). The user is created on that first `up`; existing data is untouched.                                                                                                                                                                                                                                                                                |
 | `hvault-db` goes **unhealthy after you change `MONGO_ROOT_PASSWORD`**                                                        | `MONGO_INITDB_ROOT_*` only creates the user on the first boot against an empty data directory, so changing it later does not rotate the existing user. Rotate the existing user to the new value, signing in with the OLD one, typed at a prompt so it is on no command line: `read -rs OLD_ROOT_PASSWORD && export OLD_ROOT_PASSWORD`, then `docker compose exec -e OLD_ROOT_PASSWORD hvault-db mongosh --quiet --eval 'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.OLD_ROOT_PASSWORD); db.getSiblingDB("admin").changeUserPassword(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD)'` (the container already holds the new value from `.env`; this assumes the user name is unchanged), then `docker compose up -d --wait`. |
@@ -1365,12 +1435,16 @@ password, but `TWO_FACTOR_ENCRYPTION_KEY` is what makes the stored 2FA secrets r
 ### PM2 (production clustering)
 
 ```bash
+chmod 600 .env
 npm run build
 cp -r packages/client/dist/.        packages/server/public/          # the SPA
 cp -r packages/client/dist-sandbox/. packages/server/sandbox-document/ # the isolated viewer
 npm run create-indexes -w packages/server   # nothing does this for you here
 pm2 start ecosystem.config.cjs --env production
 ```
+
+`chmod 600` is there because `.env` holds every secret of the installation: run it as the account that
+runs PM2, which is the only one that has to read the file.
 
 The build compiles on the host, so it needs about 1 GB of free memory, RAM plus swap (every compile
 runs one type checker, which keeps the peak there); a small server is better served by the Docker
@@ -1432,6 +1506,7 @@ and the boundary above still holds: documents are not in the backups H-Vault's s
 - [ ] `S3_ACCESS_KEY_ID` (8+ chars) and `S3_SECRET_ACCESS_KEY` — strong, and rotated only as a pair
 - [ ] `S3_RPC_SECRET` — strong; it is the storage engine's cluster secret, not its bucket key
 - [ ] No secret starts with `dev-` (the app refuses to boot in production if one does)
+- [ ] `.env` and every copy of it can be read by your account only: `chmod 600 .env`
 
 **Network**
 
@@ -1445,6 +1520,8 @@ and the boundary above still holds: documents are not in the backups H-Vault's s
       residual, see SECURITY.md); to run it as a non-root user instead, use the commented
       `docker-compose.override.yml` block under `hvault-s3` in `docker-compose.yml` (`docker/garage.Dockerfile`)
 - [ ] Only 80/443 open to the internet; MongoDB's 27017 and the storage API's 3900 unreachable from outside
+- [ ] Nobody you do not trust can run programs on the host: without rootless Docker, any of them can
+      connect to the database and the object storage, where only the credentials stop it
 - [ ] Outbound: the app reaches `api.pwnedpasswords.com` (breach checks), `api.github.com` (the
       release check, twice a day; `UPDATE_CHECK_ENABLED=false` turns it off) and your mail server
 

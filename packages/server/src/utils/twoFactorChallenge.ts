@@ -69,8 +69,8 @@ export async function isChallengeOpen(
  *
  * A challenge is what a proof of the password bought: a five-minute right to
  * finish signing in with a code. Whatever withdraws the footing that proof stood
- * on (a password reset or change, "log out everywhere", a replayed refresh token)
- * calls this beside its other revocations, or the holder of an older proof could
+ * on (a password reset or change, "log out everywhere", a replayed refresh token,
+ * the operator's `end-sessions` command) calls this beside its other revocations, or the holder of an older proof could
  * still finish a sign-in minutes later and be handed a session issued after the
  * revocation. In the caller's transaction when it has one, like the revocations
  * beside it.

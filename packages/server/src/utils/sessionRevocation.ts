@@ -4,7 +4,8 @@ import { supportsTransactions } from './transactionSupport.js';
 
 /**
  * Ending sessions: the one module every request by which somebody ends a session, or
- * replaces the password, goes through. Outside it stay the session cap at sign-in, the
+ * replaces the password, goes through, and the operator's `end-sessions` command with
+ * them. Outside it stay the session cap at sign-in, the
  * first sweep of reuse detection, token cleanup and account erasure.
  *
  * ## A session is a family, never a row
@@ -154,7 +155,8 @@ export async function endOtherSessions(
 
 /**
  * Ends every session of the account, the caller's included: a new master password is a
- * new footing, and a cookie copied before it must not outlive it.
+ * new footing, and a cookie copied before it must not outlive it. The operator's
+ * `end-sessions` command calls it too, beside a server that may be running.
  *
  * Inside the caller's transaction this is one delete in it, so that a change which does
  * not commit signs nobody out.

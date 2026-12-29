@@ -381,5 +381,8 @@ export const WORKBOX_GLOB_IGNORES = [SANDBOX_HTML, `${SANDBOX_ASSETS_DIR}/**`];
  * moment the frame's `src` gains a query string — a theme hint, a cache-buster —
  * and the failure is invisible: only an INSTALLED client, only after a deploy,
  * and only as a viewer that quietly degrades.
+ *
+ * Everything under `/api/` is the server's too. `/api/docs` is a page it renders, and
+ * opened inside an installed application it showed the application instead.
  */
-export const NAVIGATE_FALLBACK_DENYLIST = [/^\/sandbox\.html(?:\?|$)/];
+export const NAVIGATE_FALLBACK_DENYLIST = [/^\/sandbox\.html(?:\?|$)/, /^\/api\//];

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- **A command that ends every session, of one account or of all (server).** `npm run end-sessions -w packages/server -- --email someone@example.com`, or `--all`; in the Docker stack `docker compose exec hvault-app node packages/server/dist/cli/endSessions.js --all`. Trusted devices, recognised browsers and sign-ins waiting for a second factor go too, vault data is not touched, and each account's audit log gets an entry. An access token already issued works until it expires, five minutes by default.
+
 ### Changed
 
 - **Behaviour change: the server accepts request bodies of up to 64 KB, except where more is needed (server).** A larger body is answered 413. Creating or updating an item, `POST /tools/import` and `POST /vault/items/purge-unreadable` still accept up to 2 MB, a restore and a vault key rotation up to 30 MB, and an uploaded part of a document its own size. The web app is not affected; a script of your own that sends larger requests elsewhere has to split them.
@@ -33,10 +37,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - **Signing in no longer interferes with a vault key rotation that is just starting (server).** A sign-in ends the write protection that an interrupted rotation left behind. It now does so only while no rotation can start, and a failure of that step no longer fails the sign-in.
 - **Emptying the trash says how many entries it deletes for good (client).** The confirmation counted only the entries on the screen, so a search, a list still loading or an entry that could not be decrypted made the number too low. It now gives the total. Empty Trash waits until the trash has loaded, and, after several items or a folder were deleted, until it has been read again.
 - **An imported authenticator code keeps its period and its number of digits (client).** A code with a 60-second period, or with 7 digits, was stored with 30 seconds or 6 digits, and the codes it then showed were wrong. Import such an account again to correct it. Google Authenticator's own export does not carry a period, so its codes are stored with 30 seconds, as before.
+- **A program file of the web app that is missing on the server is answered 404 and not kept (server).** Without Docker it was answered with the page itself, which a browser could keep for a year under the file's address, so that a page opened during an update could stay broken afterwards.
+- **`/api/docs` opens in the installed app (client).** It showed the app instead of the API documentation.
 
 ### Security
 
 - **The memory a request can cost the server is bounded (server).** Requests sent without signing in could stop the server until it restarted. The size and structure of a request are now checked before it is processed, and large bodies are read only from signed-in accounts, a few at a time. Everything the app itself sends is accepted as before, a full vault included.
+- **A restored database no longer signs anybody in (deployment).** A dump brings back the sessions and trusted devices of its day, also those ended since. The restore steps in the README now end every session before the application starts. The README also said that new JWT secrets sign everybody out; they do not, and it now names the command that does.
+- **Backups are made with the application stopped, and for your account only (deployment).** The README called a dump of the running database consistent, which it is not when somebody saves or changes a vault key meanwhile. The dump and the storage archive are now created unreadable for other accounts of the host; close the ones you already have with `sudo chmod 600 hvault-*.gz hvault-*.tgz`, and `.env` with `chmod 600` if you run H-Vault without Docker.
+- **The documented way to delete a replaced storage key deletes it (deployment).** The command lacked `--yes`, so the storage engine only asked for it and the old key went on working. If you ever rotated the storage key, run `docker compose exec hvault-s3 /garage key list` and delete the old one as the README now describes.
+- **The storage archive no longer loads `.env` into your terminal (deployment).** Values left there outranked the file, so an update done in the same terminal could report success while the old version went on running.
+- **The documentation says who can reach the database and the object storage (deployment).** No other machine can. On an ordinary Docker installation, programs on the host itself can connect to both and are stopped by the credentials only; with rootless Docker they cannot.
 - **The answer to an invalid request is short whatever was sent (server).** It names the first 20 problems; it used to name every one, which could make it tens of megabytes long.
 - **A list that is too long is refused before its entries are read (server).** On `POST /tools/import`, more than 10,000 `inserts` or `updates` are answered with one sentence naming that list; every entry used to be checked first. `PUT /backup/settings` refuses `backupEmails`, which moved to `PUT /backup/recipients` in an earlier version, without reading what it holds. In a restore, an entry with more tags or old passwords than an entry can hold is skipped, as before, but without working through them.
 - **Ending a session ends it even while it is renewing (server).** Revoking a session, signing out, "log out everywhere" and turning two-factor sign-in off could miss a session that renewed at that very moment, and revoking one that had renewed since the page was opened did not end it. On a database without transactions the same applied to a master-password change and a reset. The Sessions page now reads its list again after a session is revoked.
@@ -56,6 +67,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - **An SVG embedded in a document's picture list is not drawn (client).** A Markdown or HTML document could carry one in `srcset`, where it was drawn without being asked for. It is left out and a notice says so. Embedded PNG, JPEG, GIF, WebP, AVIF and BMP pictures are shown as before.
 - **Two password checks on the Settings page use the address of your session (client).** Creating an invitation and changing the security emails derived the proof from the address in the server's latest profile reply, not from the one you typed when signing in. A remembered session that was resumed without signing in still has its address from the server. The master password itself was never sent.
 - **Development toolchain: tar 8.1.12**, fixing GHSA-9pfw-68pj-348w. The application image never contained it; the index-bootstrap image, which carries the development tree, gets the fixed version with the next release image.
+- **A request that repeats a parameter no longer adds a warning to the server's console (server).** Anybody could send such requests, and in the Docker stack enough of them pushed older lines out of the container's log.
 
 ## [0.23.2] - 2026-12-24
 

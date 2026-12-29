@@ -133,7 +133,9 @@ security posture, not a disclaimer.
   Docker the server listens on `127.0.0.1` unless `HOST` says otherwise, so on the PM2 path only
   processes on the same machine (the local Nginx among them) can reach it, and the documented
   `TRUST_PROXY=loopback` trusts that proxy by its address rather than by a hop count a direct
-  client could exploit to choose its own address. Two misconfigurations are detected rather than
+  client could exploit to choose its own address. A process on that same machine has a loopback
+  address as well, so it can go round Nginx and state any client address it likes, for the rate
+  limits and the audit log alike: only run the application where you trust the local accounts. Two misconfigurations are detected rather than
   guessed at: a start in development mode (`NODE_ENV` unset or `development`: every rate limit
   off, weaker cookies) and a production server receiving proxied requests from a local or private
   address with `TRUST_PROXY` unset or `0` (every client sharing one rate-limit bucket and audit
@@ -309,6 +311,11 @@ security posture, not a disclaimer.
     has been renewed elsewhere, the copy's session ends with the rest, and the browser's next
     renewal is reported as a stolen session, as above.
   - **A password change and a reset** end every session, the asking browser's included.
+  - **The operator's command `end-sessions`** ends every session of one account or of all, together
+    with trusted devices, device proofs and sign-ins waiting for a second factor, and leaves one
+    entry in the audit log of each account. New JWT secrets do not do that: they end access tokens,
+    not sessions. It belongs into every restore of a database dump, because a dump brings back the
+    sessions of its day, those ended since included (README, "Restore").
 
   Ending a sign-in also forgets its spent cookies, and with them the means to recognise a copy
   later. So a sign-in that a copy had been renewed from, once it is signed out or revoked, is over
@@ -2236,7 +2243,11 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   short-lived database-user provisioning one-shot. The database container is the exception to
   the capability and read-only rules: its entrypoint starts as root to fix volume ownership, adds
   back exactly five capabilities and keeps a writable root filesystem. The Compose stack publishes exactly one
-  loopback-bound port; the database has no published port and no route to the internet.
+  loopback-bound port; the database and the object storage have no published port and no route to
+  the internet. That shuts out other machines, not the host: on an ordinary Docker installation any
+  process on the host can connect to a container's address, `internal: true` or not, and what stops
+  it there are the credentials both services require. With rootless Docker the host has no route to
+  them.
 - Secrets reach only the containers that use them. The application gets the root `.env`; the
   index-building one-shot, which runs the stack's largest image (its whole development toolchain),
   gets only the database URI, the pool sizes, the three retention settings and the mode, never a
@@ -2389,17 +2400,18 @@ down and covered by the deployment drill rather than by a unit test:
 
 - **It publishes no port and sits on the internal network.** Its S3 API authenticates with a
   static key pair and has none of the application's rate limiting, CSRF handling or session
-  management in front of it, so only the containers on the internal data network can reach it, and of those only the app
-  holds its key pair. Do not
-  publish it "for tooling"; use `docker compose exec` instead.
+  management in front of it, so no other machine can reach it, and only the app holds its key pair.
+  Processes on the host can reach it unless Docker runs rootless, and then that key pair is what
+  stops them. Do not publish it "for tooling"; use `docker compose exec` instead.
 - **Its image is pinned by digest.** It is the one image in the stack this repository does not
   build, and a tag is a mutable pointer (the base images the others are built from are pinned the
   same way).
 - **Its bucket credentials rotate as a pair.** Measured against the pinned engine: changing
   the secret alone makes the service exit 1 and refuse to start rather than adopt the new
   value, which under a restart policy is a crash loop. Change the access key id and the secret
-  together, then delete the superseded key. The README's secret-rotation table carries the
-  procedure.
+  together, then delete the superseded key and check that it is gone: until then the old pair still
+  opens the bucket. A deleted id is refused for ever. The README's secret-rotation table carries
+  the procedure.
 
 The service holds nothing but ciphertext: documents are sealed in the browser under a key the
 server never sees, so it holds no filename, no MIME type, no tag, no note and no content. That

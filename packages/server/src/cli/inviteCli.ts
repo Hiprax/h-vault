@@ -1,10 +1,10 @@
-import mongoose from 'mongoose';
 import { emailSchema } from '@hvault/shared';
 import { config } from '../config/index.js';
 import { Invitation } from '../models/Invitation.js';
 import { mintInvitation } from '../utils/invitations.js';
 import { createIndexesWithCurrentRetention } from '../utils/ttlIndexReconcile.js';
 import type { CliIo } from './cliIo.js';
+import { withDatabase } from './withDatabase.js';
 
 /**
  * `npm run invite -w packages/server -- someone@example.com` (inside the
@@ -57,25 +57,21 @@ export async function runInviteCli(argv: readonly string[], io: CliIo): Promise<
     );
   }
 
-  const openedHere = mongoose.connection.readyState !== mongoose.ConnectionStates.connected;
-  if (openedHere) {
-    await mongoose.connect(config.MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
-  }
-  try {
-    // The unique token index and the expiry index, in case this runs before the
-    // index bootstrap has on an upgraded deployment (production turns autoIndex off).
-    await createIndexesWithCurrentRetention(Invitation);
-    const minted = await mintInvitation(email, null);
-    io.log(`Invitation for ${email}, valid until ${minted.expiresAt.toISOString()}:`);
-    io.log(minted.link);
-    io.log('This link is shown once. H-Vault does not keep it and will not mail it.');
-    return 0;
-  } catch (err: unknown) {
-    io.error(
-      `Could not create the invitation: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return 1;
-  } finally {
-    if (openedHere) await mongoose.disconnect();
-  }
+  return withDatabase(async () => {
+    try {
+      // The unique token index and the expiry index, in case this runs before the
+      // index bootstrap has on an upgraded deployment (production turns autoIndex off).
+      await createIndexesWithCurrentRetention(Invitation);
+      const minted = await mintInvitation(email, null);
+      io.log(`Invitation for ${email}, valid until ${minted.expiresAt.toISOString()}:`);
+      io.log(minted.link);
+      io.log('This link is shown once. H-Vault does not keep it and will not mail it.');
+      return 0;
+    } catch (err: unknown) {
+      io.error(
+        `Could not create the invitation: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 1;
+    }
+  });
 }

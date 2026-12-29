@@ -8,8 +8,9 @@
  * so is every destruction path the application drives: the failure budget
  * ({@link reserveProofAttempt}, settled by {@link refundProofAttempt} or
  * {@link chargeProofFailure}) and the revocations ({@link revokeDeviceProofs},
- * called by reset, change-password, log-out-everywhere, refresh-token reuse and
- * both branches of the account-deletion cascade). The raw token is written only
+ * called by reset, change-password, log-out-everywhere, refresh-token reuse, the
+ * operator's `end-sessions` command and both branches of the account-deletion
+ * cascade). The raw token is written only
  * into `Set-Cookie`; it is never logged, returned in a body or stored.
  */
 import crypto from 'node:crypto';

@@ -13,6 +13,7 @@ import request from 'supertest';
 import { CryptoManager } from '@hiprax/crypto';
 import { Secret, TOTP } from 'otpauth';
 import app from '../../src/app.js';
+import { runEndSessionsCli } from '../../src/cli/endSessionsCli.js';
 import { RefreshToken } from '../../src/models/RefreshToken.js';
 import { User } from '../../src/models/User.js';
 import { hashToken } from '../../src/utils/token.js';
@@ -24,6 +25,7 @@ import {
   getCsrf,
   type TestUser,
 } from '../helpers.js';
+import { captureIo } from './operatorCommand.js';
 import { gate, untilParked } from './parking.js';
 
 const API = '/api/v1';
@@ -252,11 +254,18 @@ export interface Ending {
   what: string;
   /** Whether the session of the browser that asks survives. */
   sparesCaller: boolean;
-  run: (owner: TestUser, victim: Session) => Promise<request.Response>;
+  run: (owner: TestUser, victim: Session) => Promise<Pick<request.Response, 'status' | 'body'>>;
+}
+
+/** The operator ends the sessions of one account from the command line, as an answer. */
+async function runCommand(owner: TestUser): Promise<{ status: number; body: unknown }> {
+  const io = captureIo();
+  const exitCode = await runEndSessionsCli(['--email', owner.email], io);
+  return { status: exitCode === 0 ? 200 : 500, body: { out: io.out, err: io.err } };
 }
 
 export const ENDINGS: Record<
-  'revoke' | 'signOut' | 'everywhere' | 'disable' | 'enable' | 'change' | 'reset',
+  'revoke' | 'signOut' | 'everywhere' | 'disable' | 'enable' | 'change' | 'reset' | 'command',
   Ending
 > = {
   revoke: {
@@ -294,6 +303,11 @@ export const ENDINGS: Record<
     what: 'a master-password reset',
     sparesCaller: false,
     run: (owner) => resetPassword(owner, undefined),
+  },
+  command: {
+    what: "the operator's end-sessions command",
+    sparesCaller: false,
+    run: (owner) => runCommand(owner),
   },
 };
 

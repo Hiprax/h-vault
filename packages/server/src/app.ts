@@ -31,6 +31,7 @@ import { DEFAULT_JSON_LIMITS } from './utils/jsonStructure.js';
 import { refuseNumberedNames, refuseParameterLimitErrors } from './middleware/parameterLimits.js';
 import { apiNoStore } from './middleware/apiCacheControl.js';
 import { refuseCrossSiteRequests } from './middleware/fetchMetadata.js';
+import { refuseMissingAsset } from './middleware/missingAsset.js';
 import { createProxyTrustDetector } from './utils/deploymentChecks.js';
 import swaggerUi from 'swagger-ui-express';
 import { swaggerSpec } from './config/swagger.js';
@@ -258,6 +259,10 @@ app.use(
       whitelist: ['tags', 'ids'],
       mergeStrategy: 'keepLast',
       sources: ['query', 'body'],
+      // On by default: it writes the whole path of every repeated name to the console.
+      // Anybody can send such requests, and the console is the container's log, so
+      // enough of them push out everything its window holds.
+      logPollution: false,
     }),
   ),
 );
@@ -442,6 +447,10 @@ if (config.NODE_ENV === 'production') {
   app.get('/sandbox.html', createSandboxDocumentHandler(sandboxHtml));
 
   app.use(express.static(CLIENT_PUBLIC_DIR, { setHeaders: applySandboxAssetHeaders }));
+
+  // A build file that is not there is a 404 nobody may keep, never the shell below
+  // (`middleware/missingAsset.ts`).
+  app.use(refuseMissingAsset);
 
   app.get(/^(?!\/api\/).*/, (_req, res) => {
     const nonce = res.locals.cspNonce as string;

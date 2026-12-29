@@ -155,8 +155,8 @@ const DATA_SUBNET = '172.31.245.0/24';
  * The storage port is here for the same reason the database's is, and it is the
  * more dangerous of the two: the bucket holds every stored document's ciphertext,
  * the engine authenticates with a static key pair out of `.env`, and it sits on
- * the `internal: true` network precisely so nothing outside the stack can reach
- * it. `docker-compose.dev.yml` DOES publish it on loopback for host tooling,
+ * the `internal: true` network precisely so no other machine can reach it.
+ * `docker-compose.dev.yml` DOES publish it on loopback for host tooling,
  * which is exactly the differential in (d): a developer running the dev stack
  * held the port before `up`, and the verdict says so rather than blaming this one.
  */
@@ -889,14 +889,13 @@ try {
         ]);
         const assetProblems = [
           // WHAT ANSWERED, before what it carried, and through the SAME helper the
-          // smoke gate uses so the two cannot decide it differently. The negative
-          // half of this check is the half that can pass on nothing, and it can do
-          // so in two shapes: `location /assets/` serves from disk, so a missing
-          // file is a real 404 — which carries no ACAO and no CORP either, i.e. a
-          // clean pass — and its own `try_files $uri @app` means the same request
-          // can instead reach Express and come back as the SPA shell, 200, with
-          // the application's own two headers. Status and content type together
-          // are what tell either from the asset. Nothing else in the drill fetches
+          // smoke gate uses so the two cannot decide it differently. A header check
+          // alone says nothing about WHICH response it read:
+          // `location /assets/` serves from disk and hands a missing file to
+          // Express (`try_files $uri @app`), whose 404 carries the application's
+          // own headers and not the asset's. Without `refuseMissingAsset` the same
+          // request would come back as the SPA shell, 200. Status and content type
+          // together are what tell either from the asset. Nothing else in the drill fetches
           // the app bundle — `spa-shell` reads only the document and its nonce —
           // so this is the only place that notices. Asserted on all three.
           ...assetResponseProblems(sandboxAsset, scriptRes),

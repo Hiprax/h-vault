@@ -153,19 +153,18 @@ export function cspProblems(raw) {
  *
  * Every header check below is a claim about a named file, and each one is
  * satisfiable by a response that is not that file at all — which makes this the
- * half that can pass on nothing. Both gates need it, for two different reasons,
- * and neither reason is hypothetical:
+ * half that can pass on nothing:
  *
- *   * Under EXPRESS (`test:smoke`) a missing asset is not a 404. `express.static`
- *     falls through, and `app.ts`'s SPA catch-all — every path that does not
- *     begin `/api/` — answers `/assets/main-abc.js` with 200 and index.html,
- *     carrying exactly the CORS origin and the same-origin CORP that
- *     {@link appAssetProblems} expects. A status check alone therefore closes
- *     nothing there; the CONTENT TYPE is the only thing that tells the bundle
- *     from the shell.
- *   * Under NGINX (`test:deploy`) `/assets/` is served from disk, so a missing
- *     file can be a real 404 — and a 404 carries neither header, which is a clean
- *     pass for the same negative. There the STATUS is what tells them apart.
+ *   * A missing asset is a 404 from Express, directly (`test:smoke`) and behind
+ *     Nginx (`test:deploy`), which serves the directory from disk and hands what
+ *     it does not have on. `middleware/missingAsset.ts` answers it, and that
+ *     answer carries exactly the CORS origin and the same-origin CORP that
+ *     `test:smoke` has {@link appAssetProblems} expect of the bundle, so there the
+ *     header check alone would pass. The STATUS is what tells them apart.
+ *   * Without that middleware the same request falls through to `app.ts`'s SPA
+ *     catch-all and comes back as 200 with index.html and the same two headers,
+ *     which is how a missing asset used to be answered. Then only the CONTENT TYPE
+ *     tells the bundle from the shell.
  *
  * So both are asserted, for both gates, in one place. A non-200 is reported alone
  * rather than beside a content-type complaint, because "it answered 404" already
@@ -183,8 +182,8 @@ export function assetResponseProblems(label, res) {
   if (type.startsWith('text/html')) {
     return [
       `${label} answered 200 with an HTML document (content-type "${type}") rather than the ` +
-        'asset — a path with no file behind it is answered by the SPA fallback, whose headers ' +
-        "are the application's own and satisfy every header check on this response",
+        'asset — the SPA fallback answered for a file that is not there, and its headers are ' +
+        "the application's own, which satisfy every header check on this response",
     ];
   }
   return [];
@@ -356,8 +355,8 @@ export function bypassUrl(baseUrl, spelling) {
  *
  * The document is recognised by the `sandbox-assets/` module script it names,
  * which is the same marker `test:deploy` already uses to tell it from the shell.
- * A body check rather than a status check, because under Express a miss is not a
- * 404 at all: the SPA catch-all answers every non-`/api/` path with 200.
+ * A body check rather than a status check, because under Express these spellings
+ * are not a 404 at all: the SPA catch-all answers them with 200.
  *
  * @param {string} spelling the spelling probed, so a failure names it
  * @param {{ headers: { get: (name: string) => string | null } }} res

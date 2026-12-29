@@ -11,17 +11,20 @@ import mongoose from 'mongoose';
 import { config } from '../src/config/index.js';
 import { consoleIo } from '../src/cli/cliIo.js';
 import { runInviteCli } from '../src/cli/inviteCli.js';
+import {
+  captureIo,
+  runEntryPoint,
+  withoutConnection,
+  type CapturedIo,
+} from './support/operatorCommand.js';
 
 const mutableConfig = config as unknown as Record<string, unknown>;
 const invitations = () => mongoose.connection.collection('invitations');
 
 let saved: Record<string, unknown>;
+let io: CapturedIo;
 let out: string[];
 let err: string[];
-const io = {
-  log: (message: string) => out.push(message),
-  error: (message: string) => err.push(message),
-};
 
 beforeEach(() => {
   saved = {
@@ -30,8 +33,8 @@ beforeEach(() => {
   };
   mutableConfig.REGISTRATION_MODE = 'invite';
   mutableConfig.REGISTRATION_ALLOWED_DOMAINS = [];
-  out = [];
-  err = [];
+  io = captureIo();
+  ({ out, err } = io);
 });
 
 afterEach(() => {
@@ -47,6 +50,8 @@ describe('invite <email>', () => {
     const links = out.filter((line) => line.includes('#invite='));
     expect(links).toHaveLength(1);
     expect(links[0]!.startsWith(`${config.APP_URL}/register#invite=`)).toBe(true);
+    // Nobody can look the link up again, so the command has to say so.
+    expect(out.at(-1)).toMatch(/^This link is shown once\. .* does not keep it/);
     const token = links[0]!.split('#invite=')[1]!;
 
     const rows = await invitations().find({}).toArray();
@@ -99,23 +104,12 @@ describe('invite <email>', () => {
   });
 
   it('connects and disconnects itself when the process has no connection', async () => {
-    const connect = vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose);
-    const disconnect = vi.spyOn(mongoose, 'disconnect').mockResolvedValue();
-    const state = vi
-      .spyOn(mongoose.connection, 'readyState', 'get')
-      .mockReturnValue(mongoose.ConnectionStates.disconnected);
-    try {
-      // The mint itself runs on the suite's live connection: only the state read
-      // is faked, so what is asserted is the open/close decision.
+    await withoutConnection(async ({ connect, disconnect }) => {
       const code = await runInviteCli(['solo@example.org'], io);
       expect(code).toBe(0);
       expect(connect).toHaveBeenCalledWith(config.MONGODB_URI, expect.any(Object));
       expect(disconnect).toHaveBeenCalledTimes(1);
-    } finally {
-      state.mockRestore();
-      connect.mockRestore();
-      disconnect.mockRestore();
-    }
+    });
   });
 
   it('leaves a connection it did not open alone', async () => {
@@ -148,23 +142,14 @@ describe('the terminal', () => {
 
 describe('the entry point', () => {
   it('runs the command with the process arguments and sets the exit code from it', async () => {
-    const savedArgv = process.argv;
-    const savedExitCode = process.exitCode;
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     // The interpreter and the script are not arguments: only what follows them is
     // the command's. A one-argument command that is not an address says so; with
     // the first two included it would be three arguments, and the usage line.
-    process.argv = ['node', 'invite.js', 'not-an-address'];
-    try {
-      await import('../src/cli/invite.js');
-      expect(process.exitCode).toBe(1);
-      expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
-        'Not an e-mail address: not-an-address',
-      ]);
-    } finally {
-      process.argv = savedArgv;
-      process.exitCode = savedExitCode;
-      error.mockRestore();
-    }
+    const { exitCode, errors } = await runEntryPoint(
+      () => import('../src/cli/invite.js'),
+      ['not-an-address'],
+    );
+    expect(exitCode).toBe(1);
+    expect(errors).toEqual(['Not an e-mail address: not-an-address']);
   });
 });

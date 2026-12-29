@@ -1389,6 +1389,234 @@ describe('Docker deployment', () => {
     });
   });
 
+  describe('the runbooks an operator pastes', () => {
+    const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf-8');
+
+    /** A shell block without its comments, so that a step is a command and not a mention. */
+    const commandsOf = (block: string): string => block.replace(/(^|\s)#[^\n]*/g, '$1');
+
+    const FENCE = /^ *```(\w*)\n([\s\S]*?)^ *```$/gm;
+    const documents = ['README.md', 'SECURITY.md', 'CONTRIBUTING.md'].map((doc) =>
+      readFileSync(path.join(repoRoot, doc), 'utf-8'),
+    );
+    const blocks = documents.flatMap((text) =>
+      [...text.matchAll(FENCE)]
+        .filter((match) => match[1] === 'bash' || match[1] === 'sh')
+        .map((match) => commandsOf(match[2]!)),
+    );
+    /** A command inside a sentence is pasted just the same. */
+    const inSentences = documents.flatMap((text) =>
+      [...text.replace(FENCE, '').matchAll(/`([^`]+)`/g)].map((match) => match[1]!),
+    );
+    const pasted = [...blocks, ...inSentences];
+
+    /** The one block that runs everything in `marks`. */
+    function blockWith(...marks: string[]): string {
+      const found = blocks.filter((commands) => marks.every((mark) => commands.includes(mark)));
+      expect(found, `one block with ${marks.join(' and ')}`).toHaveLength(1);
+      return found[0]!;
+    }
+
+    /** Asserts that `steps` all happen in `commands`, each after the one before it. */
+    function expectInOrder(commands: string, steps: readonly RegExp[]): void {
+      let from = 0;
+      for (const step of steps) {
+        const at = commands.slice(from).search(step);
+        expect(at, `${String(step)} is missing, or comes too early`).not.toBe(-1);
+        from += at + 1;
+      }
+    }
+
+    describe('.env is read in a subshell only (SEC-23)', () => {
+      const SOURCES_ENV = /(?:^|[\s;&|(])(?:\.|source)\s+["']?(?:[^\s"']*\/)?\.env\b/g;
+
+      /** For each place that sources `.env`, whether a subshell or `$(…)` is open there. */
+      function sourcings(commands: string): boolean[] {
+        return [...commands.matchAll(SOURCES_ENV)].map((match) => {
+          const before = commands.slice(0, match.index + match[0].length);
+          return before.split('(').length > before.split(')').length;
+        });
+      }
+
+      it('tells the two apart', () => {
+        expect(sourcings('set -a && . ./.env && set +a\ndocker compose stop')).toEqual([false]);
+        expect(sourcings('NOW=$(date)\nsource .env')).toEqual([false]);
+        expect(sourcings('STACK=$(. ./.env && printf %s "$NAME")')).toEqual([true]);
+        expect(sourcings('(\n  source ./.env\n  docker compose stop\n)')).toEqual([true]);
+        expect(sourcings('cp .env.example .env')).toEqual([]);
+      });
+
+      it('in everything the documents give an operator to paste', () => {
+        // Compose ranks a variable of the shell above `.env`. Sourced into the terminal,
+        // the old HVAULT_VERSION outranked the new one written to the file for the next
+        // update, and `up -d --wait` reported success on the old images.
+        const found = pasted.filter((commands) => sourcings(commands).length > 0);
+        expect(found.length, 'the storage archive reads the stack name from .env').toBeGreaterThan(
+          0,
+        );
+        expect(found.filter((commands) => sourcings(commands).includes(false))).toEqual([]);
+      });
+    });
+
+    describe('a restored database signs nobody in (SEC-35)', () => {
+      it('under Docker: storage, database, the end of every session, then the application', () => {
+        const commands = blockWith('mongorestore', 'docker compose');
+        const endSessions =
+          /docker compose run --rm hvault-app node packages\/server\/dist\/cli\/endSessions\.js --all\n/;
+        expectInOrder(commands, [
+          /set -eo pipefail/,
+          /gunzip -t "\$DUMP"/,
+          /docker compose stop\n/,
+          /find \/meta \/data -mindepth 1 -delete/,
+          /tar xzf/,
+          /docker compose up -d --wait hvault-db\n/,
+          /mongorestore [\s\S]*--archive --drop/,
+          endSessions,
+          /echo "Everything is in place, starting\."/,
+          /docker compose up -d --wait\n/,
+          /echo "Restore finished\."/,
+        ]);
+        // Nothing but the database is started before that: an application that runs
+        // first serves the sessions of the dump.
+        const before = commands.slice(0, commands.search(endSessions));
+        expect(before.match(/^ *docker compose (?:up|start|restart|run)[^\n]*/gm)).toEqual([
+          '  docker compose up -d --wait hvault-db',
+        ]);
+      });
+
+      it('under PM2: database, indexes, the end of every session, then the application', () => {
+        const commands = blockWith('mongorestore', 'pm2 start');
+        expectInOrder(commands, [
+          /set -eo pipefail/,
+          /gunzip -t "\$DUMP"/,
+          /pm2 stop /,
+          /mongorestore .*--archive --drop/,
+          /npm run create-indexes -w packages\/server\s/,
+          /npm run end-sessions -w packages\/server -- --all *\n/,
+          /echo "Everything is in place, starting\."/,
+          /pm2 start /,
+          /echo "Restore finished\."/,
+        ]);
+        expect(commands.match(/pm2 (?:start|restart|reload)/g)).toHaveLength(1);
+      });
+
+      it('names a command that exists, in both forms', () => {
+        const serverRoot = path.join(repoRoot, 'packages', 'server');
+        const { scripts } = JSON.parse(
+          readFileSync(path.join(serverRoot, 'package.json'), 'utf-8'),
+        ) as { scripts: Record<string, string> };
+        expect(scripts['end-sessions']).toBe('tsx src/cli/endSessions.ts');
+        expect(statSync(path.join(serverRoot, 'src', 'cli', 'endSessions.ts')).isFile()).toBe(true);
+      });
+
+      it('says beside the JWT secrets that new ones end no session, and names what does', () => {
+        const row = readme
+          .slice(readme.indexOf('<b>Rotating secrets</b>'))
+          .split('\n')
+          .find((line) => line.startsWith('| `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`'));
+        expect(row).not.toContain('Every session is invalidated');
+        expect(row).toContain(
+          '`docker compose exec hvault-app node packages/server/dist/cli/endSessions.js --all`',
+        );
+        expect(row).toContain('`npm run end-sessions -w packages/server -- --all`');
+      });
+    });
+
+    describe('a backup (SEC-20, SEC-22)', () => {
+      it('dumps with the application and Nginx stopped, and starts both again', () => {
+        const commands = blockWith('mongodump', 'docker compose');
+        expectInOrder(commands, [
+          /docker compose stop hvault-nginx hvault-app\b/,
+          /mongodump /,
+          /docker compose up -d --wait/,
+        ]);
+        // `mongodump` refuses `--oplog` beside `--db`, so it is no way round the stop.
+        expect(commands).toContain('--db hvault');
+        expect(commands).not.toContain('--oplog');
+        expect(readme).not.toMatch(/consistent while the stack\s+runs/);
+      });
+
+      it('writes every dump under a umask of the shell that opens the file', () => {
+        // The umask inside `sh -c '…'` guards a file in the container and says nothing
+        // about the redirect, which the shell of the host opens.
+        const dumps = pasted.filter((commands) => /mongodump[\s\S]*\| gzip >/.test(commands));
+        expect(dumps).toHaveLength(3);
+        for (const commands of dumps) {
+          expect(commands).toMatch(/^\(\s*umask 077\s*[;\n][\s\S]*mongodump/);
+        }
+      });
+
+      it('says that it is finished only when it is', () => {
+        // Without `pipefail` a dump that failed ends like one that did not, because gzip
+        // succeeds; and the start of the stack at the end would hide either failure.
+        const dumps = pasted.filter((commands) => /mongodump[\s\S]*\| gzip >/.test(commands));
+        expect(dumps).toHaveLength(3);
+        for (const commands of dumps) {
+          expectInOrder(commands, [/set -o pipefail\s*[;\n]/, /mongodump /, /"Dump finished\."/]);
+        }
+        // Under PM2 the message hangs on the pipeline itself.
+        const [docker, ...pm2] = dumps;
+        expect(docker).toBe(blockWith('mongodump', 'docker compose'));
+        for (const commands of pm2) {
+          expect(commands).toMatch(/\| gzip > [^|;&]+ && echo "Dump finished\."\)$/);
+        }
+        // Under Docker the status is saved straight after the command it reports on, and
+        // the stack is started again before it is looked at.
+        const ending = (status: string, message: string): string =>
+          [
+            ` *${status}=\\$\\?`,
+            ' *docker compose up -d --wait \\|\\| exit *',
+            ` *\\[ "\\$${status}" -eq 0 \\] && echo "${message}"`,
+            '\\)\\s*$',
+          ].join('\\n');
+        expect(docker).toMatch(
+          new RegExp(`\\| gzip > "[^"\\n]+"\\n${ending('dumped', 'Dump finished\\.')}`),
+        );
+        expect(blockWith('tar czf')).toMatch(
+          new RegExp(`tar czf [^\\n]+'\\n${ending('archived', 'Archive finished\\.')}`),
+        );
+      });
+
+      it('writes the storage archive under its own umask, in the container that writes it', () => {
+        expect(blockWith('tar czf')).toMatch(/sh -c 'umask 077 && tar czf /);
+        expect(readme).toMatch(/`sudo chown "\$USER" hvault-storage-[^`]+`/);
+        // The files the older commands made: dumps end in .gz, archives in .tgz.
+        expect(readme).toContain('`sudo chmod 600 hvault-*.gz hvault-*.tgz`');
+      });
+
+      it('refuses a wrong stack name before it stops anything', () => {
+        // Docker creates a volume it does not know, and the archive of it is empty.
+        expectInOrder(blockWith('tar czf'), [
+          /STACK=\$\(/,
+          /docker volume inspect "\$\{STACK\}_hvault-s3-meta" "\$\{STACK\}_hvault-s3-data" > \/dev\/null \|\| exit\n/,
+          /docker compose stop \|\| exit\n/,
+          /tar czf/,
+        ]);
+      });
+
+      it('has .env closed to other accounts under PM2 and in the checklist', () => {
+        expect(blockWith('pm2 start', 'dist-sandbox')).toMatch(/^chmod 600 \.env\s*$/m);
+        const checklist = readme.slice(readme.indexOf('## Deployment security checklist'));
+        expect(checklist.slice(0, checklist.indexOf('\n---\n'))).toContain('`chmod 600 .env`');
+      });
+    });
+
+    it('deletes a superseded storage key for real, and has it checked (SEC-21)', () => {
+      // Without `--yes` the engine refuses, and the old pair goes on working.
+      const compose = composeYaml.replace(/\n *# ?/g, ' ');
+      const deletions = [readme, compose].flatMap((text) => [
+        ...text.matchAll(/\/garage key delete\s+([^`]*)`/g),
+      ]);
+      expect(deletions.length).toBeGreaterThanOrEqual(3);
+      expect(deletions.map((match) => match[1])).toEqual(deletions.map(() => '--yes <old-id>'));
+      const row = readme
+        .slice(readme.indexOf('<b>Rotating secrets</b>'))
+        .split('\n')
+        .find((line) => line.startsWith('| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`'));
+      expect(row).toContain('`docker compose exec hvault-s3 /garage key list`');
+    });
+  });
+
   describe('hvault-nginx', () => {
     it('is hardened and needs no capability at all', () => {
       // nginx-unprivileged runs as uid 101 on port 8080, so it needs neither root

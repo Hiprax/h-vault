@@ -987,19 +987,16 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
   });
 
   it('refuses a probe that was answered by anything other than the asset itself', () => {
-    // The half of the asset check that can pass on nothing, and it can pass on
-    // nothing in two different shapes — one per gate, both of them reachable.
+    // The half of the asset check that can pass on nothing, in two shapes.
     //
-    // Under Express (`test:smoke`) a path with no file behind it does NOT 404:
-    // `express.static` falls through and `app.ts`'s SPA catch-all answers 200
-    // with index.html, carrying the application's own CORS origin and helmet's
-    // same-origin CORP — which is EXACTLY what `appAssetProblems` is asked to
-    // expect for `/assets/`. So the header check alone reports a clean pass over
-    // a response that is not the bundle.
+    // A path with no file behind it is a 404 from Express, for both gates, and that
+    // answer carries the application's own CORS origin and helmet's same-origin CORP,
+    // which is EXACTLY what the smoke gate asks `appAssetProblems` to expect for
+    // `/assets/`. So there the header check alone reports a clean pass over a response
+    // that is not the bundle.
     //
-    // Under Nginx (`test:deploy`) `/assets/` is served from disk, so the same
-    // request can be a real 404 — and a 404 carries neither header, which is a
-    // clean pass for the very same negative.
+    // Without `refuseMissingAsset` the same request falls through to `app.ts`'s SPA
+    // catch-all: 200 with index.html and the same two headers.
     //
     // Status and content type together are the only thing that tells either from
     // the asset, which is why both live in one helper rather than one in each
@@ -1018,7 +1015,7 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
       assetResponseProblems('/sandbox-assets/sandbox-abc.css', respond(200, 'text/css')),
     ).toEqual([]);
 
-    // The SPA shell, 200 and all. This is the Express shape.
+    // The SPA shell, 200 and all: the shape a missing refusal has.
     const shell = assetResponseProblems(
       '/assets/main-abc.js',
       respond(200, 'text/html; charset=UTF-8'),
@@ -1026,7 +1023,7 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
     expect(shell).toHaveLength(1);
     expect(shell[0]).toContain('HTML document');
 
-    // The Nginx shape, reported as the status alone: "it answered 404" already
+    // The 404, reported as the status alone: "it answered 404" already
     // says everything there is to say about the body, so a second complaint about
     // its content type would be noise in a failure report.
     expect(assetResponseProblems('/assets/main-abc.js', respond(404, 'text/html'))).toEqual([
@@ -1034,8 +1031,8 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
     ]);
 
     // AND THE LIMIT OF THE CHECK, pinned so it reads as a decision. Only an HTML
-    // answer is refused, because that is the one shape a path with no file behind
-    // it actually takes; a 200 with no content type at all is accepted. Refusing
+    // answer is refused, because that is the one successful answer a path with no
+    // file behind it could get; a 200 with no content type at all is accepted. Refusing
     // that too would be a rule with no measured failure behind it, and the cost
     // of getting it wrong is a release gate that fails on a proxy rather than on
     // this application.
