@@ -433,7 +433,7 @@ describe('Backup restore — audit log skip reasons', () => {
     }).lean();
 
     // One row, and its metadata is the exhaustive record of the partial
-    // restore: nothing written, both rows skipped, each named with its reason.
+    // restore: nothing written, both rows skipped, each counted under its reason.
     expect(audits).toHaveLength(1);
     expect(audits[0]?.metadata).toEqual({
       itemsRestored: 0,
@@ -441,8 +441,8 @@ describe('Backup restore — audit log skip reasons', () => {
       foldersRestored: 0,
       foldersSkipped: 1,
       conflictStrategy: 'skip',
-      itemSkipReasons: [{ itemId: badItemId, reason: 'invalid_item_type' }],
-      folderSkipReasons: [{ folderId: existingFolderId, reason: 'conflict_skipped' }],
+      itemSkipCounts: { invalid_item_type: 1 },
+      folderSkipCounts: { conflict_skipped: 1 },
     });
   });
 });
@@ -698,7 +698,7 @@ describe('Backup restore — trashed_auto_restored skip reason', () => {
       itemsRestored: 1,
       itemsSkipped: 0,
       conflictStrategy: 'skip',
-      itemSkipReasons: [{ itemId, reason: 'trashed_auto_restored' }],
+      itemSkipCounts: { trashed_auto_restored: 1 },
     });
     const revived = await VaultItem.findById(itemId).lean();
     expect(revived?.deletedAt).toBeUndefined();
@@ -1240,12 +1240,12 @@ describe('Backup restore — malformed item data is skipped, not fatal', () => {
     }).lean();
 
     // The oversized row is rejected before any write: nothing restored, the
-    // row named with its reason, and no partial row left in the vault.
+    // row counted under its reason, and no partial row left in the vault.
     expect(audits).toHaveLength(1);
     expect(audits[0]?.metadata).toMatchObject({
       itemsRestored: 0,
       itemsSkipped: 1,
-      itemSkipReasons: [{ itemId: badId, reason: 'invalid_item_data' }],
+      itemSkipCounts: { invalid_item_data: 1 },
     });
     await expect(VaultItem.countDocuments({ userId: user.id })).resolves.toBe(0);
   });
@@ -1388,7 +1388,7 @@ describe('Backup restore — malformed folder data is skipped/sanitized, not fat
     expect(audits).toHaveLength(1);
     expect(audits[0]?.metadata).toMatchObject({
       foldersSkipped: 1,
-      folderSkipReasons: [{ folderId: missingFieldFolderId, reason: 'invalid_folder_data' }],
+      folderSkipCounts: { invalid_folder_data: 1 },
       itemsRestored: 1,
       itemsSkipped: 0,
     });

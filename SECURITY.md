@@ -383,6 +383,14 @@ security posture, not a disclaimer.
   stated here rather than closed: capping them would mean trimming records of how the account was
   used.
 
+  How large one entry can be is limited as well: its details take at most 8,192 bytes, and larger
+  ones are replaced by a note that they were left out, with the item or folder the entry is about
+  if it names one. A restore records how many entries it skipped for each reason, and no text from
+  the uploaded file. Earlier versions listed every skipped entry, some of them with whatever id the
+  file gave them, which could make one audit entry as large as 16 MB. The audit log page still
+  shows those audit entries, without the lists; the lists stay in the database until the retention
+  period ends.
+
 - **One account reading or changing another's data.** Every route that takes an id scopes its query
   to the authenticated user, and that is asserted **exhaustively rather than by sampling**: the
   route table is built from the real Express router — so a route added tomorrow appears in it

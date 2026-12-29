@@ -387,9 +387,7 @@ describe('backupController — uncovered error/edge branches', () => {
       expect(audit).not.toBeNull();
       const meta = audit!.metadata as Record<string, unknown>;
       expect(meta.foldersSkipped).toBe(1);
-      expect(meta.folderSkipReasons).toEqual([
-        { folderId: String(existing._id), reason: 'invalid_folder_data' },
-      ]);
+      expect(meta.folderSkipCounts).toEqual({ invalid_folder_data: 1 });
     });
   });
 

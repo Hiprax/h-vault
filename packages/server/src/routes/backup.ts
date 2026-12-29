@@ -16,6 +16,7 @@ import {
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot,
 } from '../middleware/heavyResponseAdmission.js';
+import { refuseHeadRequest } from '../middleware/refuseHeadRequest.js';
 import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
 import {
   backupSetupSchema,
@@ -82,8 +83,10 @@ router.post(
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot(triggerBackup),
 );
+// `HEAD` is refused first: this handler would record a complete backup and send none.
 router.get(
   '/download',
+  refuseHeadRequest,
   heavyOpLimiter,
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot(downloadBackup),

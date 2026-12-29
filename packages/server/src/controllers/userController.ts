@@ -1554,6 +1554,15 @@ export const revokeAllTrustedDevices = catchAsync(
   },
 );
 
+/**
+ * What a row of the audit page carries: everything but the account's own id and the
+ * two lists a `backup_restored` row held before its details were bounded
+ * (`auditService.ts`). Those named every skipped row of the uploaded file, up to
+ * megabytes of it; a row written since holds `itemSkipCounts` and `folderSkipCounts`
+ * instead, which is why the names differ.
+ */
+const AUDIT_PAGE_PROJECTION = '-userId -metadata.itemSkipReasons -metadata.folderSkipReasons';
+
 export const getAuditLog = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
   const query = req.query as unknown as AuditLogQueryInput;
@@ -1582,7 +1591,7 @@ export const getAuditLog = catchAsync(async (req: Request, res: Response): Promi
     // dropped the pair without it), so a page walks the index rather than
     // sorting every row the account has in memory.
     AuditLog.find(filter)
-      .select('-userId')
+      .select(AUDIT_PAGE_PROJECTION)
       .sort({ timestamp: -1, _id: -1 })
       .skip(skip)
       .limit(limit)

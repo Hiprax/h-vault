@@ -2071,7 +2071,8 @@ describe('Backup routes', () => {
       }).lean();
 
       // One row, and its metadata is the whole story: nothing restored, the
-      // one bad row skipped, and the reason named against its id.
+      // one bad row skipped, and how many were for which reason (never the ids,
+      // which the uploaded file chooses).
       expect(restores).toHaveLength(1);
       expect(restores[0]?.metadata).toEqual({
         itemsRestored: 0,
@@ -2079,7 +2080,7 @@ describe('Backup routes', () => {
         foldersRestored: 0,
         foldersSkipped: 0,
         conflictStrategy: 'skip',
-        itemSkipReasons: [{ itemId: badItemId, reason: 'invalid_item_type' }],
+        itemSkipCounts: { invalid_item_type: 1 },
       });
       // ...and the rejected row was not written to the vault.
       expect(await VaultItem.countDocuments({ userId: user.id })).toBe(0);
@@ -2108,7 +2109,7 @@ describe('Backup routes', () => {
         action: 'backup_restored',
       }).lean();
 
-      // The exhaustive `toEqual` is the assertion: both skip-reason keys are
+      // The exhaustive `toEqual` is the assertion: both skip-count keys are
       // absent because the metadata contains exactly these five keys and no
       // others. Checking each key for `undefined` passes on a missing row too.
       expect(restores).toHaveLength(1);

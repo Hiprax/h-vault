@@ -65,6 +65,7 @@ import {
 } from '../../src/middleware/accountBodyAdmission.js';
 import { holdLargeBodySlot, parseLargeJsonBody } from '../../src/middleware/largeBodyAdmission.js';
 import { holdHeavyResponseSlot } from '../../src/middleware/heavyResponseAdmission.js';
+import { refuseHeadRequest } from '../../src/middleware/refuseHeadRequest.js';
 import { sanitizeRequestBody } from '../../src/middleware/sanitizeBody.js';
 import { apiNoStore } from '../../src/middleware/apiCacheControl.js';
 import { refuseCrossSiteRequests } from '../../src/middleware/fetchMetadata.js';
@@ -808,7 +809,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'exempt',
     limiters: ['heavyOpLimiter'],
-    chain: ['heavyOpLimiter', 'holdHeavyResponseSlot', 'heavyResponseHandler'],
+    chain: ['refuseHeadRequest', 'heavyOpLimiter', 'holdHeavyResponseSlot', 'heavyResponseHandler'],
     owned: null,
     when: 'always',
   },
@@ -1233,6 +1234,7 @@ export const BODY_SANITIZER = 'sanitizeRequestBody';
  * parser), and a chain that could not show it could not pin that.
  */
 const ADMISSION_NAMES = new Map<unknown, string>([
+  [refuseHeadRequest, 'refuseHeadRequest'],
   [requirePartContentLength, 'requirePartContentLength'],
   [holdPartUploadSlot, 'holdPartUploadSlot'],
   [parsePartUploadBody, 'parsePartUploadBody'],

@@ -1476,6 +1476,16 @@ export const MAX_STRANGER_AUDIT_ROWS_PER_USER = 5_000;
 export const MAX_ACTIVITY_AUDIT_ROWS_PER_USER = 100_000;
 
 /**
+ * The most one audit row's `metadata` may take, in stored (BSON) bytes. The two
+ * caps above bound how many rows an account can add; this bounds how large each
+ * one's details can be, whatever a request or a file supplied. Larger metadata is
+ * replaced by the item or folder it names and `truncated: true` (`auditService.ts`). The
+ * largest row the application writes on purpose is a full list of backup recipients
+ * at the longest address accepted, all of them reinstated: under 5.5 KB.
+ */
+export const AUDIT_METADATA_MAX_BYTES = 8_192;
+
+/**
  * How recent an account's newest audit row must be for an identical
  * metadata-only edit (same action, same item or folder, same address, same user
  * agent) to be counted into it instead of written as a row of its own. The row's

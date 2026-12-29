@@ -494,6 +494,11 @@ export interface IAuditLogEntry {
 
 // Backup restore response
 export interface IItemSkipReason {
+  /**
+   * The item's `_id` in the backup file. Without a valid one it is `unknown` for
+   * `invalid_item_type` and `missing_encryption_fields`, and an id the server made up
+   * for every other reason.
+   */
   itemId: string;
   /**
    * Why the item was not stored as-requested:

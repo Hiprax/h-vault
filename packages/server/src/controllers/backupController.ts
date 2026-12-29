@@ -1287,6 +1287,20 @@ function isRowDataError(err: unknown): boolean {
   );
 }
 
+/**
+ * How many entries were reported for each reason: what a restore's audit row holds
+ * in place of the lists. The lists have one entry per skipped row and stay in the
+ * response, where the page reads them; the names here come from a closed set, so
+ * the row stays small whatever the file held.
+ */
+function countByReason<R extends string>(
+  entries: readonly { reason: R }[],
+): Partial<Record<R, number>> {
+  const counts = new Map<R, number>();
+  for (const { reason } of entries) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  return Object.fromEntries(counts) as Partial<Record<R, number>>;
+}
+
 /** What a completed restore reports, so the lock can be released before it is sent. */
 interface RestoreOutcome {
   itemsRestored: number;
@@ -1768,7 +1782,8 @@ async function restoreUnderRotationLock(
       // Validate itemType is a recognized enum value
       const itemType = typeof item.itemType === 'string' ? item.itemType : '';
       if (!(ITEM_TYPES as readonly string[]).includes(itemType)) {
-        const skipId = typeof item._id === 'string' ? item._id : 'unknown';
+        // Never the file's own text: what is not a row id is reported as unknown.
+        const skipId = backupRowId(item._id) ?? 'unknown';
         itemsSkipped++;
         itemSkipReasons.push({ itemId: skipId, reason: 'invalid_item_type' });
         continue;
@@ -1782,7 +1797,7 @@ async function restoreUnderRotationLock(
       const nameIv = typeof item.nameIv === 'string' ? item.nameIv : '';
       const nameTag = typeof item.nameTag === 'string' ? item.nameTag : '';
       if (!encryptedData || !dataIv || !dataTag || !encryptedName || !nameIv || !nameTag) {
-        const skipId = typeof item._id === 'string' ? item._id : 'unknown';
+        const skipId = backupRowId(item._id) ?? 'unknown';
         itemsSkipped++;
         itemSkipReasons.push({ itemId: skipId, reason: 'missing_encryption_fields' });
         continue;
@@ -2020,9 +2035,11 @@ export const restoreBackup = catchAsync(async (req: Request, res: Response): Pro
       foldersRestored: outcome.foldersRestored,
       foldersSkipped: outcome.foldersSkipped,
       conflictStrategy,
-      ...(outcome.itemSkipReasons.length > 0 ? { itemSkipReasons: outcome.itemSkipReasons } : {}),
+      ...(outcome.itemSkipReasons.length > 0
+        ? { itemSkipCounts: countByReason(outcome.itemSkipReasons) }
+        : {}),
       ...(outcome.folderSkipReasons.length > 0
-        ? { folderSkipReasons: outcome.folderSkipReasons }
+        ? { folderSkipCounts: countByReason(outcome.folderSkipReasons) }
         : {}),
     },
     restoreCtx.ip,
