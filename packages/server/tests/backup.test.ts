@@ -1761,7 +1761,7 @@ describe('Backup routes', () => {
       expect(res.body.data.foldersRestored).toBe(0);
     });
 
-    it('should handle restore with missing items and folders arrays', async () => {
+    it('should refuse a restore with neither an items nor a folders array', async () => {
       const { csrfToken, csrfCookie } = await getCsrf(agent);
 
       const backupData = JSON.stringify({});
@@ -1773,9 +1773,8 @@ describe('Backup routes', () => {
         .set('Cookie', csrfCookie)
         .send({ conflictStrategy: 'skip', data: backupData });
 
-      expect(res.status).toBe(200);
-      expect(res.body.data.itemsRestored).toBe(0);
-      expect(res.body.data.foldersRestored).toBe(0);
+      expect(res.status).toBe(400);
+      expect(res.body.message).toContain('it holds neither items nor folders');
     });
 
     it('should restore items that exist in trash without duplicate error', async () => {

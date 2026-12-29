@@ -21,10 +21,13 @@ import { TrustedDevice } from '../models/TrustedDevice.js';
  * the revocation commits or aborts atomically with the rest of the operation
  * (e.g. the transactional cascade delete or change-password); omit it otherwise.
  *
+ * `userId` is one account, or `{ $in }` of accounts that are already erased (the hourly
+ * sweep of what a racing request left behind).
+ *
  * @returns the number of trusted-device records removed.
  */
 export async function revokeTrustedDevices(
-  userId: mongoose.Types.ObjectId | string,
+  userId: mongoose.Types.ObjectId | string | { $in: string[] },
   session?: mongoose.ClientSession,
 ): Promise<number> {
   const result = await TrustedDevice.deleteMany({ userId }, session ? { session } : {});

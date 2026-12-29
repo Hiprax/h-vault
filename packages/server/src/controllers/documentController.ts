@@ -2099,9 +2099,9 @@ async function completeUnderLock(
     // The account may have been erased while this completion waited on the engine:
     // the guard above is a read, the erasure takes no lock, and it sweeps only the
     // objects that were finished when it listed them. A row and an object written
-    // after it would belong to nobody and nothing would ever remove them (the
-    // clean-up of interrupted erasures needs an account row, and the orphan sweep
-    // spares every object a documents row names). Checked AFTER the insert, so the
+    // after it would belong to nobody until the hourly maintenance deletes the row
+    // (`sweepErasedAccounts`) and the orphan sweep, which spares every object a
+    // documents row names, then the object. Checked AFTER the insert, so the
     // erasure, whose first write is the account's `deletionPending`, either began
     // before this read (and the row and object are taken back here) or begins after
     // it (and finds both).

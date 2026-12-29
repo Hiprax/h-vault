@@ -414,7 +414,11 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
     expect(findJsonStructureProblem(data, LARGE_JSON_LIMITS)).toBeNull();
     const inside = measure(data);
     expect(inside.containers).toBe((items.length - 1) * (3 + PASSWORD_HISTORY_MAX) + 1 + 3);
-    expect(inside.commas).toBeGreaterThan(700_000);
+    // Every field a restore reads and nothing else: 12 of an item, 4 of each of its
+    // previous passwords, 6 of the folder, 3 of the file.
+    const perItem =
+      11 + (MAX_TAGS_PER_ITEM - 1) + (PASSWORD_HISTORY_MAX - 1 + PASSWORD_HISTORY_MAX * 3);
+    expect(inside.commas).toBe((items.length - 1) * perItem + (items.length - 2) + 5 + 2);
     // The request around it holds one object: the file is a string.
     expect(measure(body).containers).toBe(1);
   }, 240_000);

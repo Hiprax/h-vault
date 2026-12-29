@@ -75,6 +75,11 @@ import {
 import { isFullBackupFile } from '../services/backup/fullBackupMagic';
 import { loadFullBackupJob } from '../services/backup/loadFullBackupJob';
 import {
+  buildRestorePayload,
+  isVaultBackup,
+  type VaultBackupContents,
+} from '../services/backup/vaultRestorePayload';
+import {
   openRestoreFolders,
   openRestoreItems,
   type OpenedItemFields,
@@ -884,7 +889,7 @@ export default function BackupSettingsPage() {
       const documentsController = full ? new AbortController() : null;
       documentRestoreControllerRef.current = documentsController;
 
-      // Client-side file size validation (25MB max, matching server BACKUP_MAX_SIZE_MB default)
+      // Client-side file size validation (25 MB, the most a restore accepts)
       const MAX_RESTORE_FILE_SIZE = 25 * 1024 * 1024;
       if (!full && restoreFile.size > MAX_RESTORE_FILE_SIZE) {
         notify({
@@ -904,12 +909,18 @@ export default function BackupSettingsPage() {
         ? await job.openFullBackupFile(restoreFile)
         : null;
 
-      // Parse the backup file first to check for embedded encryption metadata
-      const backupData = (
-        opened ? opened.manifest.vault : JSON.parse(await restoreFile.text())
-      ) as {
-        items?: Record<string, unknown>[];
-        folders?: Record<string, unknown>[];
+      // Parse the backup file first: whether it is one at all is settled before the
+      // account is read, a key is derived or anything is sent. Any other file stays here.
+      const parsed: unknown = opened ? opened.manifest.vault : JSON.parse(await restoreFile.text());
+      if (!isVaultBackup(parsed)) {
+        notify({
+          title: 'This file is not an H-Vault backup',
+          description: 'A backup holds a list of items, of folders, or both. Nothing was restored.',
+          type: 'error',
+        });
+        return;
+      }
+      const backupData = parsed as VaultBackupContents & {
         encryptedVaultKey?: string;
         vaultKeyIv?: string;
         vaultKeyTag?: string;
@@ -923,7 +934,6 @@ export default function BackupSettingsPage() {
           bwkVaultKeyTag?: string;
         };
         documentSummary?: { count?: number; totalBytes?: number };
-        [key: string]: unknown;
       };
 
       // The two places a backup wrapping key can come from, and BOTH are unwrapped
@@ -1144,12 +1154,6 @@ export default function BackupSettingsPage() {
           });
         }
 
-        // Key material is never part of the restore request, whatever could be opened.
-        delete backupData.encryptedVaultKey;
-        delete backupData.vaultKeyIv;
-        delete backupData.vaultKeyTag;
-        delete backupData.backupEncryption;
-
         // The wrapping keys have no job left: the signature is judged and the
         // backup's vault key recovered. Zeroed now rather than in the `finally`,
         // because a full backup's documents can take a long time to restore.
@@ -1162,35 +1166,42 @@ export default function BackupSettingsPage() {
         // stored. Rows no key opens are dropped, so a partial or foreign backup restores
         // what it can rather than failing wholesale.
         const candidates = restoreCandidates(masterKey, copyKey, liveKey);
+        const rows: Parameters<typeof buildRestorePayload>[1] = {
+          items: undefined,
+          folders: undefined,
+        };
         let filteredCount = 0;
-        if (Array.isArray(backupData.items)) {
+        if (backupData.items) {
           const items = await restorableRows(
             openRestoreItems(backupData.items, candidates),
             (item, fields) => resealRestoredItem(item, fields, liveKey),
           );
-          backupData.items = items.kept;
+          rows.items = items.kept;
           filteredCount = items.dropped;
         }
         let filteredFolderCount = 0;
-        if (Array.isArray(backupData.folders)) {
+        if (backupData.folders) {
           const folders = await restorableRows(
             openRestoreFolders(backupData.folders, candidates),
             (folder, name) => resealRestoredFolder(folder, name, liveKey),
           );
-          backupData.folders = folders.kept;
+          rows.folders = folders.kept;
           filteredFolderCount = folders.dropped;
         }
 
         // Abort if everything was filtered out
-        const hasValidItems = Array.isArray(backupData.items) && backupData.items.length > 0;
-        const hasValidFolders = Array.isArray(backupData.folders) && backupData.folders.length > 0;
-        if (!hasValidItems && !hasValidFolders && filteredCount + filteredFolderCount > 0) {
+        const keptCount = (rows.items ?? []).length + (rows.folders ?? []).length;
+        if (keptCount === 0 && filteredCount + filteredFolderCount > 0) {
           notify({
             title: `All items and folders failed decryption. The backup may use a different encryption key.`,
             type: 'error',
           });
           return;
         }
+
+        // The rows, field by field, with the file's version and date. Neither the keys the
+        // file carries nor anything else it holds is part of the request.
+        const data = buildRestorePayload(backupData, rows);
 
         // The account's vault key is never replaced (the backup rows were
         // re-encrypted to the current key above), so no vault-key adoption and no
@@ -1219,7 +1230,7 @@ export default function BackupSettingsPage() {
             >;
         }>('/backup/restore', {
           conflictStrategy: restoreConflictStrategy,
-          data: JSON.stringify(backupData),
+          data,
           // Every row above is sealed under the live key, captured when
           // the restore started. The server checks this immediately before
           // its first write, so a rotation that commits while a large backup is

@@ -48,7 +48,7 @@ import {
   sendJsonStream,
 } from '../utils/jsonStream.js';
 import { sendDeadlineMs } from '../utils/heavyResponseBudget.js';
-import { hasCycle } from '../utils/folderGraph.js';
+import { cycleClosingFolders } from '../utils/folderGraph.js';
 import { LARGE_JSON_LIMITS, findJsonStructureProblem } from '../utils/jsonStructure.js';
 import type { JsonStructureProblem } from '../utils/jsonStructure.js';
 import { RestoreRowShapeError, boundedRestoreRow } from '../utils/restoreRow.js';
@@ -81,6 +81,8 @@ import {
   MAX_ITEMS_PER_USER,
   MAX_FOLDERS_PER_USER,
   MAX_BACKUP_MAILS_PER_USER_PER_DAY,
+  RESTORED_FOLDER_FIELDS,
+  RESTORED_ITEM_FIELDS,
   ERROR_CODES,
   maskEmail,
   backupPayloadSchema,
@@ -105,32 +107,8 @@ const BACKUP_TRIGGER_LOCK_TTL_MS = 5 * 60 * 1000;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-// Neither list names `searchHash`: a backup written by an earlier release carries
-// a keyed hash of each row's name, and nothing stores one any more (F-12), so the
-// projection is what drops it.
-const ALLOWED_FOLDER_FIELDS = new Set([
-  'encryptedName',
-  'nameIv',
-  'nameTag',
-  'parentId',
-  'icon',
-  'color',
-  'sortOrder',
-]);
-
-const ALLOWED_ITEM_FIELDS = new Set([
-  'encryptedData',
-  'dataIv',
-  'dataTag',
-  'encryptedName',
-  'nameIv',
-  'nameTag',
-  'itemType',
-  'tags',
-  'favorite',
-  'folderId',
-  'passwordHistory',
-]);
+const RESTORED_FOLDER_FIELD_SET = new Set<string>(RESTORED_FOLDER_FIELDS);
+const RESTORED_ITEM_FIELD_SET = new Set<string>(RESTORED_ITEM_FIELDS);
 
 /**
  * Counts how many backup rows a restore will actually INSERT as net-new documents,
@@ -1224,9 +1202,13 @@ const BACKUP_FILE_REFUSALS: Readonly<Record<JsonStructureProblem, string>> = {
  * `backupPayloadSchema`, returning the payload AS PARSED (the schema's loose output
  * is a copy and is discarded). Refusals are 400s.
  *
- * Four refusals, in this order: a file nested too deeply or holding too many values
+ * Five refusals, in this order: a file nested too deeply or holding too many values
  * to parse safely, malformed JSON, more entries in total than `MAX_IMPORT_ITEMS`
- * (counted before any row is read), and a skeleton that does not match.
+ * (counted before any row is read), a skeleton that does not match, and a file with
+ * neither `items` nor `folders`. That last one is some other file: restoring it stored
+ * nothing and answered that it had succeeded. An EMPTY list is a backup, of an empty
+ * vault. It is decided here and not in the schema, which describes the shape of the two
+ * lists and leaves each of them optional.
  *
  * The first is a SECOND scan of the same request. The parser of the request body saw
  * this file as one string, whose brackets count for nothing there
@@ -1273,7 +1255,13 @@ function parseBackupPayload(data: string): BackupPayload {
         : `Invalid backup data: ${message}`,
     );
   }
-  return parsed as BackupPayload;
+  const payload = parsed as BackupPayload;
+  if (payload.items === undefined && payload.folders === undefined) {
+    throw httpErrors.badRequest(
+      'Invalid backup data: it holds neither items nor folders, so it is not an H-Vault backup',
+    );
+  }
+  return payload;
 }
 
 /** True for an error that condemns ONE restored row, and not the restore. */
@@ -1502,7 +1490,7 @@ async function restoreUnderRotationLock(
           ? String(srcMatchedFolder._id)
           : undefined;
 
-      const sanitizedFolder = pickAllowedFields(folder, ALLOWED_FOLDER_FIELDS);
+      const sanitizedFolder = pickAllowedFields(folder, RESTORED_FOLDER_FIELD_SET);
       // A position of -0 is stored as a double where every other is an int32; it
       // is 0 (the folder schemas normalise it the same way for every other write).
       if (typeof sanitizedFolder.sortOrder === 'number') {
@@ -1535,7 +1523,7 @@ async function restoreUnderRotationLock(
       // just that folder as `invalid_folder_data`, mirroring the item loop.
       // Anything else (a transient DB failure) still propagates and fails the
       // request. A backup's `searchHash` (an earlier release wrote one) is not in
-      // ALLOWED_FOLDER_FIELDS, so it never reaches a write.
+      // RESTORED_FOLDER_FIELDS, so it never reaches a write.
       // Set when the matched folder was deleted by another request while this
       // restore ran: it is gone, so nothing may be filed under it any more.
       let matchedFolderGone = false;
@@ -1697,47 +1685,34 @@ async function restoreUnderRotationLock(
     );
 
     // Defense-in-depth against a tampered backup planting a MULTI-folder cycle
-    // (A.parentId=B, B.parentId=A, or a longer A→B→C→A loop). The self-parent
-    // guard above only catches a 1-cycle; in a 2+-folder cycle every folder
-    // points at a real, existing folder, so neither the dangling cleanup nor the
-    // self-parent guard touches it — yet it loops any tree walker (sidebar
-    // render, depth checks). Break it with a GLOBAL sweep over ALL of the user's
-    // folders, matching the deliberately-global dangling/self-parent sweeps
-    // above. Every restore-managed folder (skip / overwrite / keep_both / fresh)
-    // is recorded in folderIdMap, so a folderIdMap-scoped candidate set would in
-    // practice catch the same cycles — any cycle this restore can create includes
-    // at least one folder whose parentId it wrote, and that folder is always a
-    // folderIdMap value. The sweep is global anyway for consistency with the
-    // adjacent sweeps and as defense-in-depth (it also breaks any cycle among
-    // folders NOT in folderIdMap), which is cheap and safe because it only ever
-    // touches already-broken data.
+    // (A.parentId=B, B.parentId=A, or a longer A→B→C→A loop). In one of those every
+    // folder points at a real, existing folder, so neither sweep above touches it,
+    // yet it loops any tree walker (sidebar render, depth checks). GLOBAL like
+    // them, over ALL of the user's folders: it only ever touches broken data.
     //
-    // The predicate is self-membership ONLY (`hasCycle` → the folder appears in
-    // its own ancestor chain), NEVER `depth >= MAX_FOLDER_NESTING_DEPTH`: a
-    // legitimate acyclic chain can reach the maximum nesting depth without being
-    // cyclic, and a depth check would wrongly detach a valid maximum-depth leaf.
+    // ONE read and at most ONE write, whatever the backup holds. This used to ask
+    // the database for the ancestors of each folder and to start over after every
+    // edge it cleared, so a backup full of cycles held the restore, and the vault-key
+    // lock with it, for minutes past that lock's five.
     //
-    // Break cycles ITERATIVELY — clear ONE offending parentId, then re-evaluate.
-    // A single pass that cleared every currently-flagged folder would detach
-    // BOTH edges of a 2-cycle (flattening the pair); clearing one edge at a time
-    // leaves the pair as an acyclic child→parent chain. Clearing a parentId can
-    // never create a new cycle, so every pass makes progress and the loop is
-    // bounded by the parented-folder count (each cleared edge strictly shrinks
-    // that set); it exits the moment a full pass finds no cycle. Only folders
-    // that HAVE a parentId can be in a cycle, so the scan is confined to those.
-    let brokeEdge = true;
-    while (brokeEdge) {
-      brokeEdge = false;
-      const parentedFolders = await Folder.find({ userId, parentId: { $exists: true } })
-        .select('_id')
-        .lean();
-      for (const candidate of parentedFolders) {
-        if (await hasCycle(String(candidate._id), userId)) {
-          await Folder.updateOne({ _id: candidate._id, userId }, { $unset: { parentId: 1 } });
-          brokeEdge = true;
-          break;
-        }
-      }
+    // Exactly one edge per cycle is cleared (`cycleClosingFolders`), so the rest of
+    // a loop survives as a chain. A cycle is a folder met twice on one walk, NEVER
+    // `depth >= MAX_FOLDER_NESTING_DEPTH`: a legal chain can reach that depth.
+    //
+    // Each filter names the parent that was read. A folder somebody moved since then
+    // is no longer the edge that closed the loop, and keeps its new parent.
+    const parents = await Folder.find({ userId }).read('primary').select('_id parentId').lean();
+    const closing = cycleClosingFolders(parents);
+    if (closing.length > 0) {
+      const ownerId = new mongoose.Types.ObjectId(userId);
+      await Folder.bulkWrite(
+        closing.map(({ _id, parentId }) => ({
+          updateOne: {
+            filter: { _id, userId: ownerId, parentId },
+            update: { $unset: { parentId: 1 } },
+          },
+        })),
+      );
     }
   }
 
@@ -1815,7 +1790,7 @@ async function restoreUnderRotationLock(
       const existingItem = ownedItem ?? srcMatchedItem;
       const isTrashed = existingItem?.deletedAt != null;
 
-      const sanitizedItem = pickAllowedFields(item, ALLOWED_ITEM_FIELDS);
+      const sanitizedItem = pickAllowedFields(item, RESTORED_ITEM_FIELD_SET);
 
       // A folder reference that is not a string id is no reference: Mongoose would
       // cast an object such as `{"_id": "<24 hex>"}` to that id, filing the item

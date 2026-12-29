@@ -982,7 +982,7 @@ const QUOTA_RECOUNT_USERS_PER_RUN = 200;
 export const QUOTA_RECOUNT_QUIESCENCE_MS = 10 * 60 * 1000;
 /**
  * How long one recount run may walk. The maintenance lock is 15 minutes and never
- * renewed; the steps before this one budget 13 of them and the one after it one.
+ * renewed; the steps before this one budget 12 of them and the two after it one each.
  */
 const QUOTA_RECOUNT_BUDGET_MS = 45 * 1000;
 /** Consecutive failing accounts that stop the walk (a database that is refusing). */

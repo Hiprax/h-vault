@@ -299,10 +299,12 @@ export async function recordProofFailure(
  * Revokes EVERY proof an account holds. Pass `session` inside a transaction so the
  * revocation commits or aborts with the rest. Log-out-everywhere revokes the
  * caller's own proof too (a stolen copy of it is what that action exists to cut
- * off) and then re-proves the caller with a fresh one.
+ * off) and then re-proves the caller with a fresh one. `userId` is one account, or
+ * `{ $in }` of accounts that are already erased (the hourly sweep of what a racing
+ * request left behind).
  */
 export async function revokeDeviceProofs(
-  userId: mongoose.Types.ObjectId | string,
+  userId: mongoose.Types.ObjectId | string | { $in: string[] },
   options: { session?: mongoose.ClientSession } = {},
 ): Promise<number> {
   const result = await DeviceProof.deleteMany(

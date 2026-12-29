@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import mongoose from 'mongoose';
 import request from 'supertest';
 import app from '../src/app.js';
+import { Folder } from '../src/models/Folder.js';
 import {
   createTestUser,
   authHeader,
@@ -16,8 +18,8 @@ import type { TestUser } from './helpers.js';
 // folders (A.parentId=B, B.parentId=A, or a longer A→B→C→A loop). The self-parent
 // guard only catches a 1-cycle; a 2+-folder cycle leaves every folder pointing at
 // a real, existing folder, so neither the dangling cleanup nor the self-parent
-// guard touches it. `restoreBackup` therefore runs a GLOBAL, ITERATIVE cycle-break
-// pass (self-membership predicate only, never depth>=max): it clears exactly ONE
+// guard touches it. `restoreBackup` therefore runs a GLOBAL cycle-break pass over the
+// parent of every folder, read once (never depth>=max): it clears exactly ONE
 // edge per cycle, leaving the folders as an acyclic child→parent chain, and leaves
 // non-cyclic trees — including a legitimate maximum-depth chain — untouched.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,7 +48,7 @@ function parentedCount(folders: Record<string, unknown>[]): number {
 /**
  * Walks the parentId pointers of every folder and returns true if ANY of them
  * loops (a node revisited while ascending). Detects self-loops and multi-folder
- * cycles alike, independent of the server-side `$graphLookup` implementation.
+ * cycles alike, independent of how the server finds them.
  */
 function hasAnyCycle(folders: Record<string, unknown>[]): boolean {
   const parentOf = new Map<string, string | undefined>();
@@ -134,11 +136,7 @@ describe('Backup restore — multi-folder cycle break (tampered backups)', () =>
     // Both folders already belong to the restorer and are restored via overwrite
     // (matched by owned _id, keeping their original _ids). This exercises the
     // GLOBAL cycle-break sweep breaking a cycle among PRE-EXISTING owned folders —
-    // the case the self-parent guard and dangling cleanup cannot touch. (Note: the
-    // overwrite branch DOES record these rows in folderIdMap as identity mappings,
-    // so a folderIdMap-scoped candidate set would catch them too; the sweep is
-    // global for consistency with the adjacent dangling/self-parent sweeps and as
-    // defense-in-depth — see the controller comment.)
+    // the case the self-parent guard and dangling cleanup cannot touch.
     const fA = await seedFolder(userB.id, { encryptedName: 'A' });
     const fB = await seedFolder(userB.id, { encryptedName: 'B' });
     const payload = await dbBackupPayload(userB.id);
@@ -281,5 +279,147 @@ describe('Backup restore — multi-folder cycle break (tampered backups)', () =>
     // Each 2-cycle keeps exactly one edge → two edges total across both pairs.
     expect(parentedCount(bFolders)).toBe(2);
     expect(hasAnyCycle(bFolders)).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SEC-07: what breaking the cycles COSTS. The pass once asked the database for each
+// folder's ancestors and started over after every edge it cleared, so one restore of
+// 499 folders ran for minutes, past the five-minute lock that keeps other writers
+// out. The calls are counted on the driver's collection, never timed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Calls that read the collection. */
+const READS = new Set([
+  'find',
+  'findOne',
+  'aggregate',
+  '$graphLookup',
+  'countDocuments',
+  'distinct',
+]);
+
+/** Every call `run` makes on the `folders` collection, in order: its method, or `$graphLookup`. */
+async function folderCalls(run: () => Promise<void>): Promise<string[]> {
+  const calls: string[] = [];
+  mongoose.set('debug', (collection: string, method: string, ...args: unknown[]) => {
+    if (collection !== 'folders') return;
+    calls.push(JSON.stringify(args).includes('$graphLookup') ? '$graphLookup' : method);
+  });
+  try {
+    await run();
+  } finally {
+    mongoose.set('debug', false);
+  }
+  return calls;
+}
+
+/**
+ * `count` folders in groups of four: f0 → f1 → f2, and f3 hanging off f0. With
+ * `cyclic`, f2 → f0 closes a loop of three; without, f2 is a root. What does not fill a
+ * group is a root.
+ */
+function groupedFolders(count: number, cyclic: boolean): Record<string, unknown>[] {
+  const ids = Array.from({ length: count }, () => new mongoose.Types.ObjectId().toString());
+  const grouped = count - (count % 4);
+  return ids.map((_id, i) => {
+    const start = i - (i % 4);
+    const parent = [start + 1, start + 2, cyclic ? start : undefined, start][i % 4];
+    return {
+      _id,
+      encryptedName: `f${String(i)}`,
+      nameIv: 'iv',
+      nameTag: 'tag',
+      sortOrder: 0,
+      ...(i < grouped && parent !== undefined ? { parentId: ids[parent] } : {}),
+    };
+  });
+}
+
+describe('Backup restore: breaking cycles costs one write, however many there are (SEC-07)', () => {
+  let user: TestUser;
+  let agent: request.Agent;
+
+  beforeEach(async () => {
+    agent = request(app);
+    user = await createTestUser();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([12, 499])(
+    'reads the folders as often for %i folders full of cycles as for none, and writes once',
+    async (count) => {
+      const straight = await createTestUser();
+      const restoreInto = (account: TestUser, cyclic: boolean) => async () => {
+        const res = await restore(agent, account.accessToken, {
+          conflictStrategy: 'skip',
+          data: JSON.stringify({ items: [], folders: groupedFolders(count, cyclic) }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.body.data.foldersRestored).toBe(count);
+      };
+
+      const without = await folderCalls(restoreInto(straight, false));
+      const withCycles = await folderCalls(restoreInto(user, true));
+
+      const reads = (calls: string[]) => calls.filter((method) => READS.has(method));
+      expect(reads(without).length).toBeGreaterThan(0);
+      expect(reads(withCycles)).toEqual(reads(without));
+      expect(withCycles).not.toContain('$graphLookup');
+      expect(without).not.toContain('bulkWrite');
+      expect(withCycles.filter((method) => method === 'bulkWrite')).toHaveLength(1);
+      expect(withCycles).toHaveLength(without.length + 1);
+
+      // One edge per cycle, and every folder hanging off one still hangs off it.
+      const groups = Math.floor(count / 4);
+      const folders = await rawFolders(user.id);
+      expect(folders).toHaveLength(count);
+      expect(hasAnyCycle(folders)).toBe(false);
+      expect(parentedCount(folders)).toBe(groups * 3);
+      const named = new Map(folders.map((folder) => [folder.encryptedName, folder]));
+      for (let start = 0; start < groups * 4; start += 4) {
+        const loop = [0, 1, 2].map((i) => named.get(`f${String(start + i)}`)!);
+        expect(parentedCount(loop)).toBe(2);
+        expect(String(named.get(`f${String(start + 3)}`)!.parentId)).toBe(String(loop[0]!._id));
+      }
+      // The same folders without the loops keep every parent they had.
+      expect(parentedCount(await rawFolders(straight.id))).toBe(groups * 3);
+    },
+    120_000,
+  );
+
+  it('leaves a folder alone that another request moved out of the cycle meanwhile', async () => {
+    const home = await seedFolder(user.id, { encryptedName: 'home' });
+    const bystander = await createTestUser();
+    const theirs = await seedFolder(bystander.id, { encryptedName: 'theirs' });
+    const original = Folder.bulkWrite.bind(Folder) as (...args: unknown[]) => Promise<unknown>;
+    let moved: string | undefined;
+    vi.spyOn(Folder, 'bulkWrite').mockImplementation((async (...args: unknown[]) => {
+      const [write] = args[0] as { updateOne: { filter: Record<string, unknown> } }[];
+      const { filter } = write!.updateOne;
+      expect(String(filter.userId)).toBe(user.id);
+      moved = String(filter._id);
+      await Folder.updateOne({ _id: moved }, { $set: { parentId: home._id } });
+      return original(...args);
+    }) as never);
+
+    const res = await restore(agent, user.accessToken, {
+      conflictStrategy: 'skip',
+      data: JSON.stringify({ items: [], folders: groupedFolders(4, true) }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(moved).toBeDefined();
+    const folders = await rawFolders(user.id);
+    expect(String(folders.find((f) => String(f._id) === moved)!.parentId)).toBe(String(home._id));
+    // The move is what broke the loop, so nothing else lost its parent.
+    expect(parentedCount(folders)).toBe(4);
+    expect(hasAnyCycle(folders)).toBe(false);
+    expect((await rawFolders(bystander.id)).map((f) => String(f._id))).toEqual([
+      String(theirs._id),
+    ]);
   });
 });

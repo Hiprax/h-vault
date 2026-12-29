@@ -220,11 +220,12 @@ export async function assertVaultNotRotating(userId: string): Promise<void> {
  * guards it serves, not a lock. An erasure that begins after it is still caught: a
  * row written while the erasure runs is removed by the erasure's own final sweep;
  * every counted vault write reserves on the account row first, and finds none once
- * the erasure has finished; and a document completion, which can outlast a whole
- * erasure while it waits on the storage engine and would otherwise leave a row and
- * an object nothing removes, re-checks the account after its insert and takes them
- * back. (An upload start that outlasts one leaves only a staging row and an engine
- * upload, which their expiry and the hourly storage clean-up remove.)
+ * the erasure has finished; and a create, an import and a document completion, which
+ * can outlast a whole erasure between that reservation and their insert, re-check the
+ * account after it and take back what they stored. (An upload start that outlasts one
+ * leaves only a staging row and an engine upload, which their expiry and the hourly
+ * storage clean-up remove.) Whatever any other request leaves is deleted by the hourly
+ * maintenance (`sweepErasedAccounts` in `utils/cascadeDelete.ts`).
  */
 export function assertTenantRowLive<T extends { deletionPending?: boolean | undefined }>(
   user: T | null,
@@ -550,7 +551,10 @@ export async function isVaultRotationLockHeld(userId: string): Promise<boolean> 
 export function getRequestContext(req: Request): { ip: string; userAgent: string } {
   const rawIp = req.ip ?? 'unknown';
   const ip = rawIp.length > MAX_IP_ADDRESS_LENGTH ? rawIp.slice(0, MAX_IP_ADDRESS_LENGTH) : rawIp;
-  const rawUserAgent = req.get('user-agent') ?? 'unknown';
+  // An EMPTY header too: the audit log's model requires a value, so an entry holding ''
+  // is refused and lost, the record of an account's erasure included.
+  const givenUserAgent = req.get('user-agent') ?? '';
+  const rawUserAgent = givenUserAgent === '' ? 'unknown' : givenUserAgent;
   const userAgent =
     rawUserAgent.length > MAX_USER_AGENT_LENGTH
       ? rawUserAgent.slice(0, MAX_USER_AGENT_LENGTH)

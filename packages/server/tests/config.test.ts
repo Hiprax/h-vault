@@ -1428,6 +1428,38 @@ describe('Server Config Validation', () => {
       );
     });
 
+    it.each(['26', '100'])(
+      'BACKUP_MAX_SIZE_MB=%s boots, is lowered to the 25 MB a restore accepts, and says so once',
+      async (value) => {
+        mockWarn.mockClear();
+
+        const { config } = await loadConfigWithEnv({ BACKUP_MAX_SIZE_MB: value });
+
+        expect(config.BACKUP_MAX_SIZE_MB).toBe(25);
+        const warnings = mockWarn.mock.calls.filter(([message]) =>
+          String(message).includes('BACKUP_MAX_SIZE_MB'),
+        );
+        expect(warnings).toEqual([
+          [
+            `BACKUP_MAX_SIZE_MB is ${value}, but a restore accepts at most 25 MB. ` +
+              'Using 25, so that no backup is made that is too large to restore.',
+          ],
+        ]);
+      },
+    );
+
+    it.each(['1', '24', '25'])(
+      'BACKUP_MAX_SIZE_MB=%s is used as it is, without a warning',
+      async (value) => {
+        mockWarn.mockClear();
+
+        const { config } = await loadConfigWithEnv({ BACKUP_MAX_SIZE_MB: value });
+
+        expect(config.BACKUP_MAX_SIZE_MB).toBe(Number(value));
+        expect(mockWarn).not.toHaveBeenCalledWith(expect.stringContaining('BACKUP_MAX_SIZE_MB'));
+      },
+    );
+
     it('BACKUP_RETENTION_DAYS above 365 is rejected', async () => {
       await expect(loadConfigWithEnv({ BACKUP_RETENTION_DAYS: '400' })).rejects.toThrow(
         /Invalid environment configuration/,

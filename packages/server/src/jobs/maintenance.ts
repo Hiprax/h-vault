@@ -6,6 +6,7 @@ import { trimActivityAuditRows, trimStrangerAuditRows } from '../services/auditS
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { trackJob } from '../utils/jobTracker.js';
 import { capOnDemandRanges } from '../utils/breachRangeCap.js';
+import { sweepErasedAccounts } from '../utils/cascadeDelete.js';
 import { sendOwedRecipientConfirmations } from '../utils/backupRecipients.js';
 import { recountVaultQuotas } from '../utils/vaultQuota.js';
 
@@ -31,7 +32,7 @@ export interface MaintenanceStep {
  * for the next hour: well inside the 15-minute lock, which is never renewed, so a
  * slow walk can never overlap a second instance's.
  */
-const AUDIT_TRIM_BUDGET_MS = 10 * 60 * 1000;
+const AUDIT_TRIM_BUDGET_MS = 9 * 60 * 1000;
 
 /**
  * How many accounts in a row may fail before the walk stops. One account that
@@ -162,6 +163,9 @@ const MAINTENANCE_STEPS: readonly MaintenanceStep[] = [
   // from the same two aggregates, for a bounded batch of quiet accounts. 45
   // seconds, plus at most one account's two 5-second aggregates past it.
   { name: 'vault-quota-recount', run: () => recountVaultQuotas().then(() => undefined) },
+  // SEC-26: what a request that was already running stored for an account after its
+  // erasure had swept. One minute.
+  { name: 'erased-account-rows', run: () => sweepErasedAccounts() },
   // Phase 6 (F-05): the confirmation mails backup recipients are still owed —
   // only ever for addresses the owner approved with the master password, within
   // each account's daily email budget. Last and short (one minute): the steps

@@ -349,4 +349,51 @@ describe('restoring a backup whose rows are under more than one key', () => {
       ],
     ]);
   });
+
+  it('keeps the ids and the folder tree of rows it seals again', async () => {
+    // The server matches a row to the one the account already has by its id, and files it
+    // by its parent's: a re-sealed row that lost either would come back as a duplicate, at
+    // the top level.
+    const C = 'cccccccccccccccccccccccc';
+    const folder = async (id: string, text: string, parentId?: string): Promise<Row> => {
+      const name = await cryptoService.encryptData(text, oldKey);
+      return {
+        _id: id,
+        encryptedName: name.encrypted,
+        nameIv: name.iv,
+        nameTag: name.tag,
+        ...(parentId ? { parentId } : {}),
+        icon: 'star',
+        color: '#112233',
+        sortOrder: 3,
+      };
+    };
+    const filed = {
+      ...(await itemRow(A, 'filed', oldKey, true)),
+      folderId: C,
+      tags: ['work'],
+      favorite: true,
+    };
+    const sent = await restore(
+      await backupFile(
+        { items: [filed], folders: [await folder(B, 'parent'), await folder(C, 'child', B)] },
+        { wrapped: liveKey, copy: oldKey },
+      ),
+    );
+
+    expect(sent.items).toHaveLength(1);
+    expect(sent.items[0]).toMatchObject({
+      _id: A,
+      itemType: 'login',
+      folderId: C,
+      tags: ['work'],
+      favorite: true,
+    });
+    expect(await read(sent.items[0])).toEqual(['data filed', 'name filed']);
+    expect(sent.folders).toHaveLength(2);
+    const look = { icon: 'star', color: '#112233', sortOrder: 3 };
+    expect(sent.folders[0]).toMatchObject({ _id: B, ...look });
+    expect(sent.folders[0]).not.toHaveProperty('parentId');
+    expect(sent.folders[1]).toMatchObject({ _id: C, parentId: B, ...look });
+  });
 });

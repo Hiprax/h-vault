@@ -63,7 +63,7 @@ export const ACCOUNT_JSON_LIMITS: JsonStructureLimits = { containers: 21_000, co
  * The largest legal body has every row an account may own, each item with a full
  * password history: an object per row, an array and an object per history entry, and
  * for a restored item its tags as well. The spare thousand is for the envelope. In
- * commas, a full rotation holds about 515,000 and a full restore about 730,000.
+ * commas, a full rotation holds about 515,000 and a full restore about 700,000.
  */
 export const LARGE_JSON_LIMITS: JsonStructureLimits = {
   containers:

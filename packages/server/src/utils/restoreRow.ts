@@ -13,10 +13,7 @@
  * It decides nothing else: which values are present, valid or too long stays the
  * model's business.
  */
-import { MAX_TAGS_PER_ITEM, PASSWORD_HISTORY_MAX } from '@hvault/shared';
-
-/** Every field a stored password-history entry has. */
-const HISTORY_ENTRY_FIELDS = ['encryptedPassword', 'iv', 'tag', 'changedAt'] as const;
+import { MAX_TAGS_PER_ITEM, PASSWORD_HISTORY_MAX, RESTORED_HISTORY_FIELDS } from '@hvault/shared';
 
 /** A row the restore skips because of its shape, as `invalid_item_data` or `invalid_folder_data`. */
 export class RestoreRowShapeError extends Error {
@@ -38,7 +35,7 @@ function historyEntry(entry: unknown): unknown {
   if (Array.isArray(entry)) throw new RestoreRowShapeError();
   const given = entry as Record<string, unknown>;
   return Object.fromEntries(
-    HISTORY_ENTRY_FIELDS.filter((field) => Object.hasOwn(given, field)).map((field) => [
+    RESTORED_HISTORY_FIELDS.filter((field) => Object.hasOwn(given, field)).map((field) => [
       field,
       singleValue(given[field]),
     ]),

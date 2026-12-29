@@ -359,7 +359,7 @@ security posture, not a disclaimer.
   account**, oldest removed first: an hourly maintenance job trims every account back to the cap,
   and the server also trims an account on every hundredth such entry, so an account can sit above
   the cap by at most about an hour of its write ceilings (longer only on an instance so large that
-  one pass over every account takes more than its ten-minute budget). A run of identical metadata-only edits (a
+  one pass over every account takes more than its nine-minute budget). A run of identical metadata-only edits (a
   favourite toggled, a folder moved or reordered) from one address and user agent, each within a
   minute of the last, is recorded as one entry with a count; an edit that changes an item's or a
   folder's encrypted contents always gets an entry of its own, and edits from two different
@@ -424,6 +424,10 @@ security posture, not a disclaimer.
 - **A stolen session redirecting your backups.** Where mailed backups go changes only with your
   master password, and no address other than your own receives one before it has confirmed; see
   [Where mailed backups go](#where-mailed-backups-go).
+- **The wrong file.** A file that holds no list of items or folders is no backup, and the page
+  refuses it as soon as it is read, before anything is sent. Of any other, the page sends the version, the date and the fields
+  of each item and folder that a restore stores, each by name, so readable text somebody added to
+  the file as a field of its own never leaves the browser.
 - **Tampered backup files.** Restore rejects dangling and self-referential folder links,
   and breaks any folder cycle a malicious file plants. It also checks the integrity
   signature before anything is sent — but the sentence that matters is **which key it is
@@ -452,7 +456,7 @@ security posture, not a disclaimer.
   server over an authenticated session, so a server that is itself hostile is outside what
   this defends — see the first bullet under "What it cannot protect against". And the whole
   control is **client-side** by necessity, because the restore request carries only a
-  conflict strategy, the rows and the vault-key generation, and a server that cannot see
+  conflict strategy, the rows, the file's version and date, and the vault-key generation, and a server that cannot see
   your backup password cannot verify a signature keyed from it. What it protects is a file
   you were handed; what it does not protect is an account whose credentials someone else is
   already driving the API with.
@@ -1752,9 +1756,18 @@ shown in full by that mask. Records written by earlier versions, which kept the 
 are rewritten to the masked form when the server first starts on this version. A very large
 account can take long enough to erase that the request asking for it times out at a proxy first;
 the erasure carries on, and the marker below covers the time it takes. A scheduled backup that is
-already being mailed when an erasure begins can still finish, and its log entry, which names the
-recipients, then outlives the account for the retention period; a backup for an account already
+already being mailed when an erasure begins can still finish; a backup for an account already
 marked is never started.
+
+A request that was already running can store something for the account **after** the erasure has
+swept: an audit entry, a backup's log entry, which names the recipients, a session. An import checks
+the account again once its rows are written and takes them back. For everything else, the hourly
+maintenance reads the erasures recorded in the last 24 hours and deletes whatever is stored under an
+account that no longer exists. It never touches an account that does, whatever a record says. Two
+things escape it: rows it does not get to within those 24 hours, because the server is down, its
+maintenance keeps failing, or more accounts were erased than it can go through, and rows of an
+account whose erasure could not be recorded, because that write failed (the server's log then says so)
+or the server stopped at that very moment.
 
 An account whose erasure did not finish keeps the marker that says so, and that marker is the
 only durable record that its data still needs removing — which is why nothing clears it before
@@ -1787,11 +1800,12 @@ of a document that now exists. What follows depends on what the database did:
   landed only while a vault key rotation was running, or after it, that rotation may not have
   carried it, and the document can be sealed under a key the account no longer has: it is listed and
   does not open.
-- **The entry was saved after an erasure of the account had finished.** Nothing removes that entry
-  afterwards, nor its file when the file was stored after the erasure had swept the account's files,
-  because the clean-up never deletes a file an entry names. The contents stay encrypted: the entry
+- **The entry was saved after an erasure of the account had finished.** The hourly maintenance
+  deletes that entry with everything else stored late for the account (above), and the hourly
+  clean-up then removes the file like any other that no entry names, unless it has stopped itself.
+  Until then, and in the two cases that maintenance misses, the contents stay encrypted: the entry
   holds the document's key only sealed under the vault key, and the erasure deleted the server's
-  sealed copies of that vault key. They are still data the erasure did not remove.
+  sealed copies of that vault key.
 
 On the server neither deletion is recoverable, and restoring a vault backup undoes neither; a
 full backup saved before it brings back the documents it holds, as new uploads. The same fact

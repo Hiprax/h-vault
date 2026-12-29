@@ -233,8 +233,8 @@ function fullBackupFile(): File {
 
 /**
  * A full backup as the reader hands it over. A FRESH one per call: the page
- * restores the vault part the way it always restored a vault backup, deleting
- * the fields the server never takes from that very object.
+ * restores the vault part the way it restores a vault backup, sealing rows again in
+ * that very object.
  */
 function openedBackup() {
   return {

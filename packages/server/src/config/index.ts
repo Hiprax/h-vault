@@ -8,6 +8,7 @@ import {
   MAX_DOCUMENT_EXT_LENGTH,
   MIN_CUSTOM_FIELDS_LIMIT,
   MAX_REGISTRATION_INVITERS,
+  MAX_RESTORE_DATA_LENGTH,
   MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
   REGISTRATION_MODES,
   emailSchema,
@@ -813,6 +814,18 @@ function loadConfig(): EnvConfig {
         'TWO_FACTOR_ENCRYPTION_KEY must be set to a secure value in non-development environments',
       );
     }
+  }
+
+  // A backup larger than a restore accepts could be made and mailed, and never be
+  // restored. Lowered rather than refused: the schema has always allowed more, and a
+  // value that worked yesterday must not keep the server from starting today.
+  const restorableMegabytes = MAX_RESTORE_DATA_LENGTH / (1024 * 1024);
+  if (data.BACKUP_MAX_SIZE_MB > restorableMegabytes) {
+    logger.warn(
+      `BACKUP_MAX_SIZE_MB is ${String(data.BACKUP_MAX_SIZE_MB)}, but a restore accepts at most ${String(restorableMegabytes)} MB. ` +
+        `Using ${String(restorableMegabytes)}, so that no backup is made that is too large to restore.`,
+    );
+    data.BACKUP_MAX_SIZE_MB = restorableMegabytes;
   }
 
   // Validate email provider configuration
