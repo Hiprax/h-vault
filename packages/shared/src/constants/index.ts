@@ -1061,12 +1061,13 @@ export const MAX_PREVIEW_TABLE_COLUMNS = 1_000;
 // The total number of cells a previewed delimited file may render.
 //
 // The column cap alone still permits 50,000 x 1,000, so the product needs its
-// own ceiling. This one is what today's ordinary worst case already costs: a
-// five-column file at the row cap. Past it, ROWS are dropped rather than
-// columns, because a table missing its right-hand columns is unreadable while
-// one missing its later rows is simply shorter — and the reader is told which
-// of the two happened.
-export const MAX_PREVIEW_TABLE_CELLS = 250_000;
+// own ceiling, and it is set by what the page waits for: laying out 250,000 cells
+// alone took 1.3 s in Chromium and Firefox and 2.4 s in WebKit, while a file of
+// 100,000 is read, built and drawn in 0.8 to 1.7 s. Past it, ROWS are dropped
+// rather than columns, because a table missing its right-hand columns is
+// unreadable while one missing its later rows is simply shorter — and the reader
+// is told which of the two happened.
+export const MAX_PREVIEW_TABLE_CELLS = 100_000;
 
 // Extension to render mode. The lookup key is what `documentExtension` returns:
 // the LOWERCASED segment after the LAST dot of the decrypted name. A name with

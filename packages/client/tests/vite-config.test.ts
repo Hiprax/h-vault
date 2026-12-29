@@ -215,7 +215,7 @@ describe('sandboxManualChunks (the document sandbox build)', () => {
   });
 
   it('gives the HTML parser both markup renderers share a chunk of its own', () => {
-    // `rehype-parse` (a stored `.html`) and `rehype-raw` (raw HTML inside
+    // `html.ts` (a stored `.html`) and `rehype-raw` (raw HTML inside
     // markdown) resolve to ONE copy of parse5. Unnamed, the bundler hoists it into
     // `pipeline`, the small tail whose 48 KiB ceiling is there to notice growth.
     expect(sandboxManualChunks('/repo/node_modules/parse5/dist/index.js')).toBe('vendor-parse5');

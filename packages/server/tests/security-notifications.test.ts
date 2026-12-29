@@ -90,7 +90,7 @@ import {
   type TestUser,
 } from './helpers.js';
 import { seedConfirmedRecipients } from './support/backupRecipients.js';
-import { withTestClock } from './clock.js';
+import { advanceClockBy, installTestClock, withTestClock } from './clock.js';
 
 const API = '/api/v1';
 const LOCKOUT_MS = 30 * 60 * 1000;
@@ -115,6 +115,16 @@ const SUBJECTS: Record<SecurityNotificationEvent, string> = {
   backup_not_sent: `${config.APP_NAME} - Backup not sent`,
   security_notices_turned_off: 'Some H-Vault security emails were turned off',
 };
+
+/**
+ * Sign-in attempts during a lockout are merged into one audit row per wall-clock
+ * MINUTE, so a test that counts those rows starts one second into a minute: its
+ * attempts then share one, whatever second the suite happens to run in. The setup
+ * file hands the real clock back after every test.
+ */
+function pinClockInsideOneMinute(): void {
+  installTestClock({ at: Math.floor(Date.now() / 60_000) * 60_000 + 60_000 + 1_000 });
+}
 
 /** Waits until every tracked background job (the notices among them) has settled. */
 const settle = settleTrackedJobs;
@@ -580,6 +590,7 @@ describe('F-26: a correct password during a lockout is a mail, never an API fiel
   });
 
   it('mails the owner once, while the answer, the audit row and every read match a wrong password', async () => {
+    pinClockInsideOneMinute();
     const user = await createTestUser();
     await lockPassword(user.id);
 
@@ -590,6 +601,7 @@ describe('F-26: a correct password during a lockout is a mail, never an API fiel
     await settle();
     expect(noticesTo(user.email, 'locked_sign_in_correct_password')).toHaveLength(0);
 
+    advanceClockBy(1_000);
     const right = await send('post', '/auth/login', {
       email: user.email,
       authHash: user.rawPassword,
@@ -630,6 +642,7 @@ describe('F-26: a correct password during a lockout is a mail, never an API fiel
   });
 
   it('leaves every API read byte-identical: the profile, and the audit log against a wrong-only twin', async () => {
+    pinClockInsideOneMinute();
     const owner = await createTestUser();
     const twin = await createTestUser();
     await lockPassword(owner.id);
@@ -648,7 +661,9 @@ describe('F-26: a correct password during a lockout is a mail, never an API fiel
     await settle();
     const before = await read(owner);
 
-    // The owner's guess is right; the twin's is wrong again.
+    // The owner's guess is right; the twin's is wrong again. A second later, so a
+    // write that touched the profile would move its `updatedAt`.
+    advanceClockBy(1_000);
     await attempt(owner, owner.rawPassword);
     await attempt(twin, 'another-wrong-hash');
     await settle();

@@ -15,9 +15,9 @@
  *
  * Two deliberate omissions, both stated rather than left to be noticed:
  *
- *   1. The million-column row and the repeated-row bomb are GENERATED in the
- *      test rather than committed. At roughly 8 MB and 3 MB they would be the
- *      two largest files in the repository, no reviewer could read either, and
+ *   1. The widest and the longest files are GENERATED in the test rather than
+ *      committed. At up to 9 MB they would be the two largest files in the
+ *      repository, no reviewer could read either, and
  *      generation is exact — `'v,'.repeat(n)` has no ambiguity a fixture would
  *      resolve.
  *   2. Nothing here is minimized by a tool. Each file is hand-written down to

@@ -223,8 +223,8 @@ body {
  *
  * `display: flex` is safe because each of these shells holds EXACTLY ONE child:
  * `renderImage` and `renderMedia` both REPLACE their content with the notice on a
- * decode failure rather than appending it. A shell that could hold a notice AND
- * the media would need `flex-direction: column` here.
+ * decode failure rather than appending it. The one shell that holds more, a
+ * drawing's button above its source, is laid out by `.hv-doc-drawing` below.
  */
 .hv-doc-image,
 .hv-doc-media {
@@ -232,6 +232,13 @@ body {
   align-items: center;
   justify-content: center;
   min-height: calc(100vh - 32px);
+}
+
+/* An SVG: a button above the source, or above the drawing that replaces it. */
+.hv-doc-drawing {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
 }
 
 .hv-image,
@@ -348,6 +355,45 @@ body {
 
 .hv-markdown img {
   max-width: 100%;
+}
+
+/*
+ * Rules for what a browser does by itself, and a file can ask of it thousands of times.
+ * An ordinary document looks the same, apart from quote marks that follow its language.
+ *
+ * The quote marks are written out: the automatic ones are counted from the start of the
+ * document for each `<q>`, and 20,000 of them held Chromium for 29 s.
+ */
+.hv-markdown q::before {
+  content: '\201C';
+}
+
+.hv-markdown q::after {
+  content: '\201D';
+}
+
+.hv-markdown q q::before {
+  content: '\2018';
+}
+
+.hv-markdown q q::after {
+  content: '\2019';
+}
+
+/* A line under or through a text is drawn once, not once more for each level inside. */
+.hv-markdown ins ins,
+.hv-markdown :is(del, s, strike) :is(del, s, strike) {
+  text-decoration: none;
+}
+
+/* Only the outermost of these annotates, or scrolls. */
+.hv-markdown ruby ruby,
+.hv-markdown ruby ruby rt {
+  display: inline;
+}
+
+.hv-markdown pre pre {
+  overflow: visible;
 }
 
 .hv-markdown hr {

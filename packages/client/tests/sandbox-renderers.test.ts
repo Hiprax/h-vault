@@ -398,9 +398,9 @@ describe('parsing delimited data', () => {
       ',',
     );
 
-    // floor(250,000 / 700). Written as the number rather than as the division,
+    // floor(100,000 / 700). Written as the number rather than as the division,
     // so this cannot pass by re-implementing the code it is checking.
-    expect(parsed.rows).toHaveLength(357);
+    expect(parsed.rows).toHaveLength(142);
     expect(parsed.columns).toBe(columns);
     expect(parsed.rows.length * parsed.columns).toBeLessThanOrEqual(MAX_PREVIEW_TABLE_CELLS);
     expect(rowCount).toBeLessThan(MAX_PREVIEW_TEXT_LINES);
@@ -666,7 +666,7 @@ describe('rendering text and code', () => {
     // caller assembling a DelimitedTable itself would otherwise decide how many
     // this document creates — and the row budget is spent at the width the
     // caller DECLARED, so a table claiming a hundred thousand columns buys one
-    // row rather than 250 of them at a width it never had.
+    // row rather than 100 of them at a width it never had.
     const table = renderTable(document, {
       rows: Array.from({ length: 3 }, () => ['a', 'b', 'c', 'd']),
       truncated: false,
@@ -685,7 +685,7 @@ describe('rendering text and code', () => {
     // A width of zero prices a row at nothing, so the cell budget buys every
     // row in the array and each renders as an empty `<tr>`. The parser never
     // produces that shape — a kept row always has at least one field — but this
-    // function is the defensive boundary, and a boundary that answers "250,000
+    // function is the defensive boundary, and a boundary that answers "100,000
     // empty rows" to a degenerate input is not defending anything.
     const table = renderTable(document, {
       rows: Array.from({ length: 5 }, () => ['a']),
@@ -897,6 +897,8 @@ describe('rendering images and media', () => {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" onload="window.__pwned=1"></svg>';
     const rendered = renderImage(document, bytesOf(svg), 'svg');
     document.body.append(rendered);
+    // A drawing is drawn only on request; its source is shown until then.
+    rendered.querySelector('button')?.click();
 
     expect(created[0]?.type).toBe('image/svg+xml');
     expect(rendered.querySelector('img')).not.toBeNull();

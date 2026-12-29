@@ -303,6 +303,12 @@ test.describe('the isolated document under the production policy', () => {
 
     await test.step('an SVG renders through an img, from a blob: URL, and runs nothing', async () => {
       const frame = await previewUnderPolicy(page, SVG, 'image', openNext);
+      // Its source first: a drawing is made only when the reader asks for it.
+      await expect(previewFrame(page).locator('.hv-lines')).toContainText('<svg');
+      await expect(previewFrame(page).locator('img')).toHaveCount(0);
+      await previewFrame(page)
+        .getByRole('button', { name: /^Show the drawing/ })
+        .click();
       await expect
         .poll(
           () =>
@@ -483,6 +489,53 @@ test.describe('the isolated document under the production policy', () => {
       await expectOnlyImagesRefused(page, frame);
       expect(page.url()).toBe(settled);
       expect(page.context().pages()).toHaveLength(1);
+    });
+
+    await test.step('no text decoration, quote mark or scroller is made once per level', async () => {
+      // What the engine computes from the built stylesheet, in the frame the last page
+      // was drawn in. Left to its defaults it draws a line under a text for every `<ins>`
+      // around it and counts all earlier quotes for each `<q>`: files of 100 KB held a
+      // browser for half a minute that way.
+      const frame = await sandboxFrame(page);
+      const computed = await frame.evaluate(() => {
+        const probe = document.createElement('div');
+        probe.className = 'hv-markdown';
+        probe.innerHTML =
+          '<ins>a<ins>b<del>c<s>d</s></del></ins></ins><q>e<q>l</q></q>' +
+          '<ruby>f<rt>g<ruby>h<rt>i</rt></ruby></rt></ruby><pre>j<pre>k</pre></pre>';
+        document.body.append(probe);
+        const read = (selector: string, property: string, pseudo?: string) => {
+          const element = probe.querySelector(selector);
+          return element && getComputedStyle(element, pseudo).getPropertyValue(property);
+        };
+        const answer = {
+          underlined: [
+            read('ins', 'text-decoration-line'),
+            read('ins ins', 'text-decoration-line'),
+          ],
+          struck: [read('del', 'text-decoration-line'), read('del s', 'text-decoration-line')],
+          quotes: ['q', 'q q'].flatMap((quote) => [
+            read(quote, 'content', '::before'),
+            read(quote, 'content', '::after'),
+          ]),
+          ruby: [
+            read('ruby', 'display'),
+            read('ruby ruby', 'display'),
+            read('ruby ruby rt', 'display'),
+          ],
+          scrolls: [read('pre', 'overflow-x'), read('pre pre', 'overflow-x')],
+        };
+        probe.remove();
+        return answer;
+      });
+      expect(computed).toEqual({
+        underlined: ['underline', 'none'],
+        // A strike inside an underline is still drawn: only its own kind is left out.
+        struck: ['line-through', 'none'],
+        quotes: ['"\u201C"', '"\u201D"', '"\u2018"', '"\u2019"'],
+        ruby: ['ruby', 'inline', 'inline'],
+        scrolls: ['auto', 'visible'],
+      });
     });
 
     await test.step('and the application page still raised none after every preview', async () => {

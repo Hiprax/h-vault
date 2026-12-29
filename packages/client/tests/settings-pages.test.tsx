@@ -608,6 +608,59 @@ describe('SettingsPage', () => {
     expect(screen.queryByText('Invite someone')).toBeNull();
   });
 
+  // ---- The address the account cards derive with (CRY-3) ----
+
+  describe('the account cards derive with the address typed at sign-in', () => {
+    // The address is the salt of the master password. One a profile reply could
+    // choose would have the password hashed under a salt the server picked.
+    beforeEach(() => {
+      useAuthStore.setState({ user: { userId: USER_ID, email: 'typed@example.com' } });
+      setupDefaultProfileMock({ canInvite: true, email: 'profile@example.com' });
+    });
+
+    it('when minting an invitation', async () => {
+      await renderSettings();
+      fireEvent.change(await screen.findByLabelText('Invitee email'), {
+        target: { value: 'friend@example.org' },
+      });
+      fireEvent.change(screen.getByLabelText('Your master password'), {
+        target: { value: 'my master password' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create invitation' }));
+      });
+
+      expect(vi.mocked(cryptoService.deriveKeys).mock.calls).toEqual([
+        ['my master password', 'typed@example.com'],
+      ]);
+    });
+
+    it('when turning off a critical security email', async () => {
+      setupDefaultProfileMock({ email: 'profile@example.com' });
+      await renderSettings();
+      fireEvent.click(await screen.findByRole('checkbox', { name: /^Master password changed/ }));
+      fireEvent.change(screen.getByLabelText(/Your master password/), {
+        target: { value: 'my master password' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Turn off/ }));
+      });
+
+      expect(vi.mocked(cryptoService.deriveKeys).mock.calls).toEqual([
+        ['my master password', 'typed@example.com'],
+      ]);
+    });
+
+    it('and are not shown at all without a signed-in user, rather than fall back to the reply', async () => {
+      useAuthStore.setState({ user: null });
+      await renderSettings();
+      await waitFor(() => screen.getByText('Master Password'));
+
+      expect(screen.queryByText('Invite someone')).toBeNull();
+      expect(screen.queryByRole('checkbox', { name: /^Master password changed/ })).toBeNull();
+    });
+  });
+
   // ---- Security Section: Change Password ----
 
   it('reveals the change password form when Change is clicked', async () => {

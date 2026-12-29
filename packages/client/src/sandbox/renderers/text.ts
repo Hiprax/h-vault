@@ -1,6 +1,23 @@
 import { MAX_PREVIEW_TEXT_LINES, extensionTable } from '@hvault/shared';
 import { decodeDocumentText } from '../decode';
-import { documentShell, el, notice, viewToggle } from '../dom';
+import { documentShell, el, notice } from '../dom';
+import {
+  hasLongLine,
+  HIGHLIGHT_AUTO_MAX_BYTES,
+  JSON_MAX_DEPTH,
+  JSON_MAX_INDENTATION,
+  ON_REQUEST_MAX_BYTES,
+  utf8Length,
+} from './limits';
+import {
+  describeBytes,
+  plainView,
+  SLOW_FILE,
+  textBlock,
+  togglePair,
+  toLines,
+  truncate,
+} from './plain';
 import { delimiterFor, describeTableTruncation, parseDelimited, renderTable } from './table';
 
 /**
@@ -107,20 +124,6 @@ const JSON_LINES_EXTENSIONS = new Set(['jsonl', 'ndjson']);
 /** How many spaces a pretty-printed JSON document is indented by. */
 const JSON_INDENT = 2;
 
-/** Byte counts in a notice, in the units a person reads. */
-function describeBytes(bytes: number): string {
-  if (bytes < 1024) return `${String(bytes)} bytes`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/** Split into lines without a trailing empty one for a file ending in a newline. */
-function toLines(text: string): string[] {
-  const lines = text.split('\n');
-  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  return lines;
-}
-
 /**
  * The gutter, as ONE text node rather than one element per line.
  *
@@ -143,74 +146,145 @@ function gutter(doc: Document, lineCount: number): HTMLPreElement {
   return node;
 }
 
-/**
- * Source text with line numbers, highlighted when the language is one the bundle
- * carries.
- *
- * Highlighting is best-effort in the strongest sense: any failure inside
- * `lowlight` leaves the plain text node already in place, because the text is
- * written FIRST and the highlighted tree replaces it only once it exists. A
- * highlighter that threw on a pathological file would otherwise take the whole
- * preview with it.
- */
-async function sourceView(doc: Document, text: string, ext: string): Promise<HTMLElement> {
-  const lines = toLines(text);
+/** `content` beside the numbers of its lines. */
+function numbered(doc: Document, text: string, content: HTMLPreElement): HTMLElement {
   const wrapper = el(doc, 'div', 'hv-source');
-  const code = el(doc, 'code');
-  code.textContent = text;
-  const pre = el(doc, 'pre', 'hv-lines');
-  pre.append(code);
-  wrapper.append(gutter(doc, lines.length), pre);
-
-  const language = HIGHLIGHT_LANGUAGES[ext];
-  if (language === undefined) return wrapper;
-
-  try {
-    const [{ createLowlight, common }, { toDom }] = await Promise.all([
-      import('lowlight'),
-      import('hast-util-to-dom'),
-    ]);
-    const tree = createLowlight(common).highlight(language, text);
-    const highlighted = toDom(tree, { fragment: true, document: doc });
-    // `fragment: true` is a REQUEST, not a guarantee. `hast-util-to-dom` decides
-    // the root's shape from the TREE, and for a root with NO CHILDREN it builds
-    // a `Document`, which `replaceChildren` refuses with
-    // `HierarchyRequestError`. `renderers/pipeline.ts` holds the measurement and
-    // the library's line numbers; the handling is repeated here rather than
-    // imported from there because that module pulls `unified` and
-    // `rehype-sanitize`, and this one is the chunk that has to stay small enough
-    // for a `.log` file to be worth opening.
-    //
-    // An empty file is the whole of the reachable case: lowlight returns a
-    // childless root for `''` and for nothing else (measured — a single space
-    // returns one child). Until this, the throw landed in the catch below and an
-    // empty `.js` quietly lost its code styling, recorded as a highlighter
-    // failure when the highlighter had worked perfectly.
-    //
-    // Spreading the CHILDREN rather than handing over the root is the one form
-    // correct for both shapes, and it needs no branch — so there is no arm a
-    // test could miss. It is exactly equivalent for a fragment, which
-    // `replaceChildren` empties into the target either way. `childNodes` is
-    // live, and the spread reads it before anything moves.
-    code.replaceChildren(...highlighted.childNodes);
-    code.className = 'hljs';
-  } catch {
-    // The plain text node is already rendered. A highlighter that could not run
-    // costs colour and nothing else, and reporting it would turn a cosmetic
-    // outcome into a failed preview.
-  }
+  wrapper.append(gutter(doc, toLines(text).length), content);
   return wrapper;
 }
 
-/** Pretty-print, or `null` when the text is not JSON this can re-serialise. */
+/**
+ * Source text with line numbers, coloured when the language is one the bundle
+ * carries and the text is small enough.
+ *
+ * Several grammars cost time with the SQUARE of the text's length, so past
+ * {@link HIGHLIGHT_AUTO_MAX_BYTES} the text is shown plain and coloured only when the
+ * reader asks, and past {@link ON_REQUEST_MAX_BYTES}, or with a line no grammar gets
+ * through, not at all.
+ *
+ * Colouring unasked is best-effort in the strongest sense: any failure leaves the
+ * plain text. A highlighter that threw on a pathological file would otherwise take
+ * the whole preview with it, and reporting it would turn a cosmetic outcome into a
+ * failed preview.
+ */
+async function sourceView(doc: Document, text: string, ext: string): Promise<HTMLElement> {
+  const plain = numbered(doc, text, textBlock(doc, text));
+  const language = HIGHLIGHT_LANGUAGES[ext];
+  if (language === undefined) return plain;
+
+  const bytes = utf8Length(text);
+  if (bytes <= HIGHLIGHT_AUTO_MAX_BYTES) {
+    try {
+      return await colouredSource(doc, text, language);
+    } catch {
+      return plain;
+    }
+  }
+  if (bytes > ON_REQUEST_MAX_BYTES || hasLongLine(text)) return plain;
+
+  const { toolbar, body } = togglePair(
+    doc,
+    ['Show plain text', `Colour this text ${SLOW_FILE}`],
+    plain,
+    () => colouredSource(doc, text, language),
+  );
+  const view = el(doc, 'div');
+  view.append(toolbar, body);
+  return view;
+}
+
+/** Source text with line numbers, in the colours of `language`. */
+async function colouredSource(doc: Document, text: string, language: string): Promise<HTMLElement> {
+  const [{ createLowlight, common }, { toDom }] = await Promise.all([
+    import('lowlight'),
+    import('hast-util-to-dom'),
+  ]);
+  const tree = createLowlight(common).highlight(language, text);
+  const highlighted = toDom(tree, { fragment: true, document: doc });
+  // `fragment: true` is a REQUEST, not a guarantee. `hast-util-to-dom` decides
+  // the root's shape from the TREE, and for a root with NO CHILDREN it builds
+  // a `Document`, which `replaceChildren` refuses with
+  // `HierarchyRequestError`.
+  //
+  // An empty file is the whole of the reachable case: lowlight returns a
+  // childless root for `''` and for nothing else (measured — a single space
+  // returns one child). Until this, an empty `.js` quietly lost its code
+  // styling, recorded as a highlighter failure when the highlighter had worked
+  // perfectly.
+  //
+  // Spreading the CHILDREN rather than handing over the root is the one form
+  // correct for both shapes, and it needs no branch — so there is no arm a
+  // test could miss. It is exactly equivalent for a fragment, which
+  // `replaceChildren` empties into the target either way. `childNodes` is
+  // live, and the spread reads it before anything moves.
+  const code = el(doc, 'code', 'hljs');
+  code.replaceChildren(...highlighted.childNodes);
+  const pre = el(doc, 'pre', 'hv-lines');
+  pre.append(code);
+  return numbered(doc, text, pre);
+}
+
+/**
+ * How many spaces indenting this JSON would add, or `Infinity` when it is nested
+ * deeper than {@link JSON_MAX_DEPTH}.
+ *
+ * Counted on the text, BEFORE it is parsed: a document nested a hundred thousand
+ * levels deep ends the parser itself, and one 99 levels deep turns 2 MB of numbers
+ * into 200 MB of spaces. Formatting starts a line, `JSON_INDENT` spaces per level in,
+ * after an opening bracket, after a comma, and before the bracket that closes a list
+ * or object with something in it. A text that is not JSON gets some number; the parser
+ * refuses it next.
+ */
+function jsonIndentation(text: string): number {
+  let depth = 0;
+  let lines = 0;
+  let afterOpening = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const character = text.charAt(i);
+    if (character <= ' ') continue;
+    const closing = character === ']' || character === '}';
+    if (closing) depth -= 1;
+    // Unequal: the first thing inside a bracket, or the end of one that is not empty.
+    if (afterOpening !== closing || character === ',') lines += depth;
+    afterOpening = character === '[' || character === '{';
+    if (afterOpening) {
+      depth += 1;
+      if (depth > JSON_MAX_DEPTH) return Number.POSITIVE_INFINITY;
+    }
+    if (character === '"') i = endOfString(text, i);
+  }
+  return lines * JSON_INDENT;
+}
+
+/** The index of the quote that closes the string opened at `start`. */
+function endOfString(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length && text.charAt(i) !== '"') i += text.charAt(i) === '\\' ? 2 : 1;
+  return i;
+}
+
+/** Whether these JSON documents, formatted together, stay within the viewer's limits. */
+function canIndent(documents: readonly string[]): boolean {
+  let total = 0;
+  for (const json of documents) {
+    total += jsonIndentation(json);
+    if (total > JSON_MAX_INDENTATION) return false;
+  }
+  return true;
+}
+
+/**
+ * Pretty-print, or `null` when the text is not JSON this can re-serialise, or would
+ * grow past the viewer's limits: then it is shown as it was written.
+ */
 function prettyJson(text: string, ext: string): string | null {
   try {
     if (JSON_LINES_EXTENSIONS.has(ext)) {
       const lines = toLines(text).filter((line) => line.trim() !== '');
-      if (lines.length === 0) return null;
+      if (lines.length === 0 || !canIndent(lines)) return null;
       return lines.map((line) => JSON.stringify(JSON.parse(line), null, JSON_INDENT)).join('\n\n');
     }
-    if (!JSON_EXTENSIONS.has(ext)) return null;
+    if (!JSON_EXTENSIONS.has(ext) || !canIndent([text])) return null;
     return JSON.stringify(JSON.parse(text), null, JSON_INDENT);
   } catch {
     // `.json5` and `.jsonc` are the expected failures here — comments and
@@ -221,60 +295,6 @@ function prettyJson(text: string, ext: string): string | null {
     // confirmation — never to a viewer, which must show what is stored.
     return null;
   }
-}
-
-/**
- * Two renderings of one document, with a toggle between them.
- *
- * The alternative rendering is built LAZILY and then cached, so a table of ten
- * thousand rows is not built for a reader who never presses the button and is
- * not rebuilt for one who presses it twice.
- */
-function togglePair(
-  doc: Document,
-  labels: readonly [string, string],
-  first: HTMLElement,
-  buildSecond: () => HTMLElement,
-): { toolbar: HTMLElement; body: HTMLElement } {
-  const body = el(doc, 'div', 'hv-body');
-  body.append(first);
-  let second: HTMLElement | null = null;
-  const toolbar = viewToggle(doc, labels, (showingSecond) => {
-    if (!showingSecond) {
-      body.replaceChildren(first);
-      return;
-    }
-    second ??= buildSecond();
-    body.replaceChildren(second);
-  });
-  return { toolbar, body };
-}
-
-/**
- * A plain, unhighlighted view of some text, with a truncation notice when the
- * file has more lines than the cap.
- *
- * The "original" half of both toggles: a reader who asks to see a CSV as text,
- * or a JSON document as it was actually stored, is asking for the bytes rather
- * than for an interpretation of them, so no grammar is consulted here.
- */
-function plainView(doc: Document, text: string, byteLength: number): HTMLElement {
-  const view = el(doc, 'div', 'hv-plain');
-  const kept = truncate(text);
-  if (kept.truncated) {
-    view.append(
-      notice(
-        doc,
-        `Showing the first ${String(MAX_PREVIEW_TEXT_LINES)} of ${String(kept.totalLines)} lines (${describeBytes(byteLength)}). Download the file to see all of it.`,
-      ),
-    );
-  }
-  const code = el(doc, 'code');
-  code.textContent = kept.text;
-  const pre = el(doc, 'pre', 'hv-lines');
-  pre.append(code);
-  view.append(pre);
-  return view;
 }
 
 /**
@@ -359,17 +379,4 @@ export async function renderText(
   }
   shell.append(await sourceView(doc, kept.text, ext));
   return shell;
-}
-
-/** Keep at most {@link MAX_PREVIEW_TEXT_LINES} lines, and say how many there were. */
-function truncate(text: string): { text: string; truncated: boolean; totalLines: number } {
-  const lines = toLines(text);
-  if (lines.length <= MAX_PREVIEW_TEXT_LINES) {
-    return { text, truncated: false, totalLines: lines.length };
-  }
-  return {
-    text: lines.slice(0, MAX_PREVIEW_TEXT_LINES).join('\n'),
-    truncated: true,
-    totalLines: lines.length,
-  };
 }

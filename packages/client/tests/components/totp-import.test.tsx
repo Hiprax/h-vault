@@ -89,6 +89,7 @@ vi.mock('../../src/services/totpImport/qrSandbox', () => ({
 const { TotpImportFlow } = await import('../../src/components/tools/TotpImportFlow');
 const { endScanSession } = await import('../../src/services/totpImport/heldSecrets');
 const { heldSecretCount } = await import('../../src/services/totpImport/scanSession');
+const { parseTotpValue } = await import('../../src/lib/totp');
 
 /**
  * A two-account export, produced by the independent encoder rather than by the
@@ -303,6 +304,38 @@ describe('placing a code', () => {
     expect(name).toBe('Globex');
     expect(String(data.totp)).toContain('algorithm=SHA256');
     expect(String(data.totp)).toContain('digits=8');
+  });
+
+  it.each([
+    ['a 60-second period', 'period=60', { period: '60', digits: '6', algorithm: 'SHA1' }],
+    ['seven digits', 'digits=7', { period: '30', digits: '7', algorithm: 'SHA1' }],
+    [
+      'eight digits, SHA512 and a 45-second period',
+      'digits=8&algorithm=SHA512&period=45',
+      { period: '45', digits: '8', algorithm: 'SHA512' },
+    ],
+  ])('stores a single account code with %s exactly as scanned', async (_label, query, want) => {
+    // A code stored with another period or digit count shows numbers the site
+    // refuses, and nothing on the way says so.
+    await renderFlow();
+    await readExportRaw(
+      `otpauth://totp/Acme:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme&${query}`,
+    );
+    await screen.findByText('Acme');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /new login/i }));
+    });
+
+    expect(mockCreateItem).toHaveBeenCalledTimes(1);
+    const [, , data] = mockCreateItem.mock.calls[0] as [string, string, { totp: string }];
+    const stored = parseTotpValue(data.totp);
+    if (!stored.ok) throw new Error('the stored code does not parse');
+    expect({
+      period: String(stored.value.period),
+      digits: String(stored.value.digits),
+      algorithm: stored.value.algorithm,
+    }).toEqual(want);
+    expect(stored.value.secret).toBe('JBSWY3DPEHPK3PXP');
   });
 
   it('never attaches anything to an existing login on its own', async () => {

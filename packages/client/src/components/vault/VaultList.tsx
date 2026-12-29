@@ -25,13 +25,15 @@ import { readItemCardExpiry } from '../../lib/cardExpiry';
 import { CardExpiryBadge } from './CardExpiry';
 import { VAULT_SEARCH_RESULTS_ID } from './SearchBar';
 import {
+  purgeTrashed,
   sendPaced,
   useVaultStore,
   type DecryptedVaultItem,
   type SortBy,
   type SortOrder,
+  trashingMany,
 } from '../../stores/vaultStore';
-import { bulkDeleteApi, bulkMoveApi, permanentDeleteApi } from '../../services/api/vaultApi';
+import { bulkDeleteApi, bulkMoveApi } from '../../services/api/vaultApi';
 import { useToast } from '../ui/Toast';
 import { useInlineDialog } from '../ui/Dialog';
 import { SelectionCheckbox } from '../ui/SelectionCheckbox';
@@ -411,6 +413,9 @@ interface VaultListProps {
 export function VaultList({ onCreateNew }: VaultListProps) {
   const items = useVaultStore((s) => s.items);
   const trashItems = useVaultStore((s) => s.trashItems);
+  const trashTotal = useVaultStore((s) => s.trashTotal);
+  // Not to be emptied while the dialog could name too few items.
+  const trashUncounted = useVaultStore((s) => s.trashLoading || s.trashTotalStale);
   const loading = useVaultStore((s) => s.loading);
   const itemsLoading = useVaultStore((s) => s.itemsLoading);
   const itemsLoaded = useVaultStore((s) => s.itemsLoaded);
@@ -842,7 +847,7 @@ export function VaultList({ onCreateNew }: VaultListProps) {
           <button
             type="button"
             onClick={() => setShowEmptyTrashConfirm(true)}
-            disabled={emptyingTrash}
+            disabled={emptyingTrash || trashUncounted}
             className="inline-flex items-center gap-2 rounded-md border border-[hsl(var(--destructive)/0.3)] px-4 py-2 text-sm font-medium text-[hsl(var(--destructive))] hover:bg-[hsl(var(--destructive)/0.1)] transition-colors disabled:opacity-50"
           >
             <Trash2 className="h-4 w-4" />
@@ -868,8 +873,13 @@ export function VaultList({ onCreateNew }: VaultListProps) {
           >
             <h2 className="text-lg font-semibold text-[hsl(var(--destructive))]">Empty Trash</h2>
             <p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">
-              This will <strong>permanently delete all {filteredItems.length} items</strong> in the
-              trash. This action cannot be undone.
+              {/* The whole trash, not the rows listed here: a search, a page still to
+                  come or an unreadable row hides some, and the server deletes them too. */}
+              This will{' '}
+              <strong>
+                permanently delete all {Math.max(trashTotal ?? 0, trashItems.length)} items
+              </strong>{' '}
+              in the trash. This action cannot be undone.
             </p>
             <div className="mt-4 flex justify-end gap-2">
               <button
@@ -895,7 +905,7 @@ export function VaultList({ onCreateNew }: VaultListProps) {
                     }
                   })();
                 }}
-                disabled={emptyingTrash}
+                disabled={emptyingTrash || trashUncounted}
                 className="inline-flex items-center gap-2 rounded-md bg-[hsl(var(--destructive))] px-3 py-2 text-sm font-medium text-[hsl(var(--destructive-foreground))] hover:opacity-90 transition-opacity disabled:opacity-50"
               >
                 {emptyingTrash && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -952,19 +962,20 @@ export function VaultList({ onCreateNew }: VaultListProps) {
                     setBulkLoading(true);
                     try {
                       if (showTrash) {
-                        throwFirstRejection(
-                          await sendPaced(
-                            [...selectedItems].map((id) => () => permanentDeleteApi(id)),
-                          ),
+                        const ids = [...selectedItems];
+                        const results = await sendPaced(ids.map((id) => () => purgeTrashed(id)));
+                        // What is gone is no longer selected, also when another one failed.
+                        setSelectedItems(
+                          new Set(ids.filter((_, index) => results[index]?.status === 'rejected')),
                         );
+                        throwFirstRejection(results);
                         toast({
                           title: `${selectedItems.size} items permanently deleted`,
                           type: 'success',
                         });
-                        setSelectedItems(new Set());
                         refreshInBackground(fetchTrashItems());
                       } else {
-                        await bulkDeleteApi([...selectedItems]);
+                        await trashingMany(() => bulkDeleteApi([...selectedItems]));
                         toast({ title: `${selectedItems.size} items deleted`, type: 'success' });
                         setSelectedItems(new Set());
                         refreshInBackground(fetchItems());

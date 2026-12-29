@@ -129,7 +129,8 @@ export function TotpImportFlow({ onStartOver }: TotpImportFlowProps) {
             name: parsed.value.account,
             issuer: parsed.value.issuer,
             algorithm: parsed.value.algorithm,
-            digits: parsed.value.digits === 8 ? 8 : 6,
+            digits: parsed.value.digits,
+            period: parsed.value.period,
             counter: parsed.value.counter,
           },
         ]);

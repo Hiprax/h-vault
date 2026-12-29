@@ -132,7 +132,7 @@ import { UnreadableEntriesCard } from '../components/settings/UnreadableEntriesC
 import { getItemsFetchGeneration, useVaultStore } from '../stores/vaultStore';
 import { passwordDidChange } from '../services/crypto/passwordHistory';
 import { decryptVaultField, encryptVaultField } from '../services/crypto/vaultField';
-import { parseCsv } from '../services/import/csv';
+import { readCsvTable } from '../services/import/csv';
 import type { LimitSummary } from '../services/import/customFieldsLimit';
 import { loadCustomFieldsLimit } from '../services/import/loadCustomFieldsLimit';
 import { loadNativeExport } from '../services/export/loadNativeExport';
@@ -206,14 +206,18 @@ const HVAULT_FIELDS = [
   { value: 'folder', label: 'Folder' },
 ];
 
-// The CSV mapping preview reuses the shared RFC-4180 tokenizer (services/import),
+// The CSV mapping preview reuses the shared RFC-4180 reader (services/import),
 // which correctly handles quoted fields containing commas AND embedded newlines
-// (a naive line-split parser corrupts those). The actual import parsing/encryption
+// (a naive line-split parser corrupts those) and refuses a file over the import
+// limits, whose message is then shown in place of the mapping. The actual import parsing/encryption
 // lives in services/import; this thin adapter only feeds the column-mapping UI.
-function parseCSV(text: string): { headers: string[]; rows: string[][] } {
-  const rows = parseCsv(text);
-  if (rows.length === 0) return { headers: [], rows: [] };
-  return { headers: rows[0] ?? [], rows: rows.slice(1) };
+function parseCSV(text: string): { headers: string[]; rows: string[][]; error: string | null } {
+  try {
+    const [headers = [], ...rows] = readCsvTable(text);
+    return { headers, rows, error: null };
+  } catch (error) {
+    return { headers: [], rows: [], error: (error as Error).message };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +872,8 @@ export default function SettingsPage() {
   // MAX_IMPORT_FILE_SIZE_BYTES (8 MiB), and re-tokenizing it on every render —
   // every keystroke, every mapping dropdown change — blocks the main thread.
   const [csvRowCount, setCsvRowCount] = useState(0);
+  /** Why the pasted CSV cannot be imported, or `null`. */
+  const [csvError, setCsvError] = useState<string | null>(null);
   // Whether the CSV state above holds a parse. It is reset only when it does:
   // setting state, even to an equal value, renders the page again, and a render
   // after the one that finished an import lands after the import is over.
@@ -879,6 +885,7 @@ export default function SettingsPage() {
     setCsvMapping({});
     setCsvPreview([]);
     setCsvRowCount(0);
+    setCsvError(null);
   }, []);
 
   // Vault key rotation state
@@ -930,9 +937,11 @@ export default function SettingsPage() {
   // Parse CSV headers when import data or format changes
   useEffect(() => {
     if (importFormat === 'csv' && importData.trim()) {
-      const { headers, rows } = parseCSV(importData);
+      const { headers, rows, error } = parseCSV(importData);
+      setCsvError(error);
       setCsvHeaders(headers);
-      setCsvPreview(rows.slice(0, 3));
+      // A row can be wider than the header; the import ignores those cells too.
+      setCsvPreview(rows.slice(0, 3).map((row) => row.slice(0, headers.length)));
       setCsvRowCount(rows.length);
       // Auto-map common column names
       const mapping: Record<string, string> = {};
@@ -1545,7 +1554,7 @@ export default function SettingsPage() {
       !Object.values(csvMapping).some((v) => v === 'name' || v === 'url' || v === 'username')
     ) {
       toast({
-        title: 'Map at least one of Name, URL, or Username before importing',
+        title: csvError ?? 'Map at least one of Name, URL, or Username before importing',
         type: 'error',
       });
       return;
@@ -1936,6 +1945,7 @@ export default function SettingsPage() {
   }, [
     importData,
     importFormat,
+    csvError,
     csvMapping,
     conflictStrategy,
     requestImportConfirmation,
@@ -3053,13 +3063,16 @@ export default function SettingsPage() {
 
       {/* Invitations: only for an account the operator listed as an inviter, on a
           server that registers by invitation. */}
-      {profile?.canInvite === true && (
-        <InviteCard email={profile.email} clipboardClearSeconds={clipboardClearTimeout} />
+      {/* Both cards below derive the master-password proof, whose salt is the address:
+          the session's (typed at sign-in), not the one in this page's profile reply.
+          A remembered session has only the profile's to begin with. */}
+      {profile?.canInvite === true && user && (
+        <InviteCard email={user.email} clipboardClearSeconds={clipboardClearTimeout} />
       )}
 
       {/* Security emails (F-26): which events the account owner is emailed about. */}
-      {profile && (
-        <SecurityNotificationsCard email={profile.email} initial={profile.settings.notifications} />
+      {profile && user && (
+        <SecurityNotificationsCard email={user.email} initial={profile.settings.notifications} />
       )}
 
       {/* Security */}
@@ -4086,6 +4099,12 @@ export default function SettingsPage() {
                 rows={6}
                 className={cn(inputClass, 'font-mono resize-y')}
               />
+
+              {csvError && (
+                <p role="alert" className="text-sm text-[hsl(var(--destructive))]">
+                  {csvError}
+                </p>
+              )}
 
               {/* CSV Field Mapping UI */}
               {importFormat === 'csv' && csvHeaders.length > 0 && (

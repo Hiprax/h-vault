@@ -139,7 +139,7 @@ export function manualChunks(id: string): string | undefined {
  *   - `vendor-prettier-yaml`
  *
  * And ONE for parse5 with its entity tables, `vendor-parse5`. The `.html`
- * renderer (`rehype-parse`) and the markdown one (`rehype-raw`) share a single
+ * renderer (`html.ts`) and the markdown one (`rehype-raw`) share a single
  * copy, so without a name the bundler hoists it into `pipeline`, the tail both
  * of them load, and that chunk's ceiling could then only be raised to fit it.
  *

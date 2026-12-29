@@ -1,5 +1,7 @@
 import { extensionTable } from '@hvault/shared';
+import { decodeDocumentText } from '../decode';
 import { documentShell, el, notice } from '../dom';
+import { plainView, togglePair } from './plain';
 
 /**
  * Images, from a blob URL this document mints itself.
@@ -24,6 +26,14 @@ import { documentShell, el, notice } from '../dom';
  *    SVG's graphics and does not run its scripts; the same bytes inserted into
  *    the document as markup would run everything they contain. That is the whole
  *    difference between a picture and a program, and it is one attribute wide.
+ *
+ * And a fourth that is about time rather than about reach: **an SVG is drawn only
+ * when the reader asks.** A drawing is a program for the rasterizer even without a
+ * script: one kilobyte in which every group repeats the group before it ten times
+ * holds the page for as long as it is on screen, and so do clip paths, a blur, and
+ * one long path used a thousand times. No rule about which drawings are harmless
+ * survived being tried, so there is none: every SVG shows its SOURCE first, with a
+ * button that draws it.
  *
  * The URL is deliberately NOT revoked. A revoked URL breaks a re-decode the
  * browser may do at any time — printing, a device-pixel-ratio change, a
@@ -59,11 +69,12 @@ export const IMAGE_MEDIA_TYPES: Readonly<Record<string, string>> = extensionTabl
 export const IMAGE_UNDECODABLE_NOTICE =
   'This file could not be displayed as an image. It may be damaged, or it may not be the kind of image its name says it is. Download it to open it with something else.';
 
-export function renderImage(doc: Document, bytes: ArrayBuffer, ext: string): HTMLElement {
-  const shell = documentShell(doc, 'image');
-  const type = IMAGE_MEDIA_TYPES[ext] ?? 'application/octet-stream';
-  const url = URL.createObjectURL(new Blob([bytes], { type }));
-
+/**
+ * Draws `bytes` into `holder`, or says there that they are not a picture.
+ *
+ * The blob URL is minted here, so nothing is handed to a decoder before this runs.
+ */
+function drawInto(holder: HTMLElement, doc: Document, bytes: ArrayBuffer, type: string): void {
   const image = el(doc, 'img', 'hv-image');
   // A generic, non-empty alternative text. The document's NAME is the obvious
   // thing to put here and this document does not have it — the protocol sends
@@ -78,10 +89,35 @@ export function renderImage(doc: Document, bytes: ArrayBuffer, ext: string): HTM
     // cannot predict: a file with a correct signature and a corrupt body passes
     // every byte check and still will not render. Replacing the element is what
     // stops the reader staring at a broken-image glyph with no explanation.
-    shell.replaceChildren(notice(doc, IMAGE_UNDECODABLE_NOTICE));
+    holder.replaceChildren(notice(doc, IMAGE_UNDECODABLE_NOTICE));
   });
-  image.src = url;
+  image.src = URL.createObjectURL(new Blob([bytes], { type }));
+  holder.append(image);
+}
 
-  shell.append(image);
+export function renderImage(doc: Document, bytes: ArrayBuffer, ext: string): HTMLElement {
+  const shell = documentShell(doc, 'image');
+  const type = IMAGE_MEDIA_TYPES[ext] ?? 'application/octet-stream';
+  if (ext !== 'svg') {
+    drawInto(shell, doc, bytes, type);
+    return shell;
+  }
+
+  // The same `<img>` over the same bytes, in place of the source rather than beside
+  // it, and with a layout of its own: the shell's is made for exactly one child.
+  shell.classList.add('hv-doc-drawing');
+  const decoded = decodeDocumentText(bytes);
+  if (decoded.warning !== null) shell.append(notice(doc, decoded.warning));
+  const { toolbar, body } = togglePair(
+    doc,
+    ['Show the source', 'Show the drawing (a drawing can make the page slow)'],
+    plainView(doc, decoded.text, bytes.byteLength),
+    () => {
+      const drawing = el(doc, 'div');
+      drawInto(drawing, doc, bytes, type);
+      return drawing;
+    },
+  );
+  shell.append(toolbar, body);
   return shell;
 }

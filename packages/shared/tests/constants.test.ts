@@ -1674,7 +1674,7 @@ describe('TRANSFORM_SYNTAXES, transformSyntaxForName and canRepairSyntax', () =>
     // ordering between the three is the property worth pinning rather than the
     // three numbers on their own.
     expect(MAX_PREVIEW_TABLE_COLUMNS).toBe(1_000);
-    expect(MAX_PREVIEW_TABLE_CELLS).toBe(250_000);
+    expect(MAX_PREVIEW_TABLE_CELLS).toBe(100_000);
     // A budget smaller than one full-width row would render no table at all.
     expect(MAX_PREVIEW_TABLE_CELLS).toBeGreaterThan(MAX_PREVIEW_TABLE_COLUMNS);
     // And the product cap has to be the binding one, or it is decoration: the

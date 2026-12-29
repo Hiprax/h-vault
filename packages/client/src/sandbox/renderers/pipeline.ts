@@ -2,12 +2,20 @@ import { unified } from 'unified';
 import rehypeSanitize from 'rehype-sanitize';
 import { toDom } from 'hast-util-to-dom';
 import type { Element, Root, RootContent } from 'hast';
+import {
+  hasLongLine,
+  HIGHLIGHT_AUTO_MAX_BYTES,
+  HTML_PREVIEW_MAX_DEPTH,
+  MarkupLimitError,
+  utf8Length,
+} from './limits';
+import { boundTables } from './tables';
 
 /**
  * The tail every markup renderer shares: sanitize, highlight, become DOM.
  *
  * `markdown.ts` and `html.ts` differ only in how they PARSE — remark plus
- * `rehype-raw` for one, `rehype-parse` for the other — and from the moment there
+ * `rehype-raw` for one, parse5 itself for the other — and from the moment there
  * is a hast tree they must be identical, because the security properties belong
  * to this half. One definition, so a change to the sanitizer or the DOM
  * conversion cannot reach one format and miss the other.
@@ -31,8 +39,9 @@ import type { Element, Root, RootContent } from 'hast';
  *    schema would strip most of them, so running it second is what makes fenced
  *    code colour survive. It is safe in that order because it only ever splits
  *    existing TEXT into spans — it introduces no attribute a document controls.
- *    It is loaded by a DYNAMIC import behind {@link hasHighlightableCode},
- *    because it pulls the whole highlight.js common language set — measured at
+ *    What it is given is bounded for the document as a whole, and it is loaded
+ *    by a DYNAMIC import only when a block is left for it (see
+ *    {@link boundHighlighting}), because it pulls the whole highlight.js common language set — measured at
  *    ~890 KiB, by a wide margin the largest thing this document can download —
  *    and the commonest preview of all, a README with no fenced code, needs none
  *    of it.
@@ -55,7 +64,7 @@ import type { Element, Root, RootContent } from 'hast';
  * sanitizer therefore cannot simply unwrap.
  *
  * `hast-util-sanitize` drops a disallowed ELEMENT but KEEPS its children, which
- * is right for `<div>` and wrong for these: measured on `rehype-parse` output, a
+ * is right for `<div>` and wrong for these: measured on a parsed page, a
  * `<style>body{color:red}</style>` in a stored `.html` file becomes the literal
  * text `body{color:red}` at the top of the rendered page, and `<title>` does the
  * same. Nothing is executed — the isolation and the policy both hold — but the
@@ -106,36 +115,86 @@ export interface MarkupRender {
    * the viewer.
    */
   readonly remoteContent: boolean;
+  /** True when a drawing, or another file that is no photo, was taken out of a `srcset`. */
+  readonly drawingsRemoved: boolean;
+}
+
+/** Is this a code block that declares its language, as `rehype-highlight` reads it? */
+function isHighlightable(node: Element, parent: Root | Element): boolean {
+  const classes = node.properties.className;
+  return (
+    node.tagName === 'code' &&
+    parent.type === 'element' &&
+    parent.tagName === 'pre' &&
+    Array.isArray(classes) &&
+    classes.some((name) => typeof name === 'string' && name.startsWith('language-'))
+  );
 }
 
 /**
- * Does the sanitized tree contain a fenced block that declares its language?
+ * What the highlighter would be given for this block, in bytes, or `Infinity` when it
+ * is more than `available` or has a line no grammar gets through.
  *
- * `rehype-highlight` with `detect: false` acts only on a `<code>` carrying a
- * `language-*` class, so this is precisely the question "would loading the
- * highlighter change anything at all". Asking it before the import is what keeps
- * ~890 KiB of language grammars off the wire for a document that has no code in
- * it — which is most of them.
- *
- * The class survives sanitising: the default schema allows `className` on
- * `code` restricted to `language-*`, the same allowance that makes GitHub's
- * fenced blocks work.
+ * Two bytes for every element inside: the highlighter reads a block by walking it, and
+ * thousands of empty elements around no text would otherwise cost nothing here. The walk
+ * ends where the budget does, so a long document of large blocks is not read for nothing.
  */
-function hasHighlightableCode(node: Root | Element): boolean {
-  for (const child of node.children) {
-    if (child.type !== 'element') continue;
-    if (child.tagName === 'code') {
-      const classes = child.properties.className;
-      if (
-        Array.isArray(classes) &&
-        classes.some((name) => typeof name === 'string' && name.startsWith('language-'))
-      ) {
-        return true;
-      }
+function highlightCost(block: Element, available: number): number {
+  let cost = 0;
+  let text = '';
+  const waiting: RootContent[] = [block];
+  for (let node = waiting.pop(); node; node = waiting.pop()) {
+    if (node.type === 'text') {
+      if (node.value.length > available) return Number.POSITIVE_INFINITY;
+      cost += utf8Length(node.value);
+      text += node.value;
+    } else if (node.type === 'element') {
+      if (node !== block) cost += 2;
+      // Before they are copied: blocks inside one another would each copy the rest.
+      if (node.children.length > available) return Number.POSITIVE_INFINITY;
+      for (const child of [...node.children].reverse()) waiting.push(child);
     }
-    if (hasHighlightableCode(child)) return true;
+    if (cost > available) return Number.POSITIVE_INFINITY;
   }
-  return false;
+  return hasLongLine(text) ? Number.POSITIVE_INFINITY : cost;
+}
+
+/**
+ * Leaves the highlighter at most {@link HIGHLIGHT_AUTO_MAX_BYTES} of this document, and
+ * says whether that is anything at all.
+ *
+ * One bound for the code blocks TOGETHER, taken in document order. A bound for each
+ * would bound nothing: a stored page may be 25 MiB, and a hundred blocks just under it
+ * hold the page for a minute. A block that does not fit is marked `no-highlight`, which
+ * is the class `rehype-highlight` passes over, and stays plain text.
+ *
+ * The answer decides whether the highlighter is downloaded: with `detect: false` it acts
+ * only on a `<code>` in a `<pre>` carrying a `language-*` class, so for a document
+ * without one, which is most of them, ~890 KiB of grammars stay off the wire. The class
+ * survives sanitising: the default schema allows `className` on `code` restricted to
+ * `language-*`, the same allowance that makes GitHub's fenced blocks work.
+ */
+function boundHighlighting(tree: Root): boolean {
+  let available = HIGHLIGHT_AUTO_MAX_BYTES;
+  const visit = (parent: Root | Element): void => {
+    for (const child of parent.children) {
+      if (child.type !== 'element') continue;
+      if (isHighlightable(child, parent)) {
+        const cost = highlightCost(child, available);
+        if (cost <= available) {
+          available -= cost;
+          found = true;
+          // Its children are about to be replaced by coloured text.
+          continue;
+        }
+        child.properties.className = ['no-highlight'];
+      }
+      visit(child);
+    }
+  };
+  let found = false;
+  visit(tree);
+  return found;
 }
 
 /**
@@ -191,9 +250,15 @@ function isAsciiWhitespace(character: string): boolean {
   );
 }
 
+/** One candidate of a `srcset`: its URL, and that URL with its descriptors as written. */
+interface SrcsetCandidate {
+  readonly url: string;
+  readonly text: string;
+}
+
 /**
- * The URL of every candidate in a `srcset` value, found the way HTML's own
- * "parse a srcset attribute" algorithm finds them.
+ * Every candidate in a `srcset` value, found the way HTML's own "parse a srcset
+ * attribute" algorithm finds them.
  *
  * The parse matters more now that EVERY non-inline reference is reported: a
  * DESCRIPTOR (`2x`, `640w`) mistaken for a URL resolves as a relative path, and
@@ -205,8 +270,8 @@ function isAsciiWhitespace(character: string): boolean {
  * descriptors up to the next comma that is not inside parentheses. Linear, one
  * pass, and no regular expression.
  */
-function srcsetUrls(value: string): string[] {
-  const urls: string[] = [];
+function srcsetCandidates(value: string): SrcsetCandidate[] {
+  const candidates: SrcsetCandidate[] = [];
   let position = 0;
   while (position < value.length) {
     while (
@@ -227,15 +292,14 @@ function srcsetUrls(value: string): string[] {
       // The run cannot be ALL commas: the skip above stopped on a character that
       // is neither a comma nor a space.
       while (value.charAt(end - 1) === ',') end -= 1;
-      urls.push(value.slice(start, end));
+      const url = value.slice(start, end);
+      candidates.push({ url, text: url });
       continue;
     }
-    urls.push(value.slice(start, end));
 
     let inParentheses = false;
     while (position < value.length) {
       const character = value.charAt(position);
-      position += 1;
       if (inParentheses) {
         if (character === ')') inParentheses = false;
       } else if (character === '(') {
@@ -243,9 +307,62 @@ function srcsetUrls(value: string): string[] {
       } else if (character === ',') {
         break;
       }
+      position += 1;
     }
+    // `trim` would take more than HTML's white space: behind a no-break space an address is
+    // relative, and it was judged as that. Written back without it, it would be another.
+    let textEnd = position;
+    while (isAsciiWhitespace(value.charAt(textEnd - 1))) textEnd -= 1;
+    candidates.push({ url: value.slice(start, end), text: value.slice(start, textEnd) });
   }
-  return urls;
+  return candidates;
+}
+
+/**
+ * The `data:` pictures a document may carry in a `srcset`: the formats that are only
+ * pixels. The URL is matched as the browser resolves it, in any case.
+ */
+const INLINE_PICTURE = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp)[;,]/i;
+
+/** Would a browser take this candidate from the document itself, as anything but pixels? */
+function isInlineDrawing(url: string, base: URL): boolean {
+  let resolved: URL;
+  try {
+    resolved = new URL(url, base);
+  } catch {
+    return false;
+  }
+  return resolved.protocol === 'data:' && !INLINE_PICTURE.test(resolved.href);
+}
+
+/**
+ * Takes every inline drawing out of the document's `srcset` attributes, and says
+ * whether there was one.
+ *
+ * `srcset` is the one attribute through which a document can hand the browser a `data:`
+ * URL: on `src` the sanitizer drops the scheme, and it names no schemes for `srcSet`. A
+ * drawing that comes in this way is drawn unasked, and `image.ts` tells why a stored SVG
+ * is not. Remote, relative and `blob:` candidates are left for the policy to refuse and
+ * the reader to be told about; a value with nothing to take out is left as written.
+ *
+ * On the TREE and not on the DOM: an element given a `srcset` starts loading it at once.
+ */
+function dropInlineDrawings(parent: Root | Element, base: URL): boolean {
+  let removed = false;
+  for (const child of parent.children) {
+    if (child.type !== 'element') continue;
+    const { srcSet } = child.properties;
+    if (typeof srcSet === 'string') {
+      const candidates = srcsetCandidates(srcSet);
+      const kept = candidates.filter(({ url }) => !isInlineDrawing(url, base));
+      if (kept.length < candidates.length) {
+        removed = true;
+        child.properties.srcSet = kept.map(({ text }) => text).join(', ');
+      }
+    }
+    if (dropInlineDrawings(child, base)) removed = true;
+  }
+  return removed;
 }
 
 /**
@@ -265,13 +382,13 @@ function srcsetUrls(value: string): string[] {
  *
  * `HTMLElement` and not `Element`: this module imports `Element` FROM HAST, so
  * the bare name means a syntax tree node here — the same trap
- * {@link checkboxLabel} carries the note for, and one `tsc` catches while the
+ * {@link itemLabel} carries the note for, and one `tsc` catches while the
  * vitest suite never could.
  */
 function referencesRemoteContent(element: HTMLElement, base: URL): boolean {
   const src = element.getAttribute('src');
   if (src !== null && isWithheldReference(src, base)) return true;
-  return srcsetUrls(element.getAttribute('srcset') ?? '').some((url) =>
+  return srcsetCandidates(element.getAttribute('srcset') ?? '').some(({ url }) =>
     isWithheldReference(url, base),
   );
 }
@@ -293,9 +410,12 @@ const UNNAMED_CHECKBOX_LABEL = 'Checkbox in this document';
 const NESTED_LIST_TAGS: ReadonlySet<string> = new Set(['ul', 'ol']);
 
 /**
- * The accessible name for one rendered checkbox: its own list item's text.
+ * The accessible name for the checkboxes of one list item: the item's own text.
  *
- * Nested lists are skipped, because a task with sub-tasks under it would
+ * Read no further than a name may be long, and never into another item, wherever it
+ * stands: items can be nested by the hundred, and each would read all that is below it.
+ *
+ * Nested lists are skipped too, because a task with sub-tasks under it would
  * otherwise take the whole subtree as its name — the deeper the list, the longer
  * the name, and the outermost item would recite the entire branch.
  *
@@ -305,21 +425,26 @@ const NESTED_LIST_TAGS: ReadonlySet<string> = new Set(['ul', 'ol']);
  * against the wrong type entirely — measured, as two type errors that the vitest
  * suite could never have shown, because it does not type-check.
  */
-function checkboxLabel(checkbox: HTMLElement): string {
-  const item = checkbox.closest('li');
-  if (!item) return UNNAMED_CHECKBOX_LABEL;
-  let text = '';
-  for (const node of item.childNodes) {
-    const nested =
-      node.nodeType === Node.ELEMENT_NODE &&
-      NESTED_LIST_TAGS.has((node as HTMLElement).tagName.toLowerCase());
-    if (!nested) text += node.textContent ?? '';
+function itemLabel(item: HTMLElement): string {
+  const texts = item.ownerDocument.createTreeWalker(
+    item,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      const tag = (node as HTMLElement).tagName.toLowerCase();
+      const nested = tag === 'li' || (node.parentNode === item && NESTED_LIST_TAGS.has(tag));
+      return nested ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    },
+  );
+  let label = '';
+  // Measured as it will be shown, white space collapsed: a cut made on the raw text
+  // would lose a name that stands behind a page of blank lines.
+  while (label.trimEnd().length <= MAX_CHECKBOX_LABEL_LENGTH) {
+    const next = texts.nextNode();
+    if (next === null) return label.trimEnd() || UNNAMED_CHECKBOX_LABEL;
+    label = `${label}${next.nodeValue ?? ''}`.replace(/\s+/g, ' ').trimStart();
   }
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  if (collapsed === '') return UNNAMED_CHECKBOX_LABEL;
-  return collapsed.length <= MAX_CHECKBOX_LABEL_LENGTH
-    ? collapsed
-    : `${collapsed.slice(0, MAX_CHECKBOX_LABEL_LENGTH)}\u2026`;
+  return `${label.slice(0, MAX_CHECKBOX_LABEL_LENGTH)}\u2026`;
 }
 
 /**
@@ -350,59 +475,55 @@ function checkboxLabel(checkbox: HTMLElement): string {
  * from a tree would be a second, divergent implementation of `textContent`.
  */
 function nameCheckboxes(fragment: DocumentFragment): void {
+  // Each item is read ONCE, however many checkboxes it holds: the sanitizer turns every
+  // `<input>` of a stored page into one, and an item of 2,000 was read 2,000 times.
+  const labels = new Map<HTMLElement, string>();
   for (const checkbox of fragment.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
-    checkbox.setAttribute('aria-label', checkboxLabel(checkbox));
+    const item = checkbox.closest('li');
+    let label = item ? labels.get(item) : UNNAMED_CHECKBOX_LABEL;
+    if (item && label === undefined) {
+      label = itemLabel(item);
+      labels.set(item, label);
+    }
+    checkbox.setAttribute('aria-label', label ?? UNNAMED_CHECKBOX_LABEL);
   }
 }
 
 /**
- * Make `toDom`'s return usable as a fragment, whatever shape it came back in.
+ * Turns the children of `node` into DOM nodes inside `parent`.
  *
- * There WAS an `as DocumentFragment` here, and the cast was wrong rather than
- * merely lazy. `hast-util-to-dom` decides the root's shape from the TREE and not
- * from the options: `lib/index.js:142` sets `rootIsDocument = children.length
- * === 0`, and `:168-172` then builds a `Document` — WITHOUT consulting
- * `fragment: true` at all. Appending a `Document` to an element throws
- * `HierarchyRequestError`, `sandbox.ts` catches it, and the reader is told "The
- * document could not be displayed."
+ * `toDom` makes one element at a time, childless, and each is put into its parent
+ * BEFORE its own children are. Given the whole tree it works from the inside out, and
+ * the browser visits all of a subtree each time that is inserted: 20,000 checkboxes 400
+ * levels deep, a file of 140 KB, held Chromium for 4 s and WebKit for 10. This way every
+ * node is inserted once, whatever the depth.
  *
- * Two entirely benign documents land there, and both were measured rather than
- * imagined:
+ * Text that only a comment divided is put back together. The sanitizer drops the
+ * comments, and WebKit laid out 240,000 neighbouring pieces for over 40 s.
  *
- *   * a `.md` whose only content is an HTML comment. The default sanitize schema
- *     sets no `allowComments`, so the one node the file has is dropped and the
- *     root is left empty.
- *   * a `.html` of `<html><head><title>x</title></head><body></body></html>`.
- *     `head` and `title` are removed whole by {@link RAW_TEXT_ELEMENTS}, and
- *     `html` and `body` are absent from the default schema's tag list so they
- *     are unwrapped. Again: a root with no children.
+ * A document may come to nothing here (a file that is one comment, or a page with an
+ * empty body): the parent then stays empty, which is the truth about the file.
  *
- * An empty document is a document. It renders as an empty page, which is the
- * truth about the file, and never as a failure.
- *
- * Written as a normalisation rather than as an `if (sanitized.children.length
- * === 0)` short-circuit, because the emptiness is not the invariant worth
- * depending on — the LIBRARY's choice of root is, and it makes that choice for a
- * second reason too (a tree whose first child is an `html` element). That branch
- * is unreachable through this pipeline today, since the default schema does not
- * allow `html` and unwraps it, but a normalisation costs one comparison and
- * survives a schema that later does.
- *
- * `instanceof` rather than a `nodeType` comparison because it NARROWS: the
- * declared return is a six-member union, and narrowing is what lets the common
- * path stay a zero-copy return of the very object the library built. It is
- * realm-correct here because `doc` is always the CURRENT realm's document — the
- * frame's own in production, jsdom's own under vitest — so the nodes and the
- * `DocumentFragment` being compared against come from one realm. A `doc` from
- * somewhere else would be a different call site than this file has ever had.
+ * @throws {MarkupLimitError} past {@link HTML_PREVIEW_MAX_DEPTH} levels.
  */
-function asFragment(doc: Document, rendered: ReturnType<typeof toDom>): DocumentFragment {
-  if (rendered instanceof DocumentFragment) return rendered;
-  const fragment = doc.createDocumentFragment();
-  // Spread first: `childNodes` is LIVE, and `append` moves each node out of the
-  // list it is being read from.
-  fragment.append(...rendered.childNodes);
-  return fragment;
+function appendChildren(doc: Document, parent: ParentNode, node: Root | Element, level = 1): void {
+  let text = '';
+  const endText = (): void => {
+    if (text !== '') parent.append(text);
+    text = '';
+  };
+  for (const child of node.children) {
+    if (child.type === 'text') {
+      text += child.value;
+    } else if (child.type === 'element') {
+      endText();
+      if (level > HTML_PREVIEW_MAX_DEPTH) throw new MarkupLimitError();
+      const element = toDom({ ...child, children: [] }, { document: doc }) as HTMLElement;
+      parent.append(element);
+      appendChildren(doc, element, child, level + 1);
+    }
+  }
+  endText();
 }
 
 /**
@@ -417,8 +538,13 @@ export async function renderSanitizedMarkup(doc: Document, tree: Root): Promise<
   dropRawTextElements(tree);
 
   let sanitized = unified().use(rehypeSanitize).runSync(tree);
+  boundTables(sanitized);
 
-  if (hasHighlightableCode(sanitized)) {
+  // Parsed once. Every image candidate of the document is resolved against it.
+  const base = new URL(doc.baseURI);
+  const drawingsRemoved = dropInlineDrawings(sanitized, base);
+
+  if (boundHighlighting(sanitized)) {
     const { default: rehypeHighlight } = await import('rehype-highlight');
     // `detect: false`: highlight a fenced block only when the document SAYS what
     // language it is. Automatic detection guesses, and a guess that is wrong
@@ -432,7 +558,8 @@ export async function renderSanitizedMarkup(doc: Document, tree: Root): Promise<
     sanitized = unified().use(rehypeHighlight, { detect: false }).runSync(sanitized) as Root;
   }
 
-  const fragment = asFragment(doc, toDom(sanitized, { fragment: true, document: doc }));
+  const fragment = doc.createDocumentFragment();
+  appendChildren(doc, fragment, sanitized);
 
   // Every link is opened by the APPLICATION, after the user confirms, and this
   // frame is granted neither `allow-popups` nor `allow-top-navigation`, so it
@@ -467,16 +594,17 @@ export async function renderSanitizedMarkup(doc: Document, tree: Root): Promise<
   // `packages/server/src/config/sandboxCsp.ts` names no host and no `'self'`, and
   // must not gain either; the request is already blocked, and what was missing
   // was the sentence.
-  // Parsed once. Every candidate is resolved against it, and that resolution is
-  // the only per-element cost in this loop.
-  const base = new URL(doc.baseURI);
   const remoteContent = [...fragment.querySelectorAll<HTMLElement>('[src], [srcset]')].some(
     (element) => referencesRemoteContent(element, base),
   );
 
-  return { fragment, remoteContent };
+  return { fragment, remoteContent, drawingsRemoved };
 }
 
 /** The sentence a reader sees when a document refers to images it does not carry. */
 export const REMOTE_CONTENT_NOTICE =
   'This document refers to images that are not stored inside it. They are not loaded: a preview fetches no image from the network, so nobody, including whoever wrote the document, learns that you opened your copy.';
+
+/** The sentence a reader sees when {@link MarkupRender.drawingsRemoved} is true. */
+export const DRAWINGS_REMOVED_NOTICE =
+  'This document carries a drawing, or another kind of file, in the place of a picture. It is not shown, because a drawing can make the page slow.';

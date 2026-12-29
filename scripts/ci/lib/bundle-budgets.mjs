@@ -98,7 +98,7 @@ export const CHUNK_BUDGETS_KB = {
   lowlight: 960,
   /** remark, micromark and the markdown-to-hast pipeline, without parse5. Measured at ~112 KiB. */
   markdown: 128,
-  /** `rehype-parse`, which reads a stored `.html` file, without parse5. Measured at ~11 KiB. */
+  /** The renderer of a stored `.html` file, without parse5. Measured at ~11 KiB. */
   html: 24,
   /**
    * parse5 and its entity tables, the ONE copy both markup renderers share.
