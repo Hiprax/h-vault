@@ -1005,7 +1005,7 @@ export const VAULT_LIST_RELOAD_FACTOR = 62;
  * `MAX_ITEMS_PER_USER` takes at the largest page size, times
  * {@link VAULT_LIST_RELOAD_FACTOR} (50 x 62 = 3,100, under four a second
  * sustained). It bounds the rate a single account can make the server read and
- * stream whole pages at, not their concurrency.
+ * stream whole pages at; how many are sent at once is `listReadAdmission.ts`'s.
  */
 export const VAULT_LIST_RATE_LIMIT_MAX =
   Math.ceil(MAX_ITEMS_PER_USER / PAGINATION_DEFAULTS.MAX_LIMIT) * VAULT_LIST_RELOAD_FACTOR;
@@ -1028,6 +1028,24 @@ export const vaultListLimiter =
     VAULT_LIST_RATE_LIMIT_MAX,
     VAULT_LIST_RATE_LIMIT_WINDOW_MS,
     'Too many vault list requests, please try again later',
+  );
+
+/**
+ * `GET /vault/items/:id`, one row of up to half a megabyte, which carried no limiter.
+ *
+ * A bucket of its OWN at the list's ceiling: the client opens an entry from the list
+ * it has already loaded and asks for a single row only to re-read one, so ordinary use
+ * is far below the pages it walks, and spending either budget must not refuse the
+ * other. Not `generalAuthLimiter`, for the reason {@link vaultListLimiter} gives.
+ */
+export const vaultItemReadLimiter =
+  noopIfNonProduction() ??
+  createUserKeyedLimiter(
+    'vaultItemReadLimiter',
+    'item-read:',
+    VAULT_LIST_RATE_LIMIT_MAX,
+    VAULT_LIST_RATE_LIMIT_WINDOW_MS,
+    'Too many vault item requests, please try again later',
   );
 
 /**

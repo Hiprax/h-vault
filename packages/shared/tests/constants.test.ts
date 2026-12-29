@@ -112,6 +112,8 @@ import {
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER,
   MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS,
   MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER,
+  MAX_IN_FLIGHT_LIST_READS,
+  MAX_IN_FLIGHT_LIST_READS_PER_USER,
   MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
   MAX_DOCUMENT_NAME_LENGTH,
   MAX_DOCUMENT_MIME_LENGTH,
@@ -455,6 +457,8 @@ describe('Document-store constants', () => {
       MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER,
       3,
     ],
+    ['MAX_IN_FLIGHT_LIST_READS', MAX_IN_FLIGHT_LIST_READS, 40],
+    ['MAX_IN_FLIGHT_LIST_READS_PER_USER', MAX_IN_FLIGHT_LIST_READS_PER_USER, 8],
     ['MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND', MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND, 131_072],
     ['MAX_DOCUMENT_NAME_LENGTH', MAX_DOCUMENT_NAME_LENGTH, 255],
     ['MAX_DOCUMENT_MIME_LENGTH', MAX_DOCUMENT_MIME_LENGTH, 255],
@@ -539,6 +543,14 @@ describe('Document-store constants', () => {
     );
     // …and at least two, so saving a large entry beside a running import is served.
     expect(MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER).toBeGreaterThanOrEqual(2);
+  });
+
+  it('shares the in-flight list-read budget so one account can never hold all of it', () => {
+    // The same relation again: one account's stalled readers must leave room for others.
+    expect(MAX_IN_FLIGHT_LIST_READS_PER_USER).toBeLessThan(MAX_IN_FLIGHT_LIST_READS);
+    // …and at least the four lists one tab reads at once, or the app's own first
+    // load (items, trash, documents, document trash) would refuse itself.
+    expect(MAX_IN_FLIGHT_LIST_READS_PER_USER).toBeGreaterThanOrEqual(4);
   });
 
   it('lets a rotation name every row an account can actually hold, not just the advertised limit', () => {

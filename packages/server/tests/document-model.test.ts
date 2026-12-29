@@ -270,6 +270,18 @@ describe('Document model', () => {
         'userId + deletedAt + updatedAt desc (the list query)',
         { userId: 1, deletedAt: 1, updatedAt: -1 },
       ],
+      [
+        'every field a list filters or sorts by (the list pages)',
+        {
+          userId: 1,
+          deletedAt: 1,
+          updatedAt: -1,
+          _id: -1,
+          createdAt: 1,
+          favorite: 1,
+          folderId: 1,
+        },
+      ],
       ['userId + folderId (folder contents and the orphan sweep)', { userId: 1, folderId: 1 }],
       ['userId + favorite (the favorites filter)', { userId: 1, favorite: 1 }],
     ])('declares a compound index on %s', async (_label, key) => {

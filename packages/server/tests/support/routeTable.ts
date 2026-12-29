@@ -65,6 +65,7 @@ import {
 } from '../../src/middleware/accountBodyAdmission.js';
 import { holdLargeBodySlot, parseLargeJsonBody } from '../../src/middleware/largeBodyAdmission.js';
 import { holdHeavyResponseSlot } from '../../src/middleware/heavyResponseAdmission.js';
+import { holdListReadSlot } from '../../src/middleware/listReadAdmission.js';
 import { refuseHeadRequest } from '../../src/middleware/refuseHeadRequest.js';
 import { sanitizeRequestBody } from '../../src/middleware/sanitizeBody.js';
 import { apiNoStore } from '../../src/middleware/apiCacheControl.js';
@@ -179,6 +180,16 @@ const accountBodyChain = (limiter: string): readonly string[] => [
   'parseAccountJsonBody',
   'sanitizeRequestBody',
   'accountBodyHandler',
+];
+
+/**
+ * The chain of the four list routes: the limiter before the slot, so a refused request
+ * costs none, and the handler wrapped so the slot outlives an aborted response.
+ */
+const listReadChain = (limiter: string): readonly string[] => [
+  limiter,
+  'holdListReadSlot',
+  'listReadHandler',
 ];
 
 /**
@@ -390,6 +401,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'exempt',
     limiters: ['vaultListLimiter'],
+    chain: listReadChain('vaultListLimiter'),
     owned: null,
     when: 'always',
   },
@@ -399,6 +411,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'exempt',
     limiters: ['vaultListLimiter'],
+    chain: listReadChain('vaultListLimiter'),
     owned: null,
     when: 'always',
   },
@@ -407,7 +420,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     path: '/api/v1/vault/items/:id',
     auth: 'required',
     csrf: 'exempt',
-    limiters: [],
+    limiters: ['vaultItemReadLimiter'],
     owned: { param: 'id', resource: 'vaultItem' },
     when: 'always',
   },
@@ -864,6 +877,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'exempt',
     limiters: ['generalAuthLimiter'],
+    chain: listReadChain('generalAuthLimiter'),
     owned: null,
     when: 'always',
   },
@@ -873,6 +887,7 @@ export const ROUTE_TABLE: readonly RouteRow[] = [
     auth: 'required',
     csrf: 'exempt',
     limiters: ['generalAuthLimiter'],
+    chain: listReadChain('generalAuthLimiter'),
     owned: null,
     when: 'always',
   },
@@ -1241,6 +1256,7 @@ const ADMISSION_NAMES = new Map<unknown, string>([
   [holdLargeBodySlot, 'holdLargeBodySlot'],
   [holdAccountBodySlot, 'holdAccountBodySlot'],
   [holdHeavyResponseSlot, 'holdHeavyResponseSlot'],
+  [holdListReadSlot, 'holdListReadSlot'],
   [parseLargeJsonBody, 'parseLargeJsonBody'],
   [parseAccountJsonBody, 'parseAccountJsonBody'],
   [sanitizeRequestBody, BODY_SANITIZER],
@@ -1259,6 +1275,7 @@ export const SLOT_HOLDERS: ReadonlySet<string> = new Set([
   'holdLargeBodySlot',
   'holdAccountBodySlot',
   'holdHeavyResponseSlot',
+  'holdListReadSlot',
 ]);
 
 /**
@@ -1303,6 +1320,9 @@ const ACCOUNT_BODY_HANDLER = 'accountBodyHandler';
 /** The name `holdingHeavyResponseSlot` gives the handler it wraps. */
 const HEAVY_RESPONSE_HANDLER = 'heavyResponseHandler';
 
+/** The name `holdingListReadSlot` gives the handler it wraps. */
+const LIST_READ_HANDLER = 'listReadHandler';
+
 /** The name `holdingPartUploadSlot` gives the handler it wraps. */
 const PART_UPLOAD_HANDLER = 'partUploadHandler';
 
@@ -1318,6 +1338,7 @@ export const SLOT_HANDLERS: ReadonlyMap<string, string> = new Map([
   ['holdLargeBodySlot', LARGE_BODY_HANDLER],
   ['holdAccountBodySlot', ACCOUNT_BODY_HANDLER],
   ['holdHeavyResponseSlot', HEAVY_RESPONSE_HANDLER],
+  ['holdListReadSlot', LIST_READ_HANDLER],
 ]);
 
 const SLOT_HANDLER_NAMES: ReadonlySet<string> = new Set(SLOT_HANDLERS.values());

@@ -107,6 +107,7 @@ import {
   updateDocumentApi,
 } from '../services/api/documentsApi.js';
 import { checkHeldVaultKey } from './heldVaultKey.js';
+import { requestListPage } from '../lib/listPage.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import {
   decryptMeta,
@@ -897,12 +898,13 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
         const opened = await fetchAllPages(
           (page) => listDocumentsApi({ page, limit: DOCUMENT_PAGE_SIZE }),
           vaultKey,
+          () => myGeneration === fetchDocumentsGeneration,
         );
         // A lock, a logout or a newer fetch superseded this run while its pages
         // were in flight. The captured vault key would still decrypt — clearing a
         // key zeroes an exported copy, not the live handle — so without this the
         // just-emptied store would be repopulated with plaintext.
-        if (myGeneration !== fetchDocumentsGeneration) return;
+        if (opened === null || myGeneration !== fetchDocumentsGeneration) return;
         set({
           // A row deleted while these pages were being read is NOT put back. The
           // pages predate the delete, and a generation guard cannot help: a
@@ -943,6 +945,8 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     // the trash was emptied while it was reading.
     const myInvalidation = trashInvalidatedAt;
     inFlightTrashInvalidation = myInvalidation;
+    const stillWanted = (): boolean =>
+      myGeneration === fetchTrashGeneration && myInvalidation === trashInvalidatedAt;
 
     const run = async (): Promise<void> => {
       try {
@@ -957,8 +961,9 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
         const opened = await fetchAllPages(
           (page) => listDocumentTrashApi({ page, limit: DOCUMENT_PAGE_SIZE }),
           vaultKey,
+          stillWanted,
         );
-        if (myGeneration !== fetchTrashGeneration || myInvalidation !== trashInvalidatedAt) return;
+        if (opened === null || !stillWanted()) return;
         // `trashLoaded` is set HERE, in the success path, and never in the
         // `finally` below: the `finally` also runs when the request failed, and a
         // failed read has loaded nothing. `deleteDocument` moves a row into this
@@ -1703,11 +1708,15 @@ async function patchDocument(set: SetState, id: string, body: UpdateDocumentInpu
   });
 }
 
-/** Page through a list endpoint, opening every row as it arrives. */
+/**
+ * Page through a list endpoint, opening every row as it arrives. `null` when the walk
+ * stopped being wanted while it waited to ask again for a page the server refused.
+ */
 async function fetchAllPages(
   request: (page: number) => Promise<{ data: PaginatedResponse<DocumentResponse> }>,
   vaultKey: CryptoKey,
-): Promise<{ documents: DecryptedDocument[]; degraded: number; invalid: number }> {
+  stillWanted: () => boolean,
+): Promise<{ documents: DecryptedDocument[]; degraded: number; invalid: number } | null> {
   const documents: DecryptedDocument[] = [];
   let degraded = 0;
   let invalid = 0;
@@ -1715,7 +1724,9 @@ async function fetchAllPages(
   let totalPages = 1;
 
   do {
-    const body = (await request(page)).data;
+    const response = await requestListPage(() => request(page), stillWanted);
+    if (response === null) return null;
+    const body = response.data;
     if (!body.success) throw new Error('Failed to list documents');
     totalPages = Math.min(body.pagination.totalPages, MAX_DOCUMENT_PAGES);
     const opened = await mapWithConcurrency(body.data, DECRYPTION_CONCURRENCY, (raw) =>

@@ -46,6 +46,14 @@ type Rows<T> = AsyncIterable<T> & { close?: () => unknown };
 export const ROW_CURSOR_BATCH_SIZE = 16;
 
 /**
+ * Rows a LIST page asks for per query (`utils/listPages.ts`): about 3.6 MB of
+ * the largest vault rows the app writes, and all a stalled reader of a list holds. Smaller than
+ * {@link ROW_CURSOR_BATCH_SIZE} because the two budgets differ: two heavy responses
+ * run in a process at once, but forty list reads do.
+ */
+export const LIST_CURSOR_BATCH_SIZE = 4;
+
+/**
  * The projection every vault row leaves the server under when it is written
  * into a FILE the owner keeps: the encrypted export and both backup paths.
  *
@@ -125,39 +133,72 @@ export function closingMembers(tail: Record<string, unknown>): string {
 }
 
 /**
+ * How long a client may take over `bytes`: the time they need at the policy's rate,
+ * plus its slack. The ONE formula behind both send deadlines (`sendDeadlineMs` of the
+ * heavy responses and `listSendDeadlineMs` of the list pages).
+ */
+export function transferDeadlineMs(
+  policy: { readonly bytesPerSecond: number; readonly slackMs: number },
+  bytes: number,
+): number {
+  return Math.ceil((bytes / policy.bytesPerSecond) * 1000) + policy.slackMs;
+}
+
+/**
  * Writes `chunks` to `res` with backpressure and resolves once the response has
  * finished or failed. Never rejects: a failure (a cursor error, a client that went
  * away, the deadline) destroys the connection and is logged.
  *
- * `deadlineMs`, when given, is an ABSOLUTE bound on the whole transfer, armed now:
- * a client that has not taken the body by then is cut off, which is what stops a
- * paused or trickling reader from holding the caller's admission slot for hours.
+ * `deadlineMs`, when given, bounds the transfer, armed now: a client that has not
+ * taken the body by then is cut off, which is what stops a paused or trickling reader
+ * from holding the caller's admission slot for hours.
+ *
+ *   - A NUMBER is absolute, for a body whose size is known before it is sent.
+ *   - A FUNCTION of the bytes the connection has taken so far, for one whose size is
+ *     not (a list page). When the time allowed runs out it is asked again: a client
+ *     that took more in the meantime gets exactly the difference, one that did not is
+ *     cut off. So it stays a floor on the client's average rate, never an idle
+ *     timeout, which a reader of one byte a second would keep alive for ever.
  */
 export async function sendJsonStream(
   res: Response,
   chunks: AsyncIterable<string>,
-  options: { deadlineMs?: number; label: string },
+  options: { deadlineMs?: number | ((bytesTaken: number) => number); label: string },
 ): Promise<StreamOutcome> {
   let bytes = 0;
+  let taken = 0;
   async function* counted(): AsyncGenerator<Buffer> {
     for await (const chunk of chunks) {
       const buffer = Buffer.from(chunk, 'utf8');
       bytes += buffer.length;
       yield buffer;
+      // Resumed when the next chunk is asked for, and the stream asks ahead by no more
+      // than its own buffers: a client that stopped is credited with what those and its
+      // connection hold, never with the rest of the page.
+      taken += buffer.length;
     }
   }
 
-  const deadline =
-    options.deadlineMs === undefined
-      ? undefined
-      : setTimeout(() => {
-          logger.warn(`${options.label}: the client did not take the response in time`, {
-            deadlineMs: options.deadlineMs,
-            bytes,
-          });
-          res.destroy(new Error('send deadline passed'));
-        }, options.deadlineMs);
-  deadline?.unref();
+  const { deadlineMs } = options;
+  const allowedMs = typeof deadlineMs === 'number' ? () => deadlineMs : deadlineMs;
+  let deadline: NodeJS.Timeout | undefined;
+  /** `delay` brings the time given in total to `allowed`. No clock is read. */
+  const arm = (allowed: number, delay: number, limit: (bytesTaken: number) => number): void => {
+    deadline = setTimeout(() => {
+      const extended = limit(taken);
+      if (extended > allowed) {
+        arm(extended, extended - allowed, limit);
+        return;
+      }
+      logger.warn(`${options.label}: the client did not take the response in time`, {
+        deadlineMs: allowed,
+        bytes,
+      });
+      res.destroy(new Error('send deadline passed'));
+    }, delay);
+    deadline.unref();
+  };
+  if (allowedMs !== undefined) arm(allowedMs(0), allowedMs(0), allowedMs);
 
   try {
     await pipeline(Readable.from(counted()), res);

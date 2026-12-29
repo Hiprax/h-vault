@@ -17,6 +17,7 @@ import {
   parsePartUploadBody,
   requirePartContentLength,
 } from '../middleware/documentPartBody.js';
+import { holdListReadSlot, holdingListReadSlot } from '../middleware/listReadAdmission.js';
 import {
   completeDocumentUploadSchema,
   documentPartParamsSchema,
@@ -63,12 +64,21 @@ router.use(requireStorage);
 // in declaration order, so a `/:id` above any of them would swallow the literal
 // word as an id and answer 400 for a malformed ObjectId.
 
-router.get('/', generalAuthLimiter, validate(listDocumentsSchema, 'query'), listDocuments);
+// The two lists hold a list-read slot while a page is sent, of the budget the vault's
+// lists spend too (`middleware/listReadAdmission.ts`).
+router.get(
+  '/',
+  generalAuthLimiter,
+  validate(listDocumentsSchema, 'query'),
+  holdListReadSlot,
+  holdingListReadSlot(listDocuments),
+);
 router.get(
   '/trash',
   generalAuthLimiter,
   validate(listDocumentTrashSchema, 'query'),
-  listDocumentTrash,
+  holdListReadSlot,
+  holdingListReadSlot(listDocumentTrash),
 );
 router.get('/usage', generalAuthLimiter, getUsage);
 

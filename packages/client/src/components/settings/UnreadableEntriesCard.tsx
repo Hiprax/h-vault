@@ -138,6 +138,11 @@ export function UnreadableEntriesCard({
       }
       setCheck({ kind: 'checked', scan: outcome.scan });
     } catch (err) {
+      // As above: a session that ended has no check to report on.
+      if (useAuthStore.getState().vaultKey !== heldKey) {
+        setCheck({ kind: 'idle' });
+        return;
+      }
       setCheck({
         kind: 'failed',
         message: getApiErrorMessage(err, 'The check could not finish. Nothing was changed.'),

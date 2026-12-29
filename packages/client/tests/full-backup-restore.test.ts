@@ -1143,10 +1143,17 @@ describe('refusals, decided by where they came from', () => {
   });
 
   it('stops when the list cannot be read past its ladders', async () => {
-    for (let i = 0; i < 7; i += 1) refusals.list.push({ status: 503 });
-    const { report } = await restore();
-    expect(report.stopped?.stop).toBe('server-unavailable');
-    expect(report.notAttempted).toBe(2);
+    // Each of the ladder's seven attempts asks for the page twice, a second apart.
+    for (let i = 0; i < 14; i += 1) refusals.list.push({ status: 503 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { report } = await settleWithBackoff(restore());
+      expect(report.stopped?.stop).toBe('server-unavailable');
+      expect(report.notAttempted).toBe(2);
+      expect(refusals.list).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

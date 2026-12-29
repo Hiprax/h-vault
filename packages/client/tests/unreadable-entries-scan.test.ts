@@ -7,7 +7,8 @@
  * interrupted rotation could still open the rows, would name readable entries for
  * permanent deletion, so both stop it before a single row is read.
  */
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
 import type { DocumentResponse, IFolderResponse, IVaultItemResponse } from '@hvault/shared';
 
 const mockGetProfile = vi.fn();
@@ -19,6 +20,13 @@ const mockListDocuments = vi.fn();
 const mockListDocumentTrash = vi.fn();
 const mockZeroDek = vi.fn();
 
+vi.mock('../src/stores/encryptedStorage', () => ({
+  encryptedStorage: {
+    getItem: vi.fn().mockResolvedValue(null),
+    setItem: vi.fn().mockResolvedValue(undefined),
+    removeItem: vi.fn(),
+  },
+}));
 vi.mock('../src/services/api/userApi', () => ({
   getProfileApi: () => mockGetProfile() as unknown,
 }));
@@ -56,6 +64,8 @@ import {
   scanUnreadableEntries,
   type UnreadableScan,
 } from '../src/services/vault/unreadableEntries';
+import { SessionOwnershipError } from '../src/lib/sessionOwnership';
+import { useAuthStore } from '../src/stores/authStore';
 
 const ID = {
   readable: '66c0f1a2b3c4d5e6f7a8b9c0',
@@ -332,5 +342,67 @@ describe('buildPurgePayload', () => {
       items: [{ id: 'i1', nameIv: 'n1', dataIv: 'd1' }],
       folders: [{ id: 'f1', nameIv: 'fn1' }],
     });
+  });
+});
+
+describe('a check that waits to ask again for a refused page', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    useAuthStore.setState({ vaultKey: null });
+  });
+
+  /** What the server answers when it has no room to send a page. */
+  function noRoom(): AxiosError {
+    const config = { headers: new AxiosHeaders() };
+    const response = { status: 503, data: {}, statusText: '', headers: {}, config };
+    return new AxiosError('busy', 'ERR_BAD_RESPONSE', config, null, response as AxiosResponse);
+  }
+
+  /** Runs `work` to its end, letting the faked second pass whenever it is waited for. */
+  async function settled(work: Promise<unknown>): Promise<unknown> {
+    let ended = false;
+    const outcome = work
+      .catch((error: unknown) => error)
+      .finally(() => {
+        ended = true;
+      });
+    while (!ended) {
+      await new Promise((resolve) => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    return outcome;
+  }
+
+  it.each([
+    ['items', mockListItems],
+    ['documents', mockListDocuments],
+  ])('stops at the %s instead of reading the next session’s', async (_label, list) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useAuthStore.setState({ vaultKey: live });
+    list.mockImplementation(() => {
+      // Another account signs in on this tab before the second is over.
+      useAuthStore.setState({ vaultKey: lost });
+      return Promise.reject(noRoom());
+    });
+
+    const outcome = await settled(scanUnreadableEntries(live, mek, vi.fn()));
+    expect(outcome).toBeInstanceOf(SessionOwnershipError);
+    expect(outcome).toMatchObject({ kind: 'stale' });
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('carries on, judging every row, when the page is answered the second time', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useAuthStore.setState({ vaultKey: live });
+    mockListItems.mockRejectedValueOnce(noRoom());
+    mockListDocuments.mockRejectedValueOnce(noRoom());
+
+    const outcome = await settled(scanUnreadableEntries(live, mek, vi.fn()));
+
+    const { scan } = outcome as { scan: UnreadableScan };
+    expect(scan.items.map((row) => row.id)).toEqual([ID.lost, ID.lostInTrash]);
+    expect(scan.documents).toBe(1);
+    expect(mockListItems).toHaveBeenCalledTimes(2);
+    expect(mockListDocuments).toHaveBeenCalledTimes(2);
   });
 });

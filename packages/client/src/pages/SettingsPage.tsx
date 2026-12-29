@@ -2435,7 +2435,8 @@ export default function SettingsPage() {
       let rowsOpened = 0;
 
       // Step 2: Fetch all vault items (including trash)
-      const allItems = await enumerateItemRows();
+      const stillOwned = (): boolean => useAuthStore.getState().vaultKey === oldVaultKey;
+      const allItems = await enumerateItemRows(stillOwned);
       const total = allItems.length;
 
       // Phase 1: read every item under whichever candidate key opens it and
@@ -2602,7 +2603,7 @@ export default function SettingsPage() {
 
       documentsEnabled = documentsConfig.enabled;
       if (documentsConfig.enabled) {
-        const documentRows = await enumerateAllDocumentRows();
+        const documentRows = await enumerateAllDocumentRows(stillOwned);
 
         for (const [i, row] of documentRows.entries()) {
           if (resealing && !recovering) {
@@ -2855,7 +2856,15 @@ export default function SettingsPage() {
 
       announceRotation(false);
     } catch (err) {
-      // Re-read the profile after ANY failure, FIRST, for two reasons.
+      // The session ended: while a page of the vault waited to be asked for again, or
+      // before the rotation itself could be sent as this account's. Nothing was
+      // changed, there is nobody to tell, and the profile below would be whichever
+      // account this tab holds now.
+      if (isSessionOwnershipError(err)) {
+        if (mintedVaultKey !== null) void cryptoService.clearCryptoKey(mintedVaultKey);
+        return;
+      }
+      // Re-read the profile after ANY other failure, FIRST, for two reasons.
       //
       // A rotation whose reply was lost (a dropped connection, a proxy timeout on
       // a 30 MB request) may have COMMITTED: every row is then sealed under the

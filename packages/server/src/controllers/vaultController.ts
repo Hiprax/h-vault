@@ -3,7 +3,7 @@ import { catchAsync, httpErrors } from '@hiprax/errors';
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import { VaultItem } from '../models/VaultItem.js';
+import { VAULT_ITEM_LIST_INDEX, VaultItem } from '../models/VaultItem.js';
 import { Folder } from '../models/Folder.js';
 import { Document } from '../models/Document.js';
 import { User } from '../models/User.js';
@@ -30,12 +30,7 @@ import {
 import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { carriesBoundField } from '../utils/vaultFieldFormat.js';
 import { supportsTransactions } from '../utils/transactionSupport.js';
-import {
-  ROW_CURSOR_BATCH_SIZE,
-  closingMembers,
-  jsonArrayOf,
-  sendJsonStream,
-} from '../utils/jsonStream.js';
+import { sendListPage } from '../utils/listPages.js';
 import { createdRowId, isDuplicateIdError, ROW_ID_TAKEN_MESSAGE } from '../utils/rowIds.js';
 import {
   addVaultBytes,
@@ -264,56 +259,11 @@ const SUPERSEDED_BY_ROTATION = {
   'settings.backup.bwkVaultKeyTag': '',
 } as const;
 
-/**
- * Sends one page of vault items, serialized from the cursor a row at a time.
- *
- * A page is up to 200 rows of up to half a megabyte each, and building it as a lean
- * array, then a string, then a buffer held it three times over. The rows now go
- * from the cursor to the socket with backpressure (`utils/jsonStream.ts`). What does
- * NOT change is the contract the client's walk depends on: the same query (filter,
- * sort with its `_id` tiebreak, `skip`, `limit`), so the same rows in the same
- * order and never fewer per page, and the same `pagination` with `totalPages =
- * ceil(total / limit)`. The client requests page N and trusts `totalPages`, so a
- * short page would move its next `skip` past rows it never saw.
- *
- * The count is read first, so `pagination` is known before the first byte. A
- * failure after that point destroys the connection rather than appending an error
- * to a half-sent page.
- */
-async function sendItemPage(
-  res: Response,
-  filter: Record<string, unknown>,
-  sort: Record<string, 1 | -1>,
-  page: number,
-  limit: number,
-): Promise<void> {
-  const total = await VaultItem.countDocuments(filter);
-  const rows = VaultItem.find(filter)
-    .select('-userId -sourceRefId -searchHash')
-    .sort(sort)
-    .skip((page - 1) * limit)
-    .limit(limit)
-    // Small driver batches, or the cursor would hold the first 101 rows at once
-    // (the server's default first batch): up to ~50 MB of half-megabyte rows before
-    // the first byte is written.
-    .batchSize(ROW_CURSOR_BATCH_SIZE)
-    .lean()
-    .cursor();
+/** What every vault row leaves the server without. */
+const VAULT_ITEM_PROJECTION = '-userId -sourceRefId -searchHash';
 
-  res.status(200);
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  await sendJsonStream(
-    res,
-    (async function* itemPage() {
-      yield '{"success":true,"data":';
-      yield* jsonArrayOf(rows);
-      yield closingMembers({
-        pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-      });
-    })(),
-    { label: 'Vault list page' },
-  );
-}
+/** The rows of the trash. `$exists` beside it would have the database read every row. */
+const IN_TRASH = { $ne: null };
 
 // ── Handlers ─────────────────────────────────────────────────────────
 
@@ -326,71 +276,50 @@ export const listItems = catchAsync(async (req: Request, res: Response): Promise
   const filter: Record<string, unknown> = { userId };
 
   if (itemType) {
-    filter.itemType = itemType;
+    filter.itemType = { $eq: itemType };
   }
 
   if (folderId) {
-    filter.folderId = folderId;
+    filter.folderId = { $eq: folderId };
   }
 
   if (favorite !== undefined) {
-    filter.favorite = favorite;
+    filter.favorite = { $eq: favorite };
   }
 
-  if (trash) {
-    filter.deletedAt = { $exists: true, $ne: null };
-  } else {
-    filter.deletedAt = null;
-  }
+  filter.deletedAt = trash ? IN_TRASH : null;
 
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-  const safeSortBy = resolveSortField(ALLOWED_SORT_FIELDS, sortBy, 'updatedAt');
-
-  // `_id` as a TIEBREAK, so the sort is a TOTAL order rather than a partial one.
-  // Without it, `updatedAt` ties — which an import's `insertMany` and a hundred-row
-  // bulk move both produce by stamping one instant across every row they touch —
-  // leave the order within the tie unspecified, and a `skip`/`limit` walk can then
-  // return one row on two pages while never returning another. That is exactly the
-  // `[A, A, B]` rotation payload `bulkReEncryptSchema`'s duplicate-id refusal and
-  // `assertRotationCoversEveryRow` exist to catch, arriving from an ordinary client
-  // rather than a hostile one. `documentController`'s own list has carried this
-  // tiebreak from the start.
+  // `sendListPage` adds `_id` as a TIEBREAK, so the sort is a TOTAL order. Without it,
+  // `updatedAt` ties (an import's `insertMany` and a hundred-row bulk move both stamp
+  // one instant across every row they touch) leave the order within the tie
+  // unspecified, and a `skip`/`limit` walk can then return one row on two pages while
+  // never returning another. That is exactly the `[A, A, B]` rotation payload
+  // `bulkReEncryptSchema`'s duplicate-id refusal and `assertRotationCoversEveryRow`
+  // exist to catch, arriving from an ordinary client rather than a hostile one.
   //
-  // Two things it is NOT. It does not make a `skip`-based walk safe under
-  // concurrent INSERTS or DELETES — only keyset pagination (`_id > lastId`, which
-  // this codebase uses where that matters) would — so the two refusals above stay
-  // the backstop rather than becoming decoration.
+  // It does not make a `skip`-based walk safe under concurrent INSERTS or DELETES
+  // (only keyset pagination would), so those two refusals stay the backstop.
   //
-  // And it is NOT free, stated at its real size rather than as a shrug. None of
-  // `VaultItem`'s COMPOUND indexes carries `_id` (every collection has the
-  // automatic `_id_` index, which is no help to a compound sort), so
-  // `{updatedAt: -1, _id: -1}` can no longer be served by
-  // `{userId: 1, updatedAt: -1}` and the planner adds a blocking SORT. That SORT
-  // sits ABOVE the FETCH, so a page no longer reads roughly `skip + limit` rows —
-  // the old plan fetched at least that many, and more on an account with trash,
-  // since `deletedAt` was a residual filter on the index rather than a bound in it
-  // — it reads EVERY row the filter matches, bounded by `MAX_ITEMS_PER_USER`, and
-  // sorts them, holding at most `skip + limit` of them in the sort buffer because
-  // the `limit` bounds it. On the MongoDB this project pins (8.0; the behaviour
-  // dates from 6.0) a sort past the 100 MB limit SPILLS TO TEMPORARY FILES rather
-  // than failing, so the price is latency and IO and never an error the user sees.
-  //
-  // It is accepted rather than bought off with indexes because the cheaper fix is
-  // not cheap here: `_id` would have to be appended to every sort-serving compound
-  // index, and `scripts/create-indexes.ts` never removes an index the schema
-  // stopped declaring, so each superseded prefix would linger until a drop migration
-  // retired it. It is also the same cost the document list already pays
-  // (`documentController`'s `sendDocumentPage`).
-  await sendItemPage(res, filter, { [safeSortBy]: sortDirection, _id: sortDirection }, page, limit);
+  // What it costs is a sort of the account's index entries, up to
+  // `MAX_ITEMS_PER_USER` of them, on every page; no row is read for it.
+  await sendListPage(res, {
+    model: VaultItem,
+    filter,
+    sortBy: resolveSortField(ALLOWED_SORT_FIELDS, sortBy, 'updatedAt'),
+    sortOrder,
+    page,
+    limit,
+    projection: VAULT_ITEM_PROJECTION,
+    index: VAULT_ITEM_LIST_INDEX,
+    label: 'Vault list page',
+  });
 });
 
 export const getItem = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
   const { id } = req.params as { id: string };
 
-  const item = await VaultItem.findOne({ _id: id, userId })
-    .select('-userId -sourceRefId -searchHash')
-    .lean();
+  const item = await VaultItem.findOne({ _id: id, userId }).select(VAULT_ITEM_PROJECTION).lean();
 
   if (!item) {
     throw httpErrors.notFound('Vault item not found');
@@ -740,18 +669,19 @@ export const listTrash = catchAsync(async (req: Request, res: Response): Promise
 
   const { page, limit, sortBy, sortOrder } = query;
 
-  const filter = {
-    userId,
-    deletedAt: { $exists: true, $ne: null },
-  };
-
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-  const safeSortBy = resolveSortField(ALLOWED_TRASH_SORT_FIELDS, sortBy, 'deletedAt');
-
-  // The same `_id` tiebreak `listItems` carries, and the tie is the NORMAL case
-  // here rather than an unlucky one: a bulk delete stamps one `deletedAt` across
-  // every row it touches. See the note above for what this does and does not buy.
-  await sendItemPage(res, filter, { [safeSortBy]: sortDirection, _id: sortDirection }, page, limit);
+  // The `_id` tiebreak matters most here, where the tie is the NORMAL case: a bulk
+  // delete stamps one `deletedAt` across every row it touches. See `listItems`.
+  await sendListPage(res, {
+    model: VaultItem,
+    filter: { userId, deletedAt: IN_TRASH },
+    sortBy: resolveSortField(ALLOWED_TRASH_SORT_FIELDS, sortBy, 'deletedAt'),
+    sortOrder,
+    page,
+    limit,
+    projection: VAULT_ITEM_PROJECTION,
+    index: VAULT_ITEM_LIST_INDEX,
+    label: 'Vault trash page',
+  });
 });
 
 export const emptyTrash = catchAsync(async (req: Request, res: Response): Promise<void> => {

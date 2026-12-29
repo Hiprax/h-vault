@@ -724,10 +724,10 @@ describe('every read the quota makes goes to the primary', () => {
   });
 });
 
-describe('the heavy responses read rows sixteen at a time', () => {
+describe('the heavy responses read rows sixteen at a time, and a list page four', () => {
   it('the backup download, the export and the item list', async () => {
     const user = await createTestUser();
-    await createQuotaItem(user, 100);
+    for (let item = 0; item < 9; item += 1) await createQuotaItem(user, 100);
     expect((await apiCall(user, 'post', '/folders', sampleFolder())).status).toBe(201);
     const setup = await apiCall(user, 'post', '/backup/setup', {
       encryptedBWK: 'test-encrypted-bwk-data',
@@ -739,7 +739,7 @@ describe('the heavy responses read rows sixteen at a time', () => {
     expect(setup.status).toBe(200);
 
     const real = mongoose.mongo.Collection.prototype.find;
-    const seen: { collection: string; batchSize: unknown }[] = [];
+    const seen: { collection: string; batchSize: unknown; ids: number | undefined }[] = [];
     vi.spyOn(mongoose.mongo.Collection.prototype, 'find').mockImplementation(function (
       this: mongoose.mongo.Collection,
       ...args: Parameters<typeof real>
@@ -750,7 +750,12 @@ describe('the heavy responses read rows sixteen at a time', () => {
         (this.collectionName === 'vault_items' || this.collectionName === 'folders') &&
         isRowWalk
       ) {
-        seen.push({ collection: this.collectionName, batchSize: args[1]?.batchSize });
+        const named = (args[0] as { _id?: { $in?: unknown[] } } | undefined)?._id?.$in;
+        seen.push({
+          collection: this.collectionName,
+          batchSize: args[1]?.batchSize,
+          ids: named?.length,
+        });
       }
       return real.apply(this, args);
     } as never);
@@ -774,7 +779,12 @@ describe('the heavy responses read rows sixteen at a time', () => {
     }
     expect(download).toHaveLength(4);
     expect(exported).toHaveLength(4);
-    expect(listed).toEqual([{ collection: 'vault_items', batchSize: ROW_CURSOR_BATCH_SIZE }]);
+    // A list page asks for its rows by id, four at a time and never the page at once.
+    expect(listed.map((read) => [read.collection, read.ids])).toEqual([
+      ['vault_items', 4],
+      ['vault_items', 4],
+      ['vault_items', 1],
+    ]);
     expect(await storedVaultBytes(user.id)).toBeGreaterThan(0);
   });
 });

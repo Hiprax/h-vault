@@ -17,17 +17,16 @@
  *
  * ## The regression this can actually see
  *
- * `sendDocumentPage` asks mongod for one page, with a skip-and-limit pair derived
- * from the requested page, beside a `countDocuments`. The failure mode that matters is the handler
- * paginating in JavaScript instead — reading the account and slicing it — which is
- * invisible to every functional test, because the response is byte-identical. It is
- * not invisible to mongod: `metrics.document.returned` is how many documents the
- * server handed to clients, so the honest walk delivers a little over one account
- * (one page each, plus the authenticating user lookup and the count's single
- * aggregation row) while the JavaScript version delivers one WHOLE account per
- * page. The measured separation is 1.0x against 25x, and `deliveredFraction` below
- * is the ceiling between them. This is the same seam, and the same argument, as
- * `backup-streaming.test.ts`'s cursor assertion.
+ * A page is read in two steps: its ids from an index that holds the whole sort, then
+ * its own rows by id. Two failures turn that back into reading the ACCOUNT for every
+ * page, and both are invisible to every functional test, because the response is
+ * byte-identical: a query that no longer fits its index (the database reads every row
+ * to sort them), and a handler that reads everything and slices it. Neither is
+ * invisible to mongod: `metrics.queryExecutor.scannedObjects` is how many documents it
+ * READ, so an honest walk reads about one account in all, and either failure many.
+ * READ rather than returned, because the first failure returns only the page. The
+ * measured bands are in `scripts/ci/lib/resource-budgets.mjs`, and
+ * `deliveredFraction` below is the ceiling between them.
  *
  * ## What the budget can and cannot see
  *
@@ -67,7 +66,7 @@ import app from '../../src/app.js';
 import { Document } from '../../src/models/Document.js';
 import { authHeader, createTestUser, type TestUser } from '../helpers.js';
 import { seedDocuments } from './fixtures.js';
-import { documentsReturned, measure, recordScenarioCase } from './measure.js';
+import { documentsExamined, measure, recordScenarioCase } from './measure.js';
 import { RESOURCE_BUDGETS } from '../../../../scripts/ci/lib/resource-budgets.mjs';
 
 /** The page size both whole-list walkers use, derived rather than restated. */
@@ -121,7 +120,7 @@ describe('a document list at MAX_DOCUMENTS_PER_USER', () => {
     );
     expect(seededIds).toHaveLength(MAX_DOCUMENTS_PER_USER);
 
-    const before = await documentsReturned();
+    const before = await documentsExamined();
     const run = await measure(async () => {
       const pages: ListPage[] = [];
       for (let page = 1; page <= EXPECTED_PAGES; page += 1) {
@@ -133,12 +132,12 @@ describe('a document list at MAX_DOCUMENTS_PER_USER', () => {
       }
       return pages;
     });
-    const delivered = (await documentsReturned()) - before;
+    const examined = (await documentsExamined()) - before;
 
     const rows = run.result.flatMap((page) => page.data);
     const ids = rows.map((row) => row._id);
     const distinct = new Set(ids);
-    const deliveredFraction = Number((delivered / MAX_DOCUMENTS_PER_USER).toFixed(4));
+    const deliveredFraction = Number((examined / MAX_DOCUMENTS_PER_USER).toFixed(4));
     const leakedProjection = rows.filter(
       (row) => row.objectKey !== undefined || row.userId !== undefined,
     ).length;
@@ -154,7 +153,7 @@ describe('a document list at MAX_DOCUMENTS_PER_USER', () => {
       pagesRead: run.result.length,
       rowsReturned: rows.length,
       distinctRowsReturned: distinct.size,
-      documentsDelivered: delivered,
+      documentsExamined: examined,
       deliveredFraction,
       durationMs: run.durationMs,
       rssGrowthMb: run.rssGrowthMb,
@@ -181,8 +180,8 @@ describe('a document list at MAX_DOCUMENTS_PER_USER', () => {
     expect(distinct.size).toBe(MAX_DOCUMENTS_PER_USER);
     expect([...distinct].sort()).toEqual([...seededIds].sort());
 
-    // THE FIRST NEGATIVE. The handler did not read the account per page: mongod
-    // delivered a little over one account in total, not one per request.
+    // THE FIRST NEGATIVE. No page read the account: mongod read about one account in
+    // total, not one per request. (`deliveredFraction` is the budget's older name.)
     expect(deliveredFraction).toBeLessThan(budget.deliveredFraction);
 
     // THE SECOND NEGATIVE. `DOCUMENT_PROJECTION` still strips the two columns that

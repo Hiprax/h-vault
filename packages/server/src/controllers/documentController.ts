@@ -26,7 +26,7 @@ import { config } from '../config/index.js';
 import { SESSION_INVALID_MESSAGE } from '../constants/index.js';
 import { DOCUMENT_PART_RETRY_ALLOWANCE } from '../middleware/rateLimiter.js';
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
-import { Document, type IDocument } from '../models/Document.js';
+import { DOCUMENT_LIST_INDEX, Document, type IDocument } from '../models/Document.js';
 import { DocumentUpload, type IDocumentUpload } from '../models/DocumentUpload.js';
 import { DocumentUploadAbort } from '../models/DocumentUploadAbort.js';
 import { Folder } from '../models/Folder.js';
@@ -40,6 +40,7 @@ import {
 import type { StoragePart, StorageRangeRead } from '../services/storage/types.js';
 import { buildObjectKey, expectedPartSize, segmentRange } from '../utils/documentObjects.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
+import { sendListPage } from '../utils/listPages.js';
 import { createStorageBreaker } from '../utils/storageBreaker.js';
 import { isDefiniteWriteFailure } from '../utils/vaultQuota.js';
 import {
@@ -566,51 +567,34 @@ type CompletionOutcome =
     };
 
 /**
- * One page of documents and the pagination envelope that describes it, for the
- * two list endpoints.
- *
- * Shared because the two lists differ in exactly two things and both are
- * arguments: the predicate that decides whose rows they are, and the column they
- * sort by. Everything else — the projection, the skip/limit arithmetic, the
- * `_id` tiebreak, the `totalPages` calculation and the envelope's shape — is one
- * decision, and a second copy of it is a second place for a page size or a sort
- * order to drift.
+ * One page of documents, for the two list endpoints. They differ in the predicate that
+ * decides whose rows they are and the column they sort by; everything else (the
+ * two-step read, the `_id` tiebreak, the envelope) is `sendListPage`'s, shared with the
+ * vault's lists.
  *
  * `sortBy` is NOT re-checked against an allowlist here. Each route declares it as
  * a `z.enum([...])` and `validate(schema, 'query')` REPLACES `req.query` with the
  * parsed result, so the enum IS the allowlist and the two enums differ (`deletedAt`
- * is meaningless on an active row, `favorite` on a trashed one) — a mirrored array
+ * is meaningless on an active row, `favorite` on a trashed one): a mirrored array
  * here would have to be their union, which is wider than either route allows.
- *
- * The `_id` tiebreak is a correctness fix rather than tidiness. Pagination is
- * `skip`/`limit`, so the order has to be TOTAL: two documents sharing an
- * `updatedAt` — or, on `favorite`, the thousands sharing a boolean — may otherwise
- * come back in a different order on each request, and a row that moves across the
- * page boundary between two requests is one the client either sees twice or never
- * sees at all.
  */
 async function sendDocumentPage(
   res: Response,
   filter: Record<string, unknown>,
-  query: { page: number; limit: number; sortBy: string; sortOrder: string },
+  query: { page: number; limit: number; sortBy: string; sortOrder: 'asc' | 'desc' },
+  label: string,
 ): Promise<void> {
   const { page, limit, sortBy, sortOrder } = query;
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-
-  const [documents, total] = await Promise.all([
-    Document.find(filter)
-      .select(DOCUMENT_PROJECTION)
-      .sort({ [sortBy]: sortDirection, _id: sortDirection })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean(),
-    Document.countDocuments(filter),
-  ]);
-
-  res.status(200).json({
-    success: true,
-    data: documents,
-    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+  await sendListPage(res, {
+    model: Document,
+    filter,
+    sortBy,
+    sortOrder,
+    page,
+    limit,
+    projection: DOCUMENT_PROJECTION,
+    index: DOCUMENT_LIST_INDEX,
+    label,
   });
 }
 
@@ -2174,10 +2158,10 @@ async function discardUnnamedObject(
 // `{ userId }` rather than by `_id` alone, so a foreign id and an id that never
 // existed produce the same 404 and neither enumerates another account.
 //
-// None of them is rate-limited beyond `generalAuthLimiter`, except the segment
-// stream, which carries `documentReadLimiter`: one download is one request per
-// segment, so it is the only read whose volume scales with the operator's own
-// size cap.
+// The JSON reads carry `generalAuthLimiter`, and the segment stream
+// `documentReadLimiter`: one download is one request per segment, so it is the only
+// read whose volume scales with the operator's own size cap. The two lists also hold
+// one of the list-read slots while a page is sent (`middleware/listReadAdmission.ts`).
 
 /**
  * `GET /documents` — the caller's active documents, paginated.
@@ -2196,10 +2180,10 @@ export const listDocuments = catchAsync(async (req: Request, res: Response): Pro
   // `vaultController.listItems` uses, so the two lists cannot come to mean
   // different things by "active".
   const filter: Record<string, unknown> = { userId, deletedAt: null };
-  if (folderId !== undefined) filter.folderId = folderId;
-  if (favorite !== undefined) filter.favorite = favorite;
+  if (folderId !== undefined) filter.folderId = { $eq: folderId };
+  if (favorite !== undefined) filter.favorite = { $eq: favorite };
 
-  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder });
+  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder }, 'Document list page');
 });
 
 /**
@@ -2218,9 +2202,13 @@ export const listDocumentTrash = catchAsync(async (req: Request, res: Response):
   const userId = getUserId(req);
   const { page, limit, sortBy, sortOrder } = req.query as unknown as ListDocumentTrashInput;
 
-  const filter = { userId, deletedAt: { $exists: true, $ne: null } };
-
-  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder });
+  // Without `$exists`, which would have the database read every row to answer it.
+  await sendDocumentPage(
+    res,
+    { userId, deletedAt: { $ne: null } },
+    { page, limit, sortBy, sortOrder },
+    'Document trash page',
+  );
 });
 
 /**

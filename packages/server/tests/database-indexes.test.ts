@@ -217,6 +217,24 @@ describe('Database indexes', () => {
   });
 
   describe('VaultItem model indexes', () => {
+    it('should have one index holding every field a list filters or sorts by', async () => {
+      await VaultItem.ensureIndexes();
+      const indexes = await VaultItem.collection.indexes();
+
+      expect(indexes.map((idx) => JSON.stringify(idx.key))).toContain(
+        JSON.stringify({
+          userId: 1,
+          deletedAt: 1,
+          updatedAt: -1,
+          _id: -1,
+          createdAt: 1,
+          itemType: 1,
+          favorite: 1,
+          folderId: 1,
+        }),
+      );
+    });
+
     it('should have a compound index on (userId, itemType)', async () => {
       await VaultItem.ensureIndexes();
       const indexes = (await VaultItem.collection.indexes()) as {

@@ -14,6 +14,8 @@ import type {
   IVaultItemResponse,
   PaginatedResponse,
 } from '@hvault/shared';
+import { requestListPage } from '../../lib/listPage';
+import { SessionOwnershipError } from '../../lib/sessionOwnership';
 import { listFoldersApi, listItemsApi, listTrashApi } from '../api/vaultApi';
 import {
   DOCUMENT_PAGE_SIZE,
@@ -37,17 +39,25 @@ const ITEM_PAGE_SIZE = 200;
  * derived from how many rows an account can actually hold). A reply whose
  * `totalPages` is not a finite number fails with `failure` rather than ending the
  * walk early: a list cut short is the one answer neither caller can survive.
+ *
+ * `stillOwned` says whether the session the rows are read for is still the one held.
+ * It is asked when a refused page is about to be asked for again
+ * (`lib/listPage.ts`); if it is not, the walk ends with a `SessionOwnershipError`,
+ * never with the rows so far.
  */
 export async function enumerateRows<T>(
   request: (page: number) => Promise<{ data: PaginatedResponse<T> }>,
   failure: string,
+  stillOwned: () => boolean,
   maxPages = Number.POSITIVE_INFINITY,
 ): Promise<T[]> {
   const rows: T[] = [];
   let page = 1;
   let totalPages: number;
   do {
-    const body = (await request(page)).data;
+    const response = await requestListPage(() => request(page), stillOwned);
+    if (response === null) throw new SessionOwnershipError('stale');
+    const body = response.data;
     if (!body.success || !Number.isFinite(body.pagination.totalPages)) throw new Error(failure);
     totalPages = Math.min(body.pagination.totalPages, maxPages);
     rows.push(...body.data);
@@ -60,15 +70,17 @@ export async function enumerateRows<T>(
  * Every item the account holds: the active list, then the trash. A trashed item is
  * sealed under the same vault key as an active one and can still be restored.
  */
-export async function enumerateItemRows(): Promise<IVaultItemResponse[]> {
+export async function enumerateItemRows(stillOwned: () => boolean): Promise<IVaultItemResponse[]> {
   return [
     ...(await enumerateRows(
       (page) => listItemsApi({ page, limit: ITEM_PAGE_SIZE }),
       'Failed to fetch vault items',
+      stillOwned,
     )),
     ...(await enumerateRows(
       (page) => listTrashApi({ page, limit: ITEM_PAGE_SIZE }),
       'Failed to fetch trash items',
+      stillOwned,
     )),
   ];
 }
@@ -88,16 +100,20 @@ export async function listAllFolderRows(): Promise<IFolderResponse[]> {
  * check need the opposite of both: no metadata is opened (it is sealed under the
  * document's own key, which a rotation only rewraps), and no row is ever dropped.
  */
-export async function enumerateAllDocumentRows(): Promise<DocumentResponse[]> {
+export async function enumerateAllDocumentRows(
+  stillOwned: () => boolean,
+): Promise<DocumentResponse[]> {
   return [
     ...(await enumerateRows(
       (page) => listDocumentsApi({ page, limit: DOCUMENT_PAGE_SIZE }),
       'Failed to fetch documents',
+      stillOwned,
       MAX_DOCUMENT_PAGES,
     )),
     ...(await enumerateRows(
       (page) => listDocumentTrashApi({ page, limit: DOCUMENT_PAGE_SIZE }),
       'Failed to fetch documents',
+      stillOwned,
       MAX_DOCUMENT_PAGES,
     )),
   ];

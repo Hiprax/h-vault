@@ -43,6 +43,7 @@ import {
   deleteFolderApi,
   listTrashApi,
 } from '../services/api/vaultApi.js';
+import { requestListPage } from '../lib/listPage.js';
 import {
   vaultItemDataSchemas,
   vaultItemResponseSchema,
@@ -1043,7 +1044,11 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
           // append to state so the UI can render rows progressively while
           // later pages are still being fetched.
           do {
-            const response = await listItemsApi({ page: currentPage, limit: PAGE_SIZE });
+            const response = await requestListPage(
+              () => listItemsApi({ page: currentPage, limit: PAGE_SIZE }),
+              () => myGeneration === fetchItemsGeneration,
+            );
+            if (response === null) return;
             const result = response.data;
             if (!result.success) throw new Error('Failed to fetch vault items');
             // Drop page results from a superseded fetch so they cannot
@@ -1221,7 +1226,11 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
 
         try {
           do {
-            const response = await listTrashApi({ page: currentPage, limit: PAGE_SIZE });
+            const response = await requestListPage(
+              () => listTrashApi({ page: currentPage, limit: PAGE_SIZE }),
+              () => myGeneration === fetchTrashGeneration,
+            );
+            if (response === null) return;
             const trashResult = response.data;
             if (!trashResult.success) throw new Error('Failed to fetch trash items');
             if (myGeneration !== fetchTrashGeneration) return;

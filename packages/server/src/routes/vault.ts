@@ -5,6 +5,7 @@ import { validateObjectId } from '../middleware/validateObjectId.js';
 import {
   heavyOpLimiter,
   passwordVerifyLimiter,
+  vaultItemReadLimiter,
   vaultItemWriteLimiter,
   vaultListLimiter,
 } from '../middleware/rateLimiter.js';
@@ -19,6 +20,7 @@ import {
   holdingAccountBodySlot,
   parseAccountJsonBody,
 } from '../middleware/accountBodyAdmission.js';
+import { holdListReadSlot, holdingListReadSlot } from '../middleware/listReadAdmission.js';
 import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
 import {
   listVaultItemsSchema,
@@ -63,9 +65,24 @@ router.use(authenticate);
 
 // ── Item CRUD ────────────────────────────────────────────────────────
 
-router.get('/items', vaultListLimiter, validate(listVaultItemsSchema, 'query'), listItems);
-router.get('/items/trash', vaultListLimiter, validate(listTrashSchema, 'query'), listTrash);
-router.get('/items/:id', validateObjectId(), getItem);
+// A list page holds one of the list-read slots while it is sent, which every list route
+// shares (`middleware/listReadAdmission.ts`). Taken after the query is validated: a
+// request that is going to be refused costs no slot.
+router.get(
+  '/items',
+  vaultListLimiter,
+  validate(listVaultItemsSchema, 'query'),
+  holdListReadSlot,
+  holdingListReadSlot(listItems),
+);
+router.get(
+  '/items/trash',
+  vaultListLimiter,
+  validate(listTrashSchema, 'query'),
+  holdListReadSlot,
+  holdingListReadSlot(listTrash),
+);
+router.get('/items/:id', vaultItemReadLimiter, validateObjectId(), getItem);
 // Every item mutation writes an audit row that is kept for 365 days, so each one
 // carries `vaultItemWriteLimiter` (per user; see its docblock for why it is not
 // `generalAuthLimiter`: the client's bulk actions send one of these per row).

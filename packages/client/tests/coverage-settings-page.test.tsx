@@ -3062,6 +3062,69 @@ describe('SettingsPage — error paths and branches', () => {
     expect(useAuthStore.getState().vaultKey).toBe(OLD_VAULT_KEY);
   });
 
+  it.each([
+    ['locked', 'items', null, mockListItems],
+    ['replaced by another sign-in', 'items', { key: 'someone-elses-key' }, mockListItems],
+    ['replaced by another sign-in', 'documents', { key: 'someone-elses-key' }, mockListDocuments],
+  ])(
+    'ends silently, sending nothing, when its session was %s while a refused page of the %s waited',
+    async (_label, _list, heldNow, refusedList) => {
+      mockReadDocumentsConfigFresh.mockResolvedValue({ enabled: true });
+      // The server had no room for the page; a second later the walk would ask again,
+      // with whichever sign-in the tab holds by then.
+      // The rotation has read the profile once by then, to judge the key it holds.
+      let profileReads = Number.NaN;
+      refusedList.mockImplementation(() => {
+        useAuthStore.setState({ vaultKey: heldNow as never });
+        profileReads = mockGetProfileApi.mock.calls.length;
+        return Promise.reject(
+          Object.assign(new Error('busy'), { isAxiosError: true, response: { status: 503 } }),
+        );
+      });
+      await renderSettings();
+
+      await confirmRotation();
+      await waitFor(
+        () => {
+          expect(cs.clearCryptoKey).toHaveBeenCalledWith(NEW_VAULT_KEY);
+        },
+        { timeout: 10_000 },
+      );
+
+      expect(refusedList).toHaveBeenCalledTimes(1);
+      expect(mockBulkReEncrypt).not.toHaveBeenCalled();
+      // Nobody is told about it, and the session now in the tab is not read into this page.
+      expect(mockToast).not.toHaveBeenCalled();
+      expect(mockGetProfileApi.mock.calls.length).toBe(profileReads);
+      expect(useAuthStore.getState().vaultKey).toBe(heldNow);
+    },
+  );
+
+  it('carries on, with every row, when a refused page is answered the second time', async () => {
+    mockReadDocumentsConfigFresh.mockResolvedValue({ enabled: true });
+    const busy = Object.assign(new Error('busy'), {
+      isAxiosError: true,
+      response: { status: 503 },
+    });
+    mockListItems.mockRejectedValueOnce(busy);
+    mockListDocuments.mockRejectedValueOnce(busy);
+    await renderSettings();
+
+    await confirmRotation();
+
+    await waitFor(
+      () => {
+        expect(mockToast).toHaveBeenCalledWith(
+          expect.objectContaining({ title: 'Vault key rotated successfully' }),
+        );
+      },
+      { timeout: 10_000 },
+    );
+    expect(mockListItems).toHaveBeenCalledTimes(2);
+    expect(mockListDocuments).toHaveBeenCalledTimes(2);
+    expect(mockBulkReEncrypt).toHaveBeenCalledTimes(1);
+  });
+
   it('writes no key into a session that moved on to another key while the rotation committed', async () => {
     // Unlocked, but no longer the session that started the rotation (a sign-in
     // elsewhere in this tab replaced its key): the adoption is not this one's.

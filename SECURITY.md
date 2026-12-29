@@ -917,11 +917,26 @@ within a deadline derived from its size (128 KiB/s plus 30 seconds) is cut off, 
 stops reading cannot hold a slot for longer than that. What this does not bound: two accounts can
 still occupy both slots of a process for up to that deadline each, which delays other accounts'
 downloads without refusing them. A transfer that is cut off or fails is recorded in the audit log
-as not completed; part of the file may still have reached the client. The vault item and trash
-lists are streamed the same way and limited to 3,100 pages per account per 15 minutes: the app
+as not completed; part of the file may still have reached the client. The vault's lists are limited to 3,100 pages per account per 15 minutes: the app
 re-reads the whole vault each time its vault page opens, so that is one visit to the largest
-vault every fifteen seconds. The limit bounds how fast one account can make the server read and
-send whole pages, not how many it reads at once.
+vault every fifteen seconds. Reading a single item has a budget of the same size, of its own.
+
+The four lists (vault items, documents and both trashes) have **a budget of their own for how many
+pages are sent at once: 40 per server process, eight per account**. A page past the account's
+share is refused with 503 and `Retry-After`, and so is one that waited ten seconds for the
+process's; behind the Docker stack's inner Nginx that answer arrives as a 502 without the header, and
+the app asks once more after a second on either. A page is read in two steps, its ids from an index
+and then its rows four at a time, each batch written before the next is read, so a page costs the
+database its own rows rather than the whole vault, and a client that reads slowly keeps four rows in
+the server's memory. A client that
+stops reading is cut off once 60 seconds, plus the time the bytes it has taken need at 128 KiB/s,
+have passed since its page began: about a minute for an ordinary page, and about 25 minutes for one
+filled with the largest entries the app can write. Those figures hold only for entries the app
+itself wrote. An account that stores others through the API can make pages that keep a slot for many
+hours, each holding tens of megabytes in memory or more, instead of the 3.6 MB of four of the app's
+largest entries. What this does not bound: five or more accounts acting together can hold all 40
+slots until those deadlines pass, and other accounts' lists are refused meanwhile. The folder
+list (at most 500 small rows) is answered whole and holds no slot.
 
 ### How much one account can store
 

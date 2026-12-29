@@ -82,6 +82,11 @@ const migrations: MigrationDefinition[] = [
     name: 'unverified-reaper-index',
     up: migrateUnverifiedReaperIndex,
   },
+  {
+    version: 8,
+    name: 'list-page-indexes',
+    up: buildListPageIndexes,
+  },
 ];
 
 /** How long migration v3 may spend installing counters before it leaves the rest. */
@@ -329,6 +334,39 @@ async function migrateUnverifiedReaperIndex(): Promise<void> {
       logger.info(`Migration v7: dropped users.${index.name}`);
     } catch (error: unknown) {
       if (!hasCode(error, INDEX_NOT_FOUND)) throw error;
+    }
+  }
+}
+
+/**
+ * v8 — the two indexes the list pages are read by (SEC-34).
+ *
+ * Production runs with `autoIndex` off, and until its index exists a list answers by
+ * reading every row of the account, as it always did (`utils/listPages.ts` asks again
+ * without the hint). Nothing is dropped: the shorter indexes still serve other reads.
+ * The specs are literals, the ones the models declare, and
+ * `tests/list-page-indexes-migration.test.ts` holds the two together.
+ */
+async function buildListPageIndexes(): Promise<void> {
+  const vaultItems = mongoose.connection.collection('vault_items');
+  const documents = mongoose.connection.collection('documents');
+  const sharedKeys = { userId: 1, deletedAt: 1, updatedAt: -1, _id: -1, createdAt: 1 } as const;
+  const builds = [
+    () =>
+      vaultItems.createIndex(
+        { ...sharedKeys, itemType: 1, favorite: 1, folderId: 1 },
+        undefined,
+        undefined,
+      ),
+    () => documents.createIndex({ ...sharedKeys, favorite: 1, folderId: 1 }, undefined, undefined),
+  ];
+  for (const build of builds) {
+    try {
+      await build();
+    } catch (error: unknown) {
+      if (!hasCode(error, INDEX_OPTIONS_CONFLICT) && !hasCode(error, INDEX_KEY_SPECS_CONFLICT)) {
+        throw error;
+      }
     }
   }
 }

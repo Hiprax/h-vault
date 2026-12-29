@@ -13,6 +13,7 @@
  * judged, and the server deletes it only while they are unchanged.
  */
 import type { IUserProfile, ItemType, PurgeUnreadableInput } from '@hvault/shared';
+import { useAuthStore } from '../../stores/authStore';
 import { getProfileApi } from '../api/userApi';
 import { readDocumentsConfigFresh } from '../api/configApi';
 import { holdsAccountVaultKey, type WrappedVaultKey } from '../crypto/accountVaultKey';
@@ -105,6 +106,7 @@ export async function scanUnreadableEntries(
   if (profile.interruptedRotation === true) return { kind: 'interrupted-rotation' };
 
   const keys = [vaultKey];
+  const stillOwned = (): boolean => useAuthStore.getState().vaultKey === vaultKey;
   const scan: UnreadableScan = {
     wrapper,
     items: [],
@@ -113,7 +115,7 @@ export async function scanUnreadableEntries(
     documents: 0,
   };
 
-  for (const item of await enumerateItemRows()) {
+  for (const item of await enumerateItemRows(stillOwned)) {
     const verdict = await classifyItem(item, keys);
     if (verdict === 'unreadable') {
       scan.items.push({
@@ -143,7 +145,7 @@ export async function scanUnreadableEntries(
   const documentsConfig = await readDocumentsConfigFresh();
   if (documentsConfig === null) throw new Error('Could not confirm whether documents are stored');
   if (documentsConfig.enabled) {
-    for (const row of await enumerateAllDocumentRows()) {
+    for (const row of await enumerateAllDocumentRows(stillOwned)) {
       const opened = await unwrapDekUnderAnyKey(row, keys);
       if (opened === null) {
         scan.documents += 1;

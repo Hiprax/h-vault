@@ -150,3 +150,42 @@ describe('the list routes are budgeted per account, apart from logout', () => {
     expect(res.status).toBe(200);
   });
 });
+
+describe('reading one item has a budget of its own, per account', () => {
+  const itemPath = '/api/v1/vault/items/65a1b2c3d4e5f60718293a4b';
+
+  beforeEach(async () => {
+    await rateLimits().deleteMany({});
+  });
+
+  it('counts against item-read:<user> and nothing else', async () => {
+    const app = createApp();
+    const user = await createTestUser();
+    const auth = authHeader(user.accessToken);
+    // No such item: the read is counted whatever it finds.
+    expect((await request(app).get(itemPath).set('Authorization', auth)).status).toBe(404);
+    const counted = await counters();
+    expect([...counted.entries()]).toEqual([[`item-read:${user.id}`, 1]]);
+  });
+
+  it('refuses the read past the list ceiling, and spends nobody else’s budget', async () => {
+    const app = createApp();
+    const user = await createTestUser();
+    const other = await createTestUser();
+    const auth = authHeader(user.accessToken);
+    await seedCounter(`item-read:${user.id}`, VAULT_LIST_RATE_LIMIT_MAX - 1);
+
+    expect((await request(app).get(itemPath).set('Authorization', auth)).status).toBe(404);
+    expect((await request(app).get(itemPath).set('Authorization', auth)).status).toBe(429);
+    // The list, the other account and the logout are untouched by it.
+    expect((await request(app).get('/api/v1/vault/items').set('Authorization', auth)).status).toBe(
+      200,
+    );
+    const otherRead = await request(app)
+      .get(itemPath)
+      .set('Authorization', authHeader(other.accessToken));
+    expect(otherRead.status).toBe(404);
+    const logout = await request(app).post('/api/v1/auth/logout').set('Authorization', auth);
+    expect(logout.status).toBe(200);
+  });
+});

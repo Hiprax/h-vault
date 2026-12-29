@@ -62,6 +62,7 @@ vi.mock('../../src/components/ui/Toast', () => ({
 }));
 
 import { UnreadableEntriesCard } from '../../src/components/settings/UnreadableEntriesCard';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
 import { useAuthStore } from '../../src/stores/authStore';
 import { useUIStore } from '../../src/stores/uiStore';
 import type { UnreadableScan } from '../../src/services/vault/unreadableEntries';
@@ -401,6 +402,20 @@ describe('UnreadableEntriesCard: the check', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Too many requests, try again later');
     expect(screen.queryByText('Every entry opens with your current key.')).toBeNull();
+  });
+
+  it('says nothing about a check that failed because its session ended', async () => {
+    mockScan.mockImplementation(() => {
+      useAuthStore.setState({ vaultKey: null });
+      return Promise.reject(new SessionOwnershipError('stale'));
+    });
+    renderCard();
+    await check();
+
+    expect(screen.getByRole('button', { name: 'Check entries' })).toBeEnabled();
+    expect(mockScan).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/could not finish/i)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('drops a result the moment the store holds another key', async () => {

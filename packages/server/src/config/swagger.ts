@@ -517,8 +517,32 @@ const PRIOR_IV_DESCRIPTION =
 const ROW_CHANGED_SINCE_READ_CONFLICT =
   ' The same status, carrying no `data`, also answers a request naming a row whose stored IVs are no longer its prior ones: an edit on another device or tab saved after the page read the vault. No entry was changed (without transactions, a refusal that arrives after the rotation started writing also leaves its new key stored as an interrupted rotation, which finishing it completes); re-read the vault and retry.';
 
+/** How a list page is read and sent, for all four list routes. */
+const LIST_PAGE_SENDING =
+  'A page is sent as it is read from the database, four rows at a time, in the order asked for with the row id breaking ties. An entry that leaves the list while its page is being sent is left out of it, so a page can be shorter than `pagination` says: walk by `totalPages`, never by the length of a page. A client that stops reading is cut off: it has 60 seconds plus the time the bytes it has taken need at 128 KiB per second.';
+
+/** What a list answers when there is no room to send one more. */
+const LIST_READ_BUSY_TEXT =
+  'this account already has eight list pages being sent by this server process (vault items, documents and both trashes together), or the server has as many as it sends at once and none finished within ten seconds; `Retry-After` says to try again in a second';
+const LIST_READ_BUSY_HEADERS = {
+  'Retry-After': {
+    description: 'Seconds to wait before asking for the page again.',
+    schema: { type: 'integer', example: 1 },
+  },
+};
+const VAULT_LIST_BUSY = {
+  ...errorResponse(`No room to send one more list: ${LIST_READ_BUSY_TEXT}.`),
+  headers: LIST_READ_BUSY_HEADERS,
+};
+const DOCUMENT_LIST_BUSY = {
+  ...errorResponse(
+    `Either ${LIST_READ_BUSY_TEXT}, or no object storage is configured on this deployment (which GET /config advertises), which carries no \`Retry-After\`. In production both bodies are redacted to their status text, so the header is what tells them apart; the inner Nginx of the Docker deployment answers 502 without it in place of either.`,
+  ),
+  headers: LIST_READ_BUSY_HEADERS,
+};
+
 /** The list budget both vault list routes share, quoted from its constant. */
-const VAULT_LIST_BUDGET = `Rate limited: 3,100 req/user per 15 min, one budget shared by this route and the other vault list route (one full read of the largest vault every fifteen seconds). A page is sent as it is read from the database, in batches of 16 rows; its rows, their order and \`pagination\` are exactly what the query returns.`;
+const VAULT_LIST_BUDGET = `Rate limited: 3,100 req/user per 15 min, one budget shared by this route and the other vault list route (one full read of the largest vault every fifteen seconds). ${LIST_PAGE_SENDING}`;
 
 /**
  * The admission every heavy response shares (download, trigger, export), and the
@@ -2461,7 +2485,8 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'List documents',
         description:
-          "The caller's own documents that are not in the trash, paginated. The server cannot sort by name — the name lives inside encryptedMeta and it never sees it — so the sort keys are the three columns it does hold, and the document id breaks ties so that skip/limit pagination has a total order and a row cannot slip across a page boundary between two requests.",
+          "The caller's own documents that are not in the trash, paginated. The server cannot sort by name — the name lives inside encryptedMeta and it never sees it — so the sort keys are the three columns it does hold, and the document id breaks ties so that skip/limit pagination has a total order and a row cannot slip across a page boundary between two requests. " +
+          LIST_PAGE_SENDING,
         security: [{ bearerAuth: [] }],
         parameters: [
           ...LIST_PAGE_PARAMS,
@@ -2494,6 +2519,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: pageEnvelope('Paginated documents', '#/components/schemas/DocumentResponse'),
           ...DOCUMENT_INPUT_ERRORS,
+          503: DOCUMENT_LIST_BUSY,
         },
       },
     },
@@ -2503,7 +2529,8 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'List trashed documents',
         description:
-          'Documents this account has moved to the trash, paginated and sorted by deletion time by default. A trashed document still occupies its object in the bucket and still counts against the storage quota reported by GET /documents/usage, so recovering that space needs a permanent delete rather than a trash.',
+          'Documents this account has moved to the trash, paginated and sorted by deletion time by default. A trashed document still occupies its object in the bucket and still counts against the storage quota reported by GET /documents/usage, so recovering that space needs a permanent delete rather than a trash. ' +
+          LIST_PAGE_SENDING,
         security: [{ bearerAuth: [] }],
         parameters: [
           ...LIST_PAGE_PARAMS,
@@ -2523,6 +2550,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: pageEnvelope('Paginated trashed documents', '#/components/schemas/DocumentResponse'),
           ...DOCUMENT_INPUT_ERRORS,
+          503: DOCUMENT_LIST_BUSY,
         },
       },
     },
@@ -3332,6 +3360,7 @@ export const swaggerSpec: JsonObject = {
           200: pageEnvelope('Paginated vault items', '#/components/schemas/VaultItemResponse'),
           401: { $ref: '#/components/responses/Unauthorized' },
           429: { $ref: '#/components/responses/RateLimited' },
+          503: VAULT_LIST_BUSY,
         },
       },
       post: {
@@ -3379,6 +3408,7 @@ export const swaggerSpec: JsonObject = {
           200: pageEnvelope('Paginated trashed items', '#/components/schemas/VaultItemResponse'),
           401: { $ref: '#/components/responses/Unauthorized' },
           429: { $ref: '#/components/responses/RateLimited' },
+          503: VAULT_LIST_BUSY,
         },
       },
     },
@@ -3530,12 +3560,14 @@ export const swaggerSpec: JsonObject = {
         operationId: 'getVaultItem',
         tags: ['Vault'],
         summary: 'Get vault item',
-        description: 'Returns a single vault item by ID.',
+        description:
+          'Returns a single vault item by ID. Rate limited: 3,100 req/user per 15 min, a budget of its own.',
         security: [{ bearerAuth: [] }],
         parameters: [ID_PATH_PARAM],
         responses: {
           200: jsonEnvelope('Vault item', { $ref: '#/components/schemas/VaultItemResponse' }),
           401: { $ref: '#/components/responses/Unauthorized' },
+          429: { $ref: '#/components/responses/RateLimited' },
           404: { $ref: '#/components/responses/NotFound' },
         },
       },

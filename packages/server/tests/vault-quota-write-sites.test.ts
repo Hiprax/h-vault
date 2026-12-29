@@ -125,6 +125,11 @@ const ACCOUNTED_SITES: Record<string, { count: number; reason: string }> = {
     count: 1,
     reason: 'migration v5 (F-12), as for vault_items',
   },
+  "utils/migrations.ts#buildListPageIndexes#acquire mongoose.connection.collection('vault_items')":
+    {
+      count: 1,
+      reason: 'migration v8 (SEC-34): builds the list index; it writes no row',
+    },
   "utils/migrations.ts#backfillVaultRowCounters#acquire mongoose.connection.collection('vault_items')":
     {
       count: 1,

@@ -700,6 +700,18 @@ export const MAX_IN_FLIGHT_HEAVY_RESPONSES = 2;
 // never hold every slot.
 export const MAX_IN_FLIGHT_HEAVY_RESPONSES_PER_USER = 1;
 
+// List pages (`GET /vault/items`, `/vault/items/trash`, `/documents`,
+// `/documents/trash`) the server sends concurrently, PER WORKER PROCESS, across all
+// users. A page is sent a few rows at a time, so what one unfinished page holds is
+// those rows, about 3.6 MB of the largest the app writes: forty of them are about 144 MB. A budget of
+// their own, never the heavy responses' one above: two slow readers would hold that
+// one, and with it every other account's vault. A request past this budget waits a
+// few seconds and is then answered 503, as one past the share below is at once.
+export const MAX_IN_FLIGHT_LIST_READS = 40;
+// One account's share of the budget above: twice the four list walks (items, trash,
+// documents, document trash) one tab can have running at once.
+export const MAX_IN_FLIGHT_LIST_READS_PER_USER = 8;
+
 // The slowest sustained uplink this deployment stands behind, in bytes per second
 // (128 KiB/s is about 1 Mbit/s). It is not a throttle and nothing measures against
 // it: it is the DIVISOR that turns a byte budget into a deadline, and it is named
