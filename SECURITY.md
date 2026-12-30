@@ -1374,13 +1374,14 @@ isolated document, embedded as
   past 100,000 elements (50,000 for Markdown formatted unasked), 500,000 nodes, 1,000,000
   attributes, 512 levels of nesting (a page put together past them can end the tab), or attribute
   text out of proportion to the file; Markdown tables and JSON indentation are counted before they
-  are built, and so is the grid that the tables of a page would make, by `colspan` and `rowspan` or without them. And an SVG is drawn only when its button is pressed, because a kilobyte of it can take
-  longer than anyone waits and no rule recognises the harmless ones; one embedded in a document's
-  `srcset` is left out. What remains: time still grows with size, so a web page near these limits,
-  or an ordinary one of several megabytes, takes seconds, and WebKit (Safari) can take half a minute
-  or more for one list, or one paragraph of quotations, of 80,000 parts; a file you ask to have formatted can take
-  longer, and a drawing you ask for can hold the page until you close the tab. Your stored data is
-  not affected by either.
+  are built, and so is the grid that the tables of a page would make, by `colspan` and `rowspan` or
+  without them. And an SVG is drawn only when its button is pressed, because a kilobyte of it can
+  take longer than anyone waits and no rule recognises the harmless ones; one embedded in a
+  document's `srcset` is left out. What remains: time still grows with size, so a web page near these
+  limits, or an ordinary one of several megabytes, takes seconds, and WebKit (Safari) can take half a
+  minute or more for one list, or one paragraph of quotations, of 80,000 parts; a file you ask to
+  have formatted can take longer, and a drawing you ask for can hold the page until you close the
+  tab. Your stored data is not affected by either.
 - **PDF and Office formats are download-only, deliberately.** Carrying a PDF renderer would have
   meant a large parser with the history above, plus a worker and a WebAssembly module fetched by
   URL — which would have forced `connect-src` and `worker-src` open for every other format too.

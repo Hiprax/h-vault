@@ -4,8 +4,9 @@
  * `hppx` reports every polluted request through `console.warn` unless told not to,
  * with the whole path of every repeated name, for requests that anybody can send and
  * nothing refuses. In the shipped stack the console IS the container's log, a window
- * of 30 MB, so enough of them pushed out everything it held, the evidence of an attack included. The health route is used
- * because the request log leaves it out, so that any line at all is one too many.
+ * of 30 MB, so enough of them pushed out everything it held, the evidence of an attack
+ * included. The health route is used because the request log leaves it out, so that any
+ * line at all is one too many.
  *
  * Every request here goes through the real application, and each case also asserts
  * that the protection itself still works: the values are still collapsed.

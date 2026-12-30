@@ -19,6 +19,8 @@ import {
   MAX_VAULT_KEY_IV_LENGTH,
   MAX_VAULT_KEY_TAG_LENGTH,
   MAX_WRAPPED_VAULT_KEY_LENGTH,
+  registerSchema,
+  resetPasswordSchema,
   restoreBackupSchema,
   updateFolderSchema,
   updateVaultItemSchema,
@@ -1218,6 +1220,79 @@ describe('the answers the documentation names beyond the happy path', () => {
     expect(Object.keys(properties).sort()).toEqual(['data', 'success']);
     expect(properties['data']?.type).toBe('string');
   });
+
+  /**
+   * A wrapped vault key is sent with its IV in the plain field, or, when it is bound,
+   * with its IV inside the binding: neither field alone can be called required, and the
+   * ciphertext and tag always are. The lists are held to what the schemas refuse, so a
+   * field that stops being sent in one of the forms cannot stay required on paper.
+   */
+  const CREDENTIALS = { currentAuthHash: 'h', newAuthHash: 'n' };
+  const NEW_KEY = { newEncryptedVaultKey: 'k', newVaultKeyTag: 't' };
+  it.each([
+    [
+      'RegisterRequest',
+      registerSchema,
+      'vaultKey',
+      {
+        email: 'a@example.com',
+        authHash: 'h',
+        encryptedVaultKey: 'k',
+        vaultKeyTag: 't',
+        kdfIterations: 600_000,
+        kdfAlgorithm: 'PBKDF2-SHA256',
+      },
+      [],
+    ],
+    [
+      'ResetPasswordRequest',
+      resetPasswordSchema,
+      'newVaultKey',
+      { token: 'token', email: 'a@example.com', newAuthHash: 'n', ...NEW_KEY },
+      // Its own description says that it is required, and why the list does not.
+      ['email'],
+    ],
+    [
+      'ChangePasswordRequest',
+      changePasswordSchema,
+      'newVaultKey',
+      { ...CREDENTIALS, ...NEW_KEY },
+      [],
+    ],
+    [
+      'BulkReEncryptRequest',
+      bulkReEncryptSchema,
+      'newVaultKey',
+      { authHash: 'h', items: [], ...NEW_KEY },
+      [],
+    ],
+  ] as const)(
+    '%s requires on paper what the server requires of a wrapped key in both of its forms',
+    (component, schema, key, common, describedInstead) => {
+      const refusedWithout = (wrapperIv: Record<string, unknown>): string[] => {
+        const body: Record<string, unknown> = { ...common, ...wrapperIv };
+        expect(schema.safeParse(body).success).toBe(true);
+        return Object.keys(body).filter((field) => {
+          const { [field]: _omitted, ...rest } = body;
+          return !schema.safeParse(rest).success;
+        });
+      };
+      const plain = refusedWithout({ [`${key}Iv`]: 'iv' });
+      const bound = refusedWithout({
+        [`${key}Binding`]: { epochId: 'e'.repeat(22), generation: 1, iv: 'iv' },
+      });
+      // Each form needs its own place for the IV, so neither place is in the list.
+      expect(plain).toContain(`${key}Iv`);
+      expect(bound).toContain(`${key}Binding`);
+
+      const documented = (
+        swaggerSpec.components as { schemas: Record<string, { required?: string[] }> }
+      ).schemas[component]?.required;
+      expect([...(documented ?? []), ...describedInstead].sort()).toEqual(
+        plain.filter((field) => bound.includes(field)).sort(),
+      );
+    },
+  );
 
   it('documents the live wrapped vault key verify-unlock answers with, and keeps its other answers', () => {
     // The unlock derives the vault key from this `data`, so a client author must

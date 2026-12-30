@@ -506,8 +506,9 @@ describe('structurally valid but hostile documents', () => {
  *
  * The threshold is well above what a linear pass with worse constants at scale gives
  * (7x to 20x was measured when the parsers were driven at these sizes), and less than
- * half of the ~100x an accidentally quadratic pass produces. A pass that never ends is
- * the test's own timeout to catch.
+ * half of the ~100x an accidentally quadratic pass produces. A pass that never ends
+ * holds the worker, which no timeout inside it can interrupt: the deadline of the
+ * `fuzz` gate then ends the run as a failure, and a bare run of the file never ends.
  */
 const MAX_GROWTH_RATIO = 45;
 

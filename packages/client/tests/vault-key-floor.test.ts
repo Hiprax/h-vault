@@ -65,6 +65,7 @@ describe('which key is an older one', () => {
     ['one generation up', floor(A, 5), shown(A, 6, 'two'), false],
     ['one generation down', floor(A, 5), shown(A, 4, 'two'), true],
     ['the same generation of another key', floor(A, 5), shown(A, 5, 'two'), true],
+    ['another key at the start of an epoch', floor(A, 0), shown(A, 0, 'two'), true],
     ['a new epoch at its start', floor(A, 5), shown(B, 0, 'two'), false],
     ['an epoch that was left', floor(B, 0, { leftEpochs: [A] }), shown(A, 99, 'two'), true],
     ['unbound after unbound', floor('legacy', 0), shown('legacy', 0, 'two'), false],

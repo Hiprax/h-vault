@@ -1015,27 +1015,39 @@ const shiftedTotal = (total: number | null, by: 1 | -1): number | null =>
 // data unreachable for GC, but cannot guarantee immediate physical zeroing.
 // ---------------------------------------------------------------------------
 
+/**
+ * The state of a store that holds nothing: what it starts with, and what
+ * {@link VaultState.clearStore} goes back to. One definition, so a field added
+ * here cannot be left holding an earlier session's data. Built anew each time,
+ * so the two never share an array.
+ */
+const emptyVaultState = () =>
+  ({
+    items: [],
+    trashItems: [],
+    trashTotal: null,
+    trashTotalStale: false,
+    folders: [],
+    loading: false,
+    itemsLoading: false,
+    trashLoading: false,
+    itemsLoaded: 0,
+    itemsTotal: null,
+    decryptionFailures: 0,
+    lastDecryptionError: null,
+    filteredItemCount: null,
+    searchQuery: '',
+    selectedFolder: null,
+    selectedType: null,
+    showFavorites: false,
+    showTrash: false,
+    // Default sort matches the server default (updatedAt desc) for consistency
+    sortBy: 'dateModified',
+    sortOrder: 'desc',
+  }) satisfies Partial<VaultState>;
+
 export const useVaultStore = create<VaultState>()((set, get) => ({
-  items: [],
-  trashItems: [],
-  trashTotal: null,
-  trashTotalStale: false,
-  folders: [],
-  loading: false,
-  itemsLoading: false,
-  trashLoading: false,
-  itemsLoaded: 0,
-  itemsTotal: null,
-  decryptionFailures: 0,
-  lastDecryptionError: null,
-  searchQuery: '',
-  selectedFolder: null,
-  selectedType: null,
-  showFavorites: false,
-  showTrash: false,
-  // Default sort matches the server default (updatedAt desc) for consistency
-  sortBy: 'dateModified',
-  sortOrder: 'desc',
+  ...emptyVaultState(),
 
   // -----------------------------------------------------------------------
   // Fetch & decrypt all items (paginated — fetches all pages automatically)
@@ -1855,7 +1867,6 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
   // -----------------------------------------------------------------------
   // Client-side filtering
   // -----------------------------------------------------------------------
-  filteredItemCount: null,
   setFilteredItemCount: (count: number | null): void => {
     set({ filteredItemCount: count });
   },
@@ -2084,27 +2095,6 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // no secret, but a fresh session must not reuse the previous vault's scores.
     clearScoreCache();
 
-    set({
-      items: [],
-      trashItems: [],
-      trashTotal: null,
-      trashTotalStale: false,
-      folders: [],
-      loading: false,
-      itemsLoading: false,
-      trashLoading: false,
-      itemsLoaded: 0,
-      itemsTotal: null,
-      decryptionFailures: 0,
-      lastDecryptionError: null,
-      filteredItemCount: null,
-      searchQuery: '',
-      selectedFolder: null,
-      selectedType: null,
-      showFavorites: false,
-      showTrash: false,
-      sortBy: 'dateModified' as SortBy,
-      sortOrder: 'desc' as SortOrder,
-    });
+    set(emptyVaultState());
   },
 }));

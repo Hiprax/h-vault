@@ -41,10 +41,10 @@ import { boundTables } from './tables';
  *    existing TEXT into spans — it introduces no attribute a document controls.
  *    What it is given is bounded for the document as a whole, and it is loaded
  *    by a DYNAMIC import only when a block is left for it (see
- *    {@link boundHighlighting}), because it pulls the whole highlight.js common language set — measured at
- *    ~890 KiB, by a wide margin the largest thing this document can download —
- *    and the commonest preview of all, a README with no fenced code, needs none
- *    of it.
+ *    {@link boundHighlighting}), because it pulls the whole highlight.js common
+ *    language set — measured at ~890 KiB, by a wide margin the largest thing this
+ *    document can download — and the commonest preview of all, a README with no
+ *    fenced code, needs none of it.
  * 4. **Name every checkbox.** GFM renders a task list as a disabled
  *    `<input type="checkbox">` with the item's text beside it as a SIBLING, and
  *    the sanitizer rewrites every other surviving `<input>` into one of the same

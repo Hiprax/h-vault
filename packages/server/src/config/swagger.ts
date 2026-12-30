@@ -288,6 +288,14 @@ const VAULT_KEY_BINDING_REQUEST = {
   },
 };
 
+/** The wrapped vault key sent with a reset, a rotation or a password change. */
+const NEW_VAULT_KEY_PROPERTIES = {
+  newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
+  newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
+  newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+  newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
+};
+
 const VAULT_KEY_FORMAT_PROPERTY = {
   type: 'integer',
   enum: [VAULT_KEY_FORMAT],
@@ -918,10 +926,7 @@ export const swaggerSpec: JsonObject = {
               "REQUIRED by the server (400 when absent), and listed as optional here only because this document once omitted it. It must be the account's address (400 `EMAIL_MISMATCH` otherwise), because the email is the salt the new keys were derived with: keys derived from any other address would never open the vault.",
           },
           newAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
-          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
+          ...NEW_VAULT_KEY_PROPERTIES,
         },
       },
       UnlockAccountRequest: {
@@ -1175,7 +1180,7 @@ export const swaggerSpec: JsonObject = {
           discardPendingVaultKey: {
             type: 'boolean',
             description:
-              'Abandon an interrupted rotation instead of finishing it. While the account holds a pending vault-key wrapper, the only rotation accepted is one whose newEncryptedVaultKey IS that wrapper, because entries re-encrypted before the interruption are sealed under it and it is stored nowhere else; any other rotation is refused with 409. Set this to true to rotate to a fresh key anyway, accepting that those entries become unreadable. Absent means false.',
+              'Abandon an interrupted rotation instead of finishing it. While the account holds a pending vault-key wrapper, the only rotation accepted is one that sends that wrapper whole (ciphertext, IV, tag and, when it has one, its binding), because entries re-encrypted before the interruption are sealed under it and it is stored nowhere else; any other rotation is refused with 409. Set this to true to rotate to a fresh key anyway, accepting that those entries become unreadable. Absent means false.',
           },
           folders: {
             type: 'array',
@@ -1213,10 +1218,7 @@ export const swaggerSpec: JsonObject = {
             // every row it holds. See the constant's own comment.
             maxItems: MAX_DOCUMENTS_PER_ROTATION,
           },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
-          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
+          ...NEW_VAULT_KEY_PROPERTIES,
         },
       },
 
@@ -1662,10 +1664,7 @@ export const swaggerSpec: JsonObject = {
         properties: {
           currentAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
           newAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
-          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
+          ...NEW_VAULT_KEY_PROPERTIES,
           vaultKeyVersion: VAULT_KEY_VERSION_PROPERTY,
           newPendingEncryptedVaultKey: {
             type: 'string',

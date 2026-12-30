@@ -303,6 +303,11 @@ describe('bounds hold at the limit and refuse one past it', () => {
       past: () => accepts(registerSchema, { ...validRegister, kdfIterations: 10_000_001 }),
     },
     {
+      name: 'registerSchema.encryptionVersion min 1',
+      at: () => accepts(registerSchema, { ...validRegister, encryptionVersion: 1 }),
+      past: () => accepts(registerSchema, { ...validRegister, encryptionVersion: 0 }),
+    },
+    {
       name: 'registerSchema.encryptionVersion max ENCRYPTION_VERSION',
       at: () =>
         accepts(registerSchema, { ...validRegister, encryptionVersion: ENCRYPTION_VERSION }),
@@ -989,7 +994,12 @@ describe('a rotation names the IVs each row carried when it was read', () => {
   ] as const)('refuses an item that sends only %s, naming the missing half', (_, half, missing) => {
     const result = bulkReEncryptSchema.safeParse(rotation(half));
     expect(result.success).toBe(false);
-    expect(result.error?.issues.map((issue) => issue.path)).toEqual([['items', 0, missing]]);
+    expect(result.error?.issues.map(({ path, message }) => ({ path, message }))).toEqual([
+      {
+        path: ['items', 0, missing],
+        message: 'priorNameIv and priorDataIv must be sent together or not at all',
+      },
+    ]);
   });
 
   it.each(['priorNameIv', 'priorDataIv'] as const)(
@@ -1109,6 +1119,18 @@ describe('purgeUnreadableSchema: what the owner may ask to delete for good', () 
     const folder = { id: OID, nameIv: chars(16) };
     expect(issues(purgeUnreadableSchema, purge({ folders: [folder, folder] }))).toEqual([
       { path: 'folders', m: `folders contains duplicate ids: ${OID}` },
+    ]);
+  });
+
+  it('names every row a leg repeats, once each', () => {
+    const [first, second, single] = [OID, hex(24, '2'), hex(24, '3')].map((id) => ({
+      id,
+      nameIv: chars(16),
+      dataIv: chars(16),
+    }));
+    const items = [first, second, first, single, second, first];
+    expect(issues(purgeUnreadableSchema, purge({ items }))).toEqual([
+      { path: 'items', m: `items contains duplicate ids: ${OID}, ${hex(24, '2')}` },
     ]);
   });
 

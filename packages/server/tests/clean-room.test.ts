@@ -39,6 +39,7 @@ import {
   mongoshExecArgs,
   parseComposePs,
   parseProvisionLog,
+  pickScratchSubnets,
   portExposureVerdict,
   publishedPorts,
   renderEnvFile,
@@ -463,9 +464,20 @@ describe('the scratch stack environment (the drill and the release smoke test)',
     expect(() => scratchStackEnvironment({ ...options, httpPort: 18090.5 })).toThrow(
       /unprivileged port/,
     );
-    expect(() => scratchStackEnvironment({ ...options, edgeSubnet: '10.0.0.0/24' })).toThrow(
-      /172\.31\.x\.0\/24/,
-    );
+    for (const subnet of [
+      '10.0.0.0/24',
+      '172.32.244.0/24',
+      '172.31.256.0/24',
+      '172.31.244.0/16',
+      '172.31.244.1/24',
+    ]) {
+      expect(() => scratchStackEnvironment({ ...options, edgeSubnet: subnet })).toThrow(
+        /172\.31\.x\.0\/24/,
+      );
+      expect(() => scratchStackEnvironment({ ...options, dataSubnet: subnet })).toThrow(
+        /172\.31\.x\.0\/24/,
+      );
+    }
     expect(() => scratchStackEnvironment({ ...options, dataSubnet: options.edgeSubnet })).toThrow(
       /must differ/,
     );
@@ -475,6 +487,79 @@ describe('the scratch stack environment (the drill and the release smoke test)',
     expect(() => scratchStackEnvironment({ ...options, imageTag: '' })).toThrow(
       /not a valid image tag/,
     );
+  });
+
+  /**
+   * Docker refuses to create a network that overlaps an existing one, so a
+   * drill with two fixed ranges is red on any host where another project's
+   * network happens to cover them, and says nothing about this stack.
+   */
+  describe('the two ranges of a scratch stack', () => {
+    const usual = { edgeSubnet: '172.31.244.0/24', dataSubnet: '172.31.245.0/24' };
+
+    it('are the usual pair on a host where nothing holds them', () => {
+      expect(pickScratchSubnets([])).toEqual(usual);
+      // Its neighbours, a real deployment's pair, an IPv6 network, a network
+      // without a range: none of them overlaps.
+      expect(
+        pickScratchSubnets([
+          '172.31.243.0/24',
+          '172.31.246.0/24',
+          '172.31.240.0/24',
+          '172.31.241.0/24',
+          '172.30.0.0/16',
+          'fd00:beef::/64',
+          '',
+        ]),
+      ).toEqual(usual);
+    });
+
+    it('step aside, one at a time, for whatever overlaps them', () => {
+      const next = { edgeSubnet: '172.31.245.0/24', dataSubnet: '172.31.248.0/24' };
+      // The same range, a smaller one inside it, and an interface's own address.
+      expect(pickScratchSubnets(['172.31.244.0/24'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.244.128/25'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.244.7/32'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.245.1/24'])).toEqual({
+        edgeSubnet: '172.31.244.0/24',
+        dataSubnet: '172.31.248.0/24',
+      });
+    });
+
+    it('leave 172.31 altogether when another network covers all of it', () => {
+      const elsewhere = { edgeSubnet: '10.231.244.0/24', dataSubnet: '10.231.245.0/24' };
+      expect(pickScratchSubnets(['172.31.0.0/16'])).toEqual(elsewhere);
+      // The same network as its bridge interface reports it.
+      expect(pickScratchSubnets(['172.31.0.1/16'])).toEqual(elsewhere);
+      expect(pickScratchSubnets(['172.16.0.0/12', '10.0.0.0/8'])).toEqual({
+        edgeSubnet: '192.168.244.0/24',
+        dataSubnet: '192.168.245.0/24',
+      });
+    });
+
+    it('are always a pair the stack accepts, never the release smoke test’s or a default one', () => {
+      const taken: string[] = [];
+      const reserved = ['240', '241', '246', '247'].map((third) => `172.31.${third}.0/24`);
+      let picks = 0;
+      const pickAll = () => {
+        for (;;) {
+          const pair = pickScratchSubnets(taken);
+          expect(scratchStackEnvironment({ ...options, ...pair })).toMatchObject({
+            HVAULT_EDGE_SUBNET: pair.edgeSubnet,
+            HVAULT_DATA_SUBNET: pair.dataSubnet,
+          });
+          for (const subnet of [pair.edgeSubnet, pair.dataSubnet]) {
+            expect([...taken, ...reserved]).not.toContain(subnet);
+            taken.push(subnet);
+          }
+          picks += 1;
+        }
+      };
+      // It ends only by saying that nothing is left, never by reusing a range.
+      expect(pickAll).toThrow(/no two free ranges/);
+      // Eight ranges in each of the three blocks, two for every stack.
+      expect(picks).toBe(12);
+    });
   });
 });
 

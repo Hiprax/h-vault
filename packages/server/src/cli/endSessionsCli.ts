@@ -64,8 +64,9 @@ type Deleted = Record<
  * Ends one account's sessions and records that it was done. What can still turn into a
  * new session goes first, and the sessions last, so that a sign-in completed meanwhile
  * with one of them is ended too (a sign-in that has already passed its last check can
- * still store its session after that, as after "log out everywhere"). The sessions go through the helper every other
- * revocation uses, because a plain delete misses one that is renewing at that moment.
+ * still store its session after that, as after "log out everywhere"). The sessions go
+ * through the helper every other revocation uses, because a plain delete misses one that
+ * is renewing at that moment.
  */
 async function endAccount(userId: Types.ObjectId, deleted: Deleted): Promise<void> {
   deleted['Sign-ins waiting for a second factor'] += await revokeTwoFactorChallenges(userId);

@@ -834,8 +834,9 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
   // was right: same 401, same message, same delay, and the same awaited writes
   // (one User update, one coalesced audit upsert) on both branches. The bcrypt compare
   // above still runs, so the time is the same too. A distinct answer for the correct
-  // password — the `403 ACCOUNT_LOCKED` this used to send — turned every lockout into an oracle that confirmed a guessed password to whoever made
-  // it, and a correct-password-only write would have been the same oracle in time.
+  // password — the `403 ACCOUNT_LOCKED` this used to send — turned every lockout into
+  // an oracle that confirmed a guessed password to whoever made it, and a
+  // correct-password-only write would have been the same oracle in time.
   //
   // The accounting is bounded, because a stranger can send these forever: the
   // counter is not incremented (it already sits at the threshold), the deadline is
@@ -1211,11 +1212,11 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
   // factor is locked (the password is already proven at this step, so the
   // distinct `ACCOUNT_LOCKED` below is no oracle), starts a fresh budget after a
   // served lockout, counts the attempt on that factor alone (taking it back when the
-  // code was right), and hands back the compare-and-set
-  // that consumes a right one. A PASSWORD lockout is deliberately not consulted:
-  // this client proved the password before it was locked (or with a device
-  // proof), and refusing it here would lock the owner out of the very sign-in a
-  // proven client is allowed to complete.
+  // code was right or could not be checked), and hands back the compare-and-set that
+  // consumes a right one. A PASSWORD lockout is deliberately not consulted: this client
+  // proved the password before it was locked (or with a device proof), and refusing it
+  // here would lock the owner out of the very sign-in a proven client is allowed to
+  // complete.
   const verdict = await verifySecondFactor(user, code, {
     site: 'login2fa',
     acceptBackupCodes: true,

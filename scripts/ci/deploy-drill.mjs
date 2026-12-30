@@ -41,7 +41,9 @@
  *     project's volumes. Sharing the operator's default name would mean a gate
  *     that deletes a running deployment's database. Its own name makes the drill
  *     safe to run on a host that is serving H-Vault, and its own port and
- *     subnets keep the two from colliding while both are up.
+ *     subnets keep the two from colliding while both are up. The subnets are
+ *     chosen per run (`pickScratchSubnets`), because Docker refuses a range that
+ *     overlaps ANY network of the host, another project's included.
  *
  *  b. EVERY REQUEST GOES THROUGH THE PUBLISHED PORT. Not one line here talks to
  *     the app container directly. The single-port topology IS the deployment —
@@ -95,7 +97,7 @@
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { captureExe, hasExe, repoRoot, runExe, runNpm } from './lib/proc.mjs';
@@ -112,6 +114,7 @@ import {
   mongoshExecArgs,
   parseComposePs,
   parseProvisionLog,
+  pickScratchSubnets,
   portExposureVerdict,
   publishedPorts,
   renderEnvFile,
@@ -146,8 +149,31 @@ import {
 /** (a) Everything about the drill's stack is namespaced away from a real one. */
 const STACK_NAME = 'hvault-drill';
 const HTTP_PORT = 18080;
-const EDGE_SUBNET = '172.31.244.0/24';
-const DATA_SUBNET = '172.31.245.0/24';
+/**
+ * The ranges this host already uses: those of its Docker networks, and those its
+ * interfaces are in (a LAN the drill must not shadow while it is up). A route
+ * that belongs to no interface address, as a VPN may add, is not seen.
+ *
+ * Without a Docker daemon the list is short and nothing is lost: the preflight
+ * below ends the run. The inspect's exit code is not judged, because a network
+ * that another project removes meanwhile makes it 1 with every other range printed.
+ */
+const rangesInUse = () => {
+  const ids = captureExe('docker', ['network', 'ls', '--quiet'])
+    .stdout.split(/\s+/)
+    .filter(Boolean);
+  const format = '{{range .IPAM.Config}}{{println .Subnet}}{{end}}';
+  const networks =
+    ids.length === 0
+      ? ''
+      : captureExe('docker', ['network', 'inspect', '--format', format, ...ids]).stdout;
+  const interfaces = Object.values(networkInterfaces()).flatMap((entries) => entries ?? []);
+  return [
+    ...networks.split(/\s+/).filter(Boolean),
+    ...interfaces.flatMap(({ cidr }) => (cidr === null ? [] : [cidr])),
+  ];
+};
+const { edgeSubnet: EDGE_SUBNET, dataSubnet: DATA_SUBNET } = pickScratchSubnets(rangesInUse());
 /**
  * The ports the stack must NOT publish: MongoDB, the app's internal listener, and
  * the object storage engine's S3 API.
@@ -472,7 +498,9 @@ async function teardown() {
 // ---------------------------------------------------------------------------
 ensureReportDir();
 console.log(
-  color.bold(`\n  deployment clean room — project ${STACK_NAME}, port ${String(HTTP_PORT)}\n`),
+  color.bold(
+    `\n  deployment clean room — project ${STACK_NAME}, port ${String(HTTP_PORT)}, networks ${EDGE_SUBNET} and ${DATA_SUBNET}\n`,
+  ),
 );
 
 if (!hasExe('docker', ['version', '--format', '{{.Client.Version}}'])) {

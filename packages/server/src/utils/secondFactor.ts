@@ -23,10 +23,12 @@
  *  - **The count.** An attempt is counted on the second factor's own state BEFORE
  *    the code is checked, and taken back when the code is right, at every site but
  *    `verify2fa`: counted afterwards, codes sent together were all checked however
- *    many of them were wrong. Enrolment is exempt: its secret is known to whoever
- *    called `setup2fa` with the master password moments ago, so a failure there
- *    guesses nothing, and counting it would lock out users who mistype while
- *    enrolling.
+ *    many of them were wrong. A code that could not be checked at all (a stored
+ *    secret this server's key does not open) is taken back too: counted, it would
+ *    lock the owner out of the backup codes, the way back in from exactly that.
+ *    Enrolment is exempt: its secret is known to whoever called `setup2fa` with the
+ *    master password moments ago, so a failure there guesses nothing, and counting it
+ *    would lock out users who mistype while enrolling.
  *  - **Backup codes** are accepted only where the caller says so (`login2fa`).
  *
  * What it does NOT do is spend the code. For a right one it writes only to its own
@@ -45,6 +47,9 @@ import type { Types } from 'mongoose';
 import { twoFactorEncryptionKey } from '../config/index.js';
 import { cryptoManager } from './cryptoManager.js';
 import { announceLock, refundAttempt, reserveAttempt } from './lockout.js';
+import { createModuleLogger, errorMessage } from './logger.js';
+
+const logger = createModuleLogger('second-factor');
 
 /** Every site that verifies a second factor. */
 type SecondFactorSite =
@@ -78,6 +83,8 @@ export type SecondFactorVerdict =
       /** The second factor's counter after this failure (0 where nothing counts). */
       attempts: number;
     };
+
+type RightCode = Extract<SecondFactorVerdict, { ok: true }>;
 
 const TOTP_PERIOD_SECONDS = 30;
 
@@ -113,28 +120,15 @@ export async function findMatchingBackupCodeIndex(
   return matchIndex;
 }
 
-/**
- * Checks `code` for `user` at `site`, counting the attempt where the site counts.
- * See the module comment for the per-site rules. Never spends the code: a right
- * one comes back as the fragment that does.
- */
-export async function verifySecondFactor(
+/** Whether `code` is right, and the fragment that spends it. Writes nothing. */
+async function checkCode(
   user: SecondFactorSubject,
   code: string,
-  { site, acceptBackupCodes }: VerifySecondFactorOptions,
-): Promise<SecondFactorVerdict> {
-  const enrolment = site === 'verify2fa';
+  { enrolment, acceptBackupCodes }: { enrolment: boolean; acceptBackupCodes: boolean },
+): Promise<RightCode | null> {
   const now = new Date();
-
-  // Off the stored row and never off the caller's document: the state is
-  // `select: false`, and a caller that forgot to project it would otherwise read
-  // "not locked" for ever.
-  const slot = enrolment ? null : await reserveAttempt(user._id, 'second_factor');
-  if (slot?.kind === 'locked') return { ok: false, reason: 'locked' };
-
   const secretCiphertext = enrolment ? user.pendingTwoFactorSecret : user.twoFactorSecret;
   const totpShaped = TOTP_CODE_PATTERN.test(code);
-  let verdict: SecondFactorVerdict | null = null;
 
   if (totpShaped && secretCiphertext) {
     const secret = cryptoManager.decryptTextSync(secretCiphertext, twoFactorEncryptionKey);
@@ -156,7 +150,7 @@ export async function verifySecondFactor(
     });
     if (delta !== null) {
       const step = Math.floor(now.getTime() / 1000 / TOTP_PERIOD_SECONDS) + delta;
-      verdict = {
+      return {
         ok: true,
         kind: 'totp',
         casFilter: {
@@ -183,7 +177,7 @@ export async function verifySecondFactor(
     const index = await findMatchingBackupCodeIndex(code, storedCodes);
     const matched = storedCodes[index];
     if (matched !== undefined) {
-      verdict = {
+      return {
         ok: true,
         kind: 'backup_code',
         // Single use through the write itself: the element must still be there.
@@ -193,9 +187,47 @@ export async function verifySecondFactor(
     }
   }
 
-  if (verdict !== null) {
+  return null;
+}
+
+/**
+ * Checks `code` for `user` at `site`, counting the attempt where the site counts.
+ * See the module comment for the per-site rules. Never spends the code: a right
+ * one comes back as the fragment that does.
+ */
+export async function verifySecondFactor(
+  user: SecondFactorSubject,
+  code: string,
+  { site, acceptBackupCodes }: VerifySecondFactorOptions,
+): Promise<SecondFactorVerdict> {
+  const enrolment = site === 'verify2fa';
+
+  // Off the stored row and never off the caller's document: the state is
+  // `select: false`, and a caller that forgot to project it would otherwise read
+  // "not locked" for ever.
+  const slot = enrolment ? null : await reserveAttempt(user._id, 'second_factor');
+  if (slot?.kind === 'locked') return { ok: false, reason: 'locked' };
+
+  let right: RightCode | null;
+  try {
+    right = await checkCode(user, code, { enrolment, acceptBackupCodes });
+  } catch (error) {
+    // Nothing was learned about the code, so it was not a guess.
+    if (slot !== null) {
+      await refundAttempt(user._id, 'second_factor', slot).catch((failure: unknown) => {
+        // The attempt stays counted; why the code could not be checked matters more.
+        logger.error('Could not take back a second-factor attempt', {
+          userId: user._id.toString(),
+          error: errorMessage(failure),
+        });
+      });
+    }
+    throw error;
+  }
+
+  if (right !== null) {
     if (slot !== null) await refundAttempt(user._id, 'second_factor', slot);
-    return verdict;
+    return right;
   }
   if (slot === null) return { ok: false, reason: 'invalid', attempts: 0 };
 

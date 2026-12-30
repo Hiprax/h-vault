@@ -105,7 +105,11 @@ describe('a rotation reads the account and its snapshots from the primary', () =
     expectReadFromPrimary(reads, 'User', 'lastRotationKey');
     expectReadFromPrimary(reads, 'User', `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`);
     expectReadFromPrimary(reads, 'User', 'vaultKeyVersion deletionPending');
-    expectReadFromPrimary(reads, 'User', 'pendingEncryptedVaultKey');
+    expectReadFromPrimary(
+      reads,
+      'User',
+      `pendingEncryptedVaultKey pendingVaultKeyTag ${WRAPPER_BINDING_FIELDS}`,
+    );
     expectReadFromPrimary(reads, 'Document', '_id encryptedDek dekIv dekTag');
   });
 

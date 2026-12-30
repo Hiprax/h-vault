@@ -366,6 +366,41 @@ function defineWriterCases(transactional: boolean): void {
     ).toBe('Item 0');
   });
 
+  describe('a request that names part of the pending wrapper and not the whole of it', () => {
+    // Taken for a Finish, it would put a wrapper nothing opens in the place of the only
+    // copy of the key that the interrupted rotation's rows are sealed under.
+    const OUTSTANDING = /^An interrupted vault key rotation is still outstanding\. Finish it/;
+
+    it.each([
+      ['another ciphertext', PENDING, { ...pending, encrypted: 'other-key' }, PENDING],
+      ['another IV', PENDING, { ...pending, iv: 'other-iv' }, PENDING],
+      ['another tag', PENDING, { ...pending, tag: 'other-tag' }, PENDING],
+      ['another generation', PENDING, pending, NEXT_PENDING],
+      ['another epoch', PENDING, pending, { ...PENDING, epochId: 'legacy' }],
+      ['a binding the stored one does not have', undefined, pending, PENDING],
+      ['another IV, both unbound', undefined, { ...pending, iv: 'other-iv' }, undefined],
+      ['another tag, both unbound', undefined, { ...pending, tag: 'other-tag' }, undefined],
+    ])('is no Finish and changes nothing: %s', async (_case, stored, sent, binding) => {
+      await plant(user.id, 'pending', pending, stored);
+      const before = await account();
+
+      const res = await rotate(onTheWire('live', sent, binding));
+
+      expectRefused(res, OUTSTANDING);
+      expect(await account()).toEqual(before);
+    });
+
+    it('is a Finish in the plain form beside a binding that belongs to another wrapper', async () => {
+      // The profile names no binding for it, so the plain form IS the whole wrapper.
+      await plant(user.id, 'pending', pending, PENDING, STALE_IV);
+
+      const res = await rotate(onTheWire('live', pending));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await storedKeys(user.id)).toEqual(asStored('live', pending));
+    });
+  });
+
   describe('a binding an older server left beside another wrapper', () => {
     beforeEach(() => plant(user.id, 'live', live, LIVE, STALE_IV));
 

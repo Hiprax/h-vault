@@ -43,6 +43,7 @@ import { RefreshToken } from '../src/models/RefreshToken.js';
 import { DeviceProof } from '../src/models/DeviceProof.js';
 import { hashToken } from '../src/utils/token.js';
 import { announceLock, refundAttempt, reserveAttempt } from '../src/utils/lockout.js';
+import { verifySecondFactor } from '../src/utils/secondFactor.js';
 import {
   chargeProofFailure,
   refundProofAttempt,
@@ -601,6 +602,50 @@ describe('the second factor', () => {
       expect(await raw(user.id)).not.toHaveProperty('secondFactorLockout');
     },
   );
+
+  it('codes that cannot be checked use nothing up, and a backup code still signs in', async () => {
+    // What a changed TWO_FACTOR_ENCRYPTION_KEY does to every enrolled account: the stored
+    // secret opens under no key, and a backup code is the documented way back in.
+    const backupCode = 'abcdef0123456789';
+    const { user, secret } = await create2faUser(backupCode);
+    await plant(user.id, {
+      twoFactorSecret: cm.encryptTextSync(secret.base32, 'another-key-of-more-than-32-characters'),
+    });
+
+    for (let i = 0; i <= MAX_LOGIN_ATTEMPTS; i++) {
+      expect((await post2fa(await tempTokenFor(user), totp(secret))).status).toBe(500);
+    }
+
+    expect(await raw(user.id)).not.toHaveProperty('secondFactorLockout');
+    expect(unlockMails.secondFactor).not.toHaveBeenCalled();
+    expect((await post2fa(await tempTokenFor(user), backupCode)).status).toBe(200);
+  });
+
+  it('a take-back that fails does not hide why the code could not be checked', async () => {
+    const { user, secret } = await create2faUser('abcdef0123456789');
+    vi.spyOn(bcrypt, 'compare').mockRejectedValue(new Error('the stored code is unreadable'));
+    vi.spyOn(User, 'updateOne').mockImplementation(() => {
+      throw new Error('the database went away');
+    });
+
+    await expect(
+      verifySecondFactor(
+        {
+          _id: oid(user.id),
+          email: user.email,
+          twoFactorSecret: secret.base32,
+          backupCodes: ['stored'],
+        },
+        'ffffffffffffffff',
+        { site: 'login2fa', acceptBackupCodes: true },
+      ),
+    ).rejects.toThrow('the stored code is unreadable');
+
+    // Still counted, which is the safe side, and it announces nothing.
+    vi.restoreAllMocks();
+    expect((await raw(user.id)).secondFactorLockout).toEqual({ failedAttempts: 1 });
+    expect(unlockMails.secondFactor).not.toHaveBeenCalled();
+  });
 
   it('an attempt taken back never removes a lockout that started since', async () => {
     const user = await createTestUser({ emailVerified: true });

@@ -31,6 +31,7 @@ import {
   PENDING_WRAPPER_DROPPED,
   WRAPPER_BINDING_FIELDS,
   assertBindingKept,
+  isPendingWrapper,
   newLiveWrapper,
   wrapperWrite,
 } from '../utils/vaultKeyWrapper.js';
@@ -1028,12 +1029,11 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
     // refused for a wrapper its own commit removed.
     const outstanding = await User.findById(userId)
       .read('primary')
-      .select('pendingEncryptedVaultKey')
+      .select(`pendingEncryptedVaultKey pendingVaultKeyTag ${WRAPPER_BINDING_FIELDS}`)
       .lean();
-    const pendingWrapper = outstanding?.pendingEncryptedVaultKey;
     if (
-      pendingWrapper !== undefined &&
-      pendingWrapper !== newEncryptedVaultKey &&
+      outstanding?.pendingEncryptedVaultKey !== undefined &&
+      !isPendingWrapper(outstanding, newWrapper) &&
       discardPendingVaultKey !== true
     ) {
       logger.warn('Vault key rotation refused: an interrupted rotation is still outstanding', {

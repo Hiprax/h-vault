@@ -109,6 +109,26 @@ export function honouredBinding(
   return { epochId: binding.epochId, generation: binding.generation };
 }
 
+/**
+ * Whether `sent` is exactly the wrapper stored as pending, its IV, tag and binding
+ * included. What finishes an interrupted rotation has to be: the ciphertext alone would
+ * also let through a wrapper that opens under no key, and storing it drops the pending
+ * one, the only copy of the key that rotation's entries are sealed under.
+ */
+export function isPendingWrapper(
+  stored: StoredWrapperBindings & Pick<IUser, 'pendingEncryptedVaultKey' | 'pendingVaultKeyTag'>,
+  sent: VaultKeyWrapper,
+): boolean {
+  const binding = honouredBinding(stored, 'pending');
+  return (
+    stored.pendingEncryptedVaultKey === sent.encrypted &&
+    stored.pendingVaultKeyIv === sent.iv &&
+    stored.pendingVaultKeyTag === sent.tag &&
+    binding?.epochId === sent.binding?.epochId &&
+    binding?.generation === sent.binding?.generation
+  );
+}
+
 /** Whether either stored wrapper is bound. */
 export const holdsBoundWrapper = (stored: StoredWrapperBindings): boolean =>
   honouredBinding(stored, 'live') !== undefined || honouredBinding(stored, 'pending') !== undefined;

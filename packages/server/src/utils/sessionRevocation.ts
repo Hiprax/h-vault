@@ -5,8 +5,8 @@ import { supportsTransactions } from './transactionSupport.js';
 /**
  * Ending sessions: the one module every request by which somebody ends a session, or
  * replaces the password, goes through, and the operator's `end-sessions` command with
- * them. Outside it stay the session cap at sign-in, the
- * first sweep of reuse detection, token cleanup and account erasure.
+ * them. Outside it stay the session cap at sign-in, the first sweep of reuse detection,
+ * token cleanup and account erasure.
  *
  * ## A session is a family, never a row
  *
