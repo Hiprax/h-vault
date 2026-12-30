@@ -19,6 +19,7 @@ import type {
   BackupStatus,
   BackupRecipientState,
   SecurityNotificationPreferenceEvent,
+  StoredVaultKeyBinding,
 } from '@hvault/shared';
 
 // ----- Sub-interfaces -----
@@ -140,6 +141,12 @@ export interface IUser {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  /**
+   * What the live wrapper is bound to, with the IV of the wrapper it belongs to. It counts
+   * only while that IV is `vaultKeyIv`, so read it through `utils/vaultKeyWrapper.ts`,
+   * which also writes it: never directly.
+   */
+  vaultKeyBinding?: StoredVaultKeyBinding | undefined;
   kdfIterations: number;
   kdfAlgorithm: string;
   encryptionVersion: number;
@@ -206,6 +213,8 @@ export interface IUser {
   pendingEncryptedVaultKey?: string | undefined;
   pendingVaultKeyIv?: string | undefined;
   pendingVaultKeyTag?: string | undefined;
+  /** The pending wrapper's {@link vaultKeyBinding}. */
+  pendingVaultKeyBinding?: StoredVaultKeyBinding | undefined;
   lastTotpTimestamp?: number | undefined;
   /**
    * How many times this account's vault key has been rotated.
@@ -468,6 +477,19 @@ const secondFactorLockoutSchema = new Schema<ISecondFactorLockout>(
   { _id: false },
 );
 
+/**
+ * A sub-schema and not a plain nested object, which would read as a truthy `{}` on every
+ * hydrated account that has no binding.
+ */
+const vaultKeyBindingSchema = new Schema<StoredVaultKeyBinding>(
+  {
+    epochId: { type: String, maxlength: 22 },
+    generation: { type: Number, min: 0 },
+    iv: { type: String, maxlength: 24 },
+  },
+  { _id: false },
+);
+
 // ----- Main Schema -----
 
 const userSchema = new Schema<IUser>(
@@ -485,6 +507,9 @@ const userSchema = new Schema<IUser>(
     encryptedVaultKey: { type: String, required: true, maxlength: 200 },
     vaultKeyIv: { type: String, required: true, maxlength: 24 },
     vaultKeyTag: { type: String, required: true, maxlength: 32 },
+    // No default and no `select: false`, like the wrapper itself: whoever reads the one
+    // has to see the other.
+    vaultKeyBinding: { type: vaultKeyBindingSchema, default: undefined },
     kdfIterations: { type: Number, required: true, default: KDF_ITERATIONS },
     kdfAlgorithm: { type: String, required: true, default: KDF_ALGORITHM },
     encryptionVersion: { type: Number, required: true, default: ENCRYPTION_VERSION },
@@ -524,6 +549,7 @@ const userSchema = new Schema<IUser>(
     pendingEncryptedVaultKey: { type: String, maxlength: 200, default: undefined },
     pendingVaultKeyIv: { type: String, maxlength: 24, default: undefined },
     pendingVaultKeyTag: { type: String, maxlength: 32, default: undefined },
+    pendingVaultKeyBinding: { type: vaultKeyBindingSchema, default: undefined },
     lastTotpTimestamp: { type: Number, default: undefined },
     // `default: 0` rather than `default: undefined`, so a freshly created account
     // starts at a definite version and the very first upload has something to

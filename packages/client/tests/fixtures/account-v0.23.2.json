@@ -1,0 +1,294 @@
+{
+  "provenance": "Recorded with the server and the browser crypto of release 0.23.2. Never regenerate it. The address and the passwords are made up. Loader: tests/support/release0232.ts.",
+  "email": "release.0232@example.com",
+  "masterPhrase": "Correct Horse 0232 Battery",
+  "backupPhrase": "Backup Staple 0232 Paper",
+  "userId": "6b34417c174c97b61f3b2941",
+  "sentProof": "3OQqBaaOzV+rWpJTXmta2pa68AON1U0MXuiJPT5sksM=",
+  "live": [
+    "iFh9FUuocYXJha4tRaXUS/jqo3CQh2Ji4FWMz6ST8uU=",
+    "hYWXYGAJEXj2YV93",
+    "OpQQLNsL1R6V30mLZRb+gg=="
+  ],
+  "pending": [
+    "8m86ADMKdfNcNmZo/qAuHBiYv/+IcVxmJfBcAufJ7wo=",
+    "j6ymV30Hvyo/8cU3",
+    "To8qTfFkU8bkfhkAG1saNQ=="
+  ],
+  "profile": {
+    "_id": "6b34417c174c97b61f3b2941",
+    "email": "release.0232@example.com",
+    "emailVerified": true,
+    "kdfIterations": 600000,
+    "kdfAlgorithm": "PBKDF2-SHA256",
+    "encryptionVersion": 1,
+    "twoFactorEnabled": false,
+    "failedLoginAttempts": 0,
+    "rotationInProgress": false,
+    "vaultKeyVersion": 0,
+    "settings": {
+      "autoLockTimeout": 15,
+      "lockOnHidden": false,
+      "lockOnHiddenDelay": 1,
+      "clipboardClearTimeout": 30,
+      "defaultPasswordLength": 20,
+      "theme": "system",
+      "language": "en",
+      "showReleaseNotes": true,
+      "defaultPasswordOptions": {
+        "length": 20,
+        "uppercase": true,
+        "lowercase": true,
+        "numbers": true,
+        "symbols": true,
+        "excludeAmbiguous": false,
+        "minUppercase": 0,
+        "minLowercase": 0,
+        "minNumbers": 1,
+        "minSymbols": 1
+      },
+      "backup": {
+        "enabled": false,
+        "scheduleHour": 3,
+        "backupEmails": [],
+        "backupRecipients": [],
+        "isConfigured": true,
+        "backupWrapped": "buRraJrmlVDtp6Ldf+Ggsm/vTTVB6WtXcYfPlYkyk0U=",
+        "backupWrappedIv": "u3Zf423BwxO0+OcM",
+        "backupWrappedTag": "8TOZGeF7Qc52YgiLvnUTWQ==",
+        "backupSalt": "itSLODETmENA7gilytWGWw==",
+        "copyWrapped": "gTYAm03BxfifqO3zYoMK1Q50hrwAFnAatfG6KZ768Z0=",
+        "copyWrappedIv": "qgAeQKMtesRyCvh2",
+        "copyWrappedTag": "fI3v+02ypF4kH+7tdDAweg=="
+      },
+      "notifications": {
+        "locked_sign_in_correct_password": true,
+        "password_reset": true,
+        "password_changed": true,
+        "two_factor_enabled": true,
+        "two_factor_disabled": true,
+        "backup_codes_regenerated": true,
+        "trusted_device_granted": true,
+        "device_proof_revoked": true,
+        "second_factor_lockout": true,
+        "backup_recipients_changed": true,
+        "backup_recipients_suspended": true,
+        "token_reuse_detected": true,
+        "backup_not_sent": true
+      }
+    },
+    "createdAt": "2026-12-29T23:25:48.154Z",
+    "updatedAt": "2026-12-29T23:25:48.359Z",
+    "vaultBytes": 1645,
+    "interruptedRotation": false,
+    "canInvite": false,
+    "vaultQuotaBytes": 536870912
+  },
+  "items": [
+    {
+      "_id": "6b34417cfc91190f02ff36c6",
+      "itemType": "login",
+      "folderId": "6b34417cab34d4cbbdcf89b5",
+      "tags": [],
+      "favorite": false,
+      "encryptedData": "wJpI+yWSJkZS5a1aV3v3RrqPDo8LAYLnA1eXsZf/+cj0UHe1j08eFtD+m8LbsPtI9l38KrQOjL4VkhBfllXEeYarkzQMLeXzZ+DoU7AsBIApPWDU825WqnUfu74=",
+      "dataIv": "v2:A25ia4VbukzGE63G",
+      "dataTag": "KWaFvmwdDD7qWCWI/aYEcQ==",
+      "encryptedName": "uN3sht4O",
+      "nameIv": "v2:rWWQaf+mmndHDMkf",
+      "nameTag": "mres1ZfmvTiiBdQpmlHXDg==",
+      "createdAt": "2026-12-29T23:25:48.217Z",
+      "updatedAt": "2026-12-29T23:25:48.251Z",
+      "__v": 1,
+      "history": [
+        {
+          "sealed": "TV36wLAf8MZfYW5/hAR3",
+          "iv": "v2:kLg2Lc0AA14vP8BR",
+          "tag": "bnyLdkL8zMSvYjOdP2UYoA==",
+          "changedAt": "2026-12-29T23:25:48.242Z"
+        }
+      ]
+    },
+    {
+      "_id": "6b34417c5617f859d166684c",
+      "itemType": "login",
+      "tags": [],
+      "favorite": false,
+      "encryptedData": "mAphI9qNCFBKLAgbmI89UF5bI3dyomj0BFdFPdw4y24pBK3WlwSF0BR6VGOCsOsjvFf773JXc5xxbQgn6Eo2zC0RsGXwpA==",
+      "dataIv": "v2:ZDyJOklcddDxsqXn",
+      "dataTag": "mUdG8o+DsW0ZrSDgdfmd1w==",
+      "encryptedName": "fwHwJjQeDw==",
+      "nameIv": "v2:E4HamQ6pBAwD1X3c",
+      "nameTag": "39ocXOnlTB+q87BCFnXllw==",
+      "createdAt": "2026-12-29T23:25:48.238Z",
+      "updatedAt": "2026-12-29T23:25:48.238Z",
+      "__v": 0
+    },
+    {
+      "_id": "6b34417c66afbe6ad40c7cb3",
+      "itemType": "note",
+      "tags": [],
+      "favorite": false,
+      "encryptedData": "O/C6M/RC+D70t8KdaApKvEJDU71L2Aj1wwCbBEUun2Si3aoZXy7zgMbgc2/ba+lqD018SFOVP24CRiVxwHh+xdEFx1hDaVKNYw==",
+      "dataIv": "v2:AQdQlWmTmkZonvv+",
+      "dataTag": "d++GVEyCeMW9mADVGBE3Hw==",
+      "encryptedName": "SQ1JaZuqnhw=",
+      "nameIv": "v2:UgkqWluEmWzn+9wS",
+      "nameTag": "wwAEPIJ64AkAVkxfQ4V2Fw==",
+      "createdAt": "2026-12-29T23:25:48.228Z",
+      "updatedAt": "2026-12-29T23:25:48.228Z",
+      "__v": 0
+    }
+  ],
+  "folders": [
+    {
+      "_id": "6b34417cab34d4cbbdcf89b5",
+      "encryptedName": "gWq/7BibhMDE",
+      "nameIv": "v2:v0SUWeS7XEPYFU7J",
+      "nameTag": "BPGp1S1nRsXH1K1/ZR158w==",
+      "sortOrder": 0,
+      "createdAt": "2026-12-29T23:25:48.202Z",
+      "updatedAt": "2026-12-29T23:25:48.202Z",
+      "__v": 0
+    }
+  ],
+  "rewrittenUnderPending": {
+    "_id": "6b34417c5617f859d166684c",
+    "itemType": "login",
+    "tags": [],
+    "favorite": false,
+    "encryptedData": "nUKqDEyc6Jr8j1znmGe8cj7tz5uxZZJnpuzw2IH+k5tsmefPMilhMzUFEnyxEFkjTQVqmazkxgBK9KI6yOOJs9zzR4tgXQ==",
+    "dataIv": "v2:zMBDzMRc5Q7YJne+",
+    "dataTag": "iCIOmGGG7dR/rIzTLq3ybw==",
+    "encryptedName": "HX2ooLMBIw==",
+    "nameIv": "v2:OkIDL2XOChqdTOTr",
+    "nameTag": "SBISia/brcM5Iy8IwFdxqQ==",
+    "createdAt": "2026-12-29T23:25:48.238Z",
+    "updatedAt": "2026-12-29T23:25:48.396Z",
+    "__v": 1
+  },
+  "backupFile": {
+    "version": "0.23.2",
+    "exportDate": "2026-12-29T23:25:48.372Z",
+    "items": [
+      {
+        "_id": "6b34417cfc91190f02ff36c6",
+        "itemType": "login",
+        "folderId": "6b34417cab34d4cbbdcf89b5",
+        "tags": [],
+        "favorite": false,
+        "encryptedData": "wJpI+yWSJkZS5a1aV3v3RrqPDo8LAYLnA1eXsZf/+cj0UHe1j08eFtD+m8LbsPtI9l38KrQOjL4VkhBfllXEeYarkzQMLeXzZ+DoU7AsBIApPWDU825WqnUfu74=",
+        "dataIv": "v2:A25ia4VbukzGE63G",
+        "dataTag": "KWaFvmwdDD7qWCWI/aYEcQ==",
+        "encryptedName": "uN3sht4O",
+        "nameIv": "v2:rWWQaf+mmndHDMkf",
+        "nameTag": "mres1ZfmvTiiBdQpmlHXDg==",
+        "createdAt": "2026-12-29T23:25:48.217Z",
+        "updatedAt": "2026-12-29T23:25:48.251Z",
+        "history": [
+          {
+            "sealed": "TV36wLAf8MZfYW5/hAR3",
+            "iv": "v2:kLg2Lc0AA14vP8BR",
+            "tag": "bnyLdkL8zMSvYjOdP2UYoA==",
+            "changedAt": "2026-12-29T23:25:48.242Z"
+          }
+        ]
+      },
+      {
+        "_id": "6b34417c66afbe6ad40c7cb3",
+        "itemType": "note",
+        "tags": [],
+        "favorite": false,
+        "encryptedData": "O/C6M/RC+D70t8KdaApKvEJDU71L2Aj1wwCbBEUun2Si3aoZXy7zgMbgc2/ba+lqD018SFOVP24CRiVxwHh+xdEFx1hDaVKNYw==",
+        "dataIv": "v2:AQdQlWmTmkZonvv+",
+        "dataTag": "d++GVEyCeMW9mADVGBE3Hw==",
+        "encryptedName": "SQ1JaZuqnhw=",
+        "nameIv": "v2:UgkqWluEmWzn+9wS",
+        "nameTag": "wwAEPIJ64AkAVkxfQ4V2Fw==",
+        "createdAt": "2026-12-29T23:25:48.228Z",
+        "updatedAt": "2026-12-29T23:25:48.228Z"
+      },
+      {
+        "_id": "6b34417c5617f859d166684c",
+        "itemType": "login",
+        "tags": [],
+        "favorite": false,
+        "encryptedData": "mAphI9qNCFBKLAgbmI89UF5bI3dyomj0BFdFPdw4y24pBK3WlwSF0BR6VGOCsOsjvFf773JXc5xxbQgn6Eo2zC0RsGXwpA==",
+        "dataIv": "v2:ZDyJOklcddDxsqXn",
+        "dataTag": "mUdG8o+DsW0ZrSDgdfmd1w==",
+        "encryptedName": "fwHwJjQeDw==",
+        "nameIv": "v2:E4HamQ6pBAwD1X3c",
+        "nameTag": "39ocXOnlTB+q87BCFnXllw==",
+        "createdAt": "2026-12-29T23:25:48.238Z",
+        "updatedAt": "2026-12-29T23:25:48.238Z"
+      }
+    ],
+    "folders": [
+      {
+        "_id": "6b34417cab34d4cbbdcf89b5",
+        "encryptedName": "gWq/7BibhMDE",
+        "nameIv": "v2:v0SUWeS7XEPYFU7J",
+        "nameTag": "BPGp1S1nRsXH1K1/ZR158w==",
+        "sortOrder": 0,
+        "createdAt": "2026-12-29T23:25:48.202Z",
+        "updatedAt": "2026-12-29T23:25:48.202Z"
+      }
+    ],
+    "wrapped": "iFh9FUuocYXJha4tRaXUS/jqo3CQh2Ji4FWMz6ST8uU=",
+    "wrappedIv": "hYWXYGAJEXj2YV93",
+    "wrappedTag": "OpQQLNsL1R6V30mLZRb+gg==",
+    "backupEncryption": {
+      "backupWrapped": "buRraJrmlVDtp6Ldf+Ggsm/vTTVB6WtXcYfPlYkyk0U=",
+      "backupWrappedIv": "u3Zf423BwxO0+OcM",
+      "backupWrappedTag": "8TOZGeF7Qc52YgiLvnUTWQ==",
+      "backupSalt": "itSLODETmENA7gilytWGWw==",
+      "copyWrapped": "gTYAm03BxfifqO3zYoMK1Q50hrwAFnAatfG6KZ768Z0=",
+      "copyWrappedIv": "qgAeQKMtesRyCvh2",
+      "copyWrappedTag": "fI3v+02ypF4kH+7tdDAweg=="
+    },
+    "metadata": {
+      "itemCount": 3,
+      "folderCount": 1
+    },
+    "documentSummary": {
+      "count": 0,
+      "totalBytes": 0
+    },
+    "integrity": "03be2821045c30621f45cc4981728323d60c02f14a1ecff4bde644eedc45306d"
+  },
+  "plaintext": {
+    "folders": {
+      "6b34417cab34d4cbbdcf89b5": "Household"
+    },
+    "items": {
+      "6b34417cfc91190f02ff36c6": {
+        "name": "Router",
+        "data": {
+          "username": "admin",
+          "password": "first-of-0232",
+          "uris": ["https://router.example"],
+          "notes": ""
+        },
+        "history": ["older-than-0232"]
+      },
+      "6b34417c66afbe6ad40c7cb3": {
+        "name": "Greeting",
+        "data": {
+          "content": "Written by release 0.23.2: Grüße, 世界",
+          "format": "plain"
+        },
+        "history": []
+      },
+      "6b34417c5617f859d166684c": {
+        "name": "Library",
+        "data": {
+          "username": "reader",
+          "password": "second-of-0232",
+          "uris": [],
+          "notes": ""
+        },
+        "history": []
+      }
+    }
+  }
+}

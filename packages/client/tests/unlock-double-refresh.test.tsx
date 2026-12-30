@@ -155,7 +155,7 @@ beforeEach(() => {
     user: USER,
     isAuthenticated: true,
     isLocked: true,
-    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },
+    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
   });
 });
 

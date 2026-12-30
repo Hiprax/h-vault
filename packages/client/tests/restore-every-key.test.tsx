@@ -58,6 +58,7 @@ vi.mock('../src/lib/lazyZxcvbn', () => ({
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { useAuthStore } from '../src/stores/authStore';
 import { accessTokenFor } from './support/accessTokens.js';
+import { LIVE, bindKey, inAnAnswer } from './support/boundWrapper';
 import { loadBeforeTests } from './support/loadBeforeTests';
 import { WORK_END_LIMIT_MS } from './support/settlePage';
 import { freshVaultKey, sealV2, specAad } from './support/vaultFieldSealer.js';
@@ -115,22 +116,25 @@ async function itemRow(id: string, text: string, key: CryptoKey, bound = false):
 /** A backup, signed with its backup key (this account's by default) as the page signs one. */
 async function backupFile(
   contents: { items: Row[]; folders?: Row[] },
-  keys: { wrapped: CryptoKey; under?: CryptoKey; copy: CryptoKey },
+  keys: { wrapped: CryptoKey; under?: CryptoKey; copy: CryptoKey | null; wrapper?: Row },
   { bwk, wrapper: bwkWrapper }: BackupKey = backupKey,
 ): Promise<File> {
   const wrapper = await cryptoService.encryptVaultKey(keys.wrapped, keys.under ?? mek);
-  const copy = await cryptoService.encryptVaultKeyWithBWK(keys.copy, bwk);
+  const copy = keys.copy && (await cryptoService.encryptVaultKeyWithBWK(keys.copy, bwk));
   const body: Row = {
     folders: [],
     ...contents,
     encryptedVaultKey: wrapper.encrypted,
     vaultKeyIv: wrapper.iv,
     vaultKeyTag: wrapper.tag,
+    ...keys.wrapper,
     backupEncryption: {
       ...bwkWrapper,
-      bwkEncryptedVaultKey: copy.encrypted,
-      bwkVaultKeyIv: copy.iv,
-      bwkVaultKeyTag: copy.tag,
+      ...(copy && {
+        bwkEncryptedVaultKey: copy.encrypted,
+        bwkVaultKeyIv: copy.iv,
+        bwkVaultKeyTag: copy.tag,
+      }),
     },
   };
   body.integrity = await cryptoService.computeBackupHmac(JSON.stringify(body), bwk);
@@ -298,6 +302,22 @@ describe('restoring a backup whose rows are under more than one key', () => {
     ).toBe('old folder');
     expect(mockToast.mock.calls).toEqual(SUCCESS);
     // The session's key is the one it had.
+    expect(useAuthStore.getState().vaultKey).toBe(liveKey);
+  });
+
+  it('restores a backup whose only key is bound to its epoch and generation', async () => {
+    // An account that stores no copy of its vault key puts none in the file: the
+    // wrapper is then the only way in, and it opens only with the binding beside it.
+    const wrapper = await bindKey(oldKey, mek, LIVE);
+    const file = await backupFile(
+      { items: [await itemRow(A, 'bound', oldKey, true)] },
+      { wrapped: oldKey, copy: null, wrapper: inAnAnswer(wrapper) },
+    );
+    const sent = await restore(file);
+
+    expect(sent.items).toHaveLength(1);
+    expect(await read(sent.items[0])).toEqual(['data bound', 'name bound']);
+    expect(mockToast.mock.calls).toEqual(SUCCESS);
     expect(useAuthStore.getState().vaultKey).toBe(liveKey);
   });
 

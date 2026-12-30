@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { VaultKeyBinding } from '@hvault/shared';
 import { User } from '../models/User.js';
 import { vaultKeyVersionOf } from './controllerHelpers.js';
+import { WRAPPER_BINDING_FIELDS, liveWrapperAnswer } from './vaultKeyWrapper.js';
 
 /**
  * The keys a backup file carries, read ONCE, and the proof that they did not move
@@ -78,6 +80,8 @@ export interface BackupFileKeys {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  /** Without it a bound wrapper in the file opens for nobody. Absent for an unbound one. */
+  vaultKeyBinding?: VaultKeyBinding;
   backupEncryption: {
     encryptedBWK: string | undefined;
     bwkIv: string | undefined;
@@ -108,7 +112,8 @@ export async function captureBackupKeyState(userId: string): Promise<BackupKeySt
   const user = await User.findById(userId)
     .read('primary')
     .select(
-      'encryptedVaultKey vaultKeyIv vaultKeyTag vaultKeyVersion rotationInProgress ' +
+      `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS} vaultKeyVersion ` +
+        'rotationInProgress ' +
         'pendingEncryptedVaultKey deletionPending settings.backup.isConfigured ' +
         'settings.backup.encryptedBWK settings.backup.bwkIv settings.backup.bwkTag ' +
         'settings.backup.bwkSalt settings.backup.bwkEncryptedVaultKey ' +
@@ -127,9 +132,7 @@ export async function captureBackupKeyState(userId: string): Promise<BackupKeySt
     isConfigured: backup.isConfigured,
     vaultKeyVersion: vaultKeyVersionOf(user),
     keys: {
-      encryptedVaultKey: user.encryptedVaultKey,
-      vaultKeyIv: user.vaultKeyIv,
-      vaultKeyTag: user.vaultKeyTag,
+      ...liveWrapperAnswer(user),
       backupEncryption: {
         encryptedBWK: backup.encryptedBWK,
         bwkIv: backup.bwkIv,

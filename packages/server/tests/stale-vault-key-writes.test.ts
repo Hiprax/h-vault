@@ -62,6 +62,7 @@ import {
   vaultImportLockName,
   vaultRotationLockName,
 } from '../src/utils/controllerHelpers.js';
+import { WRAPPER_BINDING_FIELDS } from '../src/utils/vaultKeyWrapper.js';
 import {
   createTestUser,
   authHeader,
@@ -790,7 +791,7 @@ describe('POST /vault/items/bulk-reencrypt in re-seal mode refuses a key rotated
       const query = realFindById(...args);
       const realSelect = query.select.bind(query);
       query.select = ((projection: unknown) =>
-        projection === 'encryptedVaultKey vaultKeyIv vaultKeyTag'
+        projection === `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`
           ? { lean: () => Promise.resolve(null) }
           : realSelect(projection as never)) as never;
       return query;

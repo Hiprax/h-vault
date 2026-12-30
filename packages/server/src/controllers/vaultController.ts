@@ -27,6 +27,13 @@ import {
   StaleVaultKeyError,
   vaultKeyVersionFilter,
 } from '../utils/controllerHelpers.js';
+import {
+  PENDING_WRAPPER_DROPPED,
+  WRAPPER_BINDING_FIELDS,
+  assertBindingKept,
+  newLiveWrapper,
+  wrapperWrite,
+} from '../utils/vaultKeyWrapper.js';
 import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { carriesBoundField } from '../utils/vaultFieldFormat.js';
 import { supportsTransactions } from '../utils/transactionSupport.js';
@@ -251,9 +258,7 @@ async function lowerRotationFence(userId: string): Promise<void> {
  * which the old copy is the only way back to the old rows.
  */
 const SUPERSEDED_BY_ROTATION = {
-  pendingEncryptedVaultKey: '',
-  pendingVaultKeyIv: '',
-  pendingVaultKeyTag: '',
+  ...PENDING_WRAPPER_DROPPED,
   'settings.backup.bwkEncryptedVaultKey': '',
   'settings.backup.bwkVaultKeyIv': '',
   'settings.backup.bwkVaultKeyTag': '',
@@ -736,13 +741,12 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
     folders,
     documents,
     newEncryptedVaultKey,
-    newVaultKeyIv,
-    newVaultKeyTag,
     discardPendingVaultKey,
     reseal,
     vaultFieldFormat,
     vaultKeyVersion,
   } = req.body as BulkReEncryptInput;
+  const newWrapper = newLiveWrapper(req.body as BulkReEncryptInput);
 
   /**
    * A RE-SEAL: every row rewritten under the SAME vault key, to move it to the
@@ -912,20 +916,23 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
   {
     let refusal: Error | undefined;
     try {
-      // Read for every request (one small projection) so the re-seal's proof keeps
-      // its place; only a re-seal compares it.
       const stored = await User.findById(userId)
         .read('primary')
-        .select('encryptedVaultKey vaultKeyIv vaultKeyTag')
+        .select(`encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`)
         .lean();
       if (
         resealing &&
-        (stored?.encryptedVaultKey !== newEncryptedVaultKey ||
-          stored.vaultKeyIv !== newVaultKeyIv ||
-          stored.vaultKeyTag !== newVaultKeyTag)
+        (stored?.encryptedVaultKey !== newWrapper.encrypted ||
+          stored.vaultKeyIv !== newWrapper.iv ||
+          stored.vaultKeyTag !== newWrapper.tag)
       ) {
         throw httpErrors.conflict(RESEAL_KEY_MOVED_MESSAGE);
       }
+      // A re-seal only NAMES the stored wrapper and writes none. Every other request
+      // stores its own, and an outdated page's would take the binding away, or, as a
+      // Discard, the bound key of the rows an interrupted rotation moved. Before the
+      // generation, whose answer would have that page send the same form again.
+      if (!resealing && stored) assertBindingKept(stored, [newWrapper]);
       await assertVaultKeyVersion(userId, vaultKeyVersion);
     } catch (error) {
       refusal = error instanceof Error ? error : new Error(String(error));
@@ -1290,11 +1297,8 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
           }
 
           // Update the encrypted vault key and idempotency key on the user
-          const userUpdate: Record<string, unknown> = {
-            encryptedVaultKey: newEncryptedVaultKey,
-            vaultKeyIv: newVaultKeyIv,
-            vaultKeyTag: newVaultKeyTag,
-          };
+          const wrapper = wrapperWrite('live', newWrapper);
+          const userUpdate = { ...wrapper.$set };
           if (idempotencyKey) {
             userUpdate.lastRotationKey = idempotencyKey;
             userUpdate.lastRotationAt = new Date();
@@ -1319,7 +1323,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             {
               $set: userUpdate,
               $inc: { vaultKeyVersion: 1 },
-              $unset: SUPERSEDED_BY_ROTATION,
+              $unset: { ...SUPERSEDED_BY_ROTATION, ...wrapper.$unset },
             },
             { session: txnSession },
           );
@@ -1458,15 +1462,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
       // password that was proved. Stored over a newer one it could never be opened,
       // and no abort removes it, so every later rotation and backup would be refused
       // until the owner discarded it. A miss stops here, with no row rewritten.
+      const pendingWrite = resealing ? undefined : wrapperWrite('pending', newWrapper);
       const marked = await User.updateOne(unchangedCredentialFilter, {
-        $set: resealing
-          ? { rotationInProgress: true }
-          : {
-              rotationInProgress: true,
-              pendingEncryptedVaultKey: newEncryptedVaultKey,
-              pendingVaultKeyIv: newVaultKeyIv,
-              pendingVaultKeyTag: newVaultKeyTag,
-            },
+        $set: { rotationInProgress: true, ...pendingWrite?.$set },
+        $unset: { ...pendingWrite?.$unset },
       });
       if (marked.matchedCount === 0) {
         logger.warn('Vault key rotation refused: the master password changed before it began', {
@@ -2016,11 +2015,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             throw httpErrors.conflict(RESEAL_KEY_MOVED_MESSAGE);
           }
         } else {
+          const wrapper = wrapperWrite('live', newWrapper);
           const keyWrite = await User.updateOne(unchangedCredentialFilter, {
             $set: {
-              encryptedVaultKey: newEncryptedVaultKey,
-              vaultKeyIv: newVaultKeyIv,
-              vaultKeyTag: newVaultKeyTag,
+              ...wrapper.$set,
               rotationInProgress: false,
               ...(idempotencyKey
                 ? { lastRotationKey: idempotencyKey, lastRotationAt: new Date() }
@@ -2030,7 +2028,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             // value computed from the `user` read above, which happened before the
             // rotation lock was taken.
             $inc: { vaultKeyVersion: 1 },
-            $unset: SUPERSEDED_BY_ROTATION,
+            $unset: { ...SUPERSEDED_BY_ROTATION, ...wrapper.$unset },
           });
           if (keyWrite.matchedCount === 0) {
             logger.warn('Vault key rotation aborted: the master password changed mid-rotation', {

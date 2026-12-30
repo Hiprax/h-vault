@@ -1,14 +1,30 @@
 /**
- * accountVaultKey: is the vault key this session holds the account's current one?
+ * accountVaultKey: the account's wrapped vault key, opened, compared and sealed in ONE
+ * place.
  *
- * Its callers ask it for different reasons. A re-seal must prove it before sealing
- * every row under the key it holds (a re-seal under a key that is not the
- * account's would be a vault nothing can open). A session that finds rows it
- * cannot open asks it to tell a superseded key — the account rotated from another
- * session — from a row that is genuinely damaged (`stores/heldVaultKey.ts`). A
- * backup asks it of the wrapper inside the file, before signing one no restore could
- * open (`services/backup/backupFileKeys.ts`).
+ * A wrapper is the vault key sealed under the master key. It may be BOUND: sealed with
+ * its epoch and generation as additional data, so that a browser can tell an earlier
+ * vault from the current one. A bound wrapper opens only with exactly that binding, and
+ * every answer and backup file that carries it names it beside the wrapper. So no other
+ * module calls `cryptoService`'s vault-key functions (`vault-key-wrapper-calls.test.ts`):
+ * one that did would work on every unbound account and lose a bound one its vault.
+ *
+ * This client READS both forms and still seals only the unbound one.
+ *
+ * {@link holdsAccountVaultKey} answers whether the key a session holds is the account's
+ * current one, and its callers ask for different reasons. A re-seal must prove it before
+ * sealing every row under the key it holds (a re-seal under a key that is not the
+ * account's would be a vault nothing can open). A session that finds rows it cannot open
+ * asks it to tell a superseded key, because the account rotated from another session,
+ * from a row that is genuinely damaged (`stores/heldVaultKey.ts`). A backup asks it of
+ * the wrapper inside the file, before signing one no restore could open
+ * (`services/backup/backupFileKeys.ts`).
  */
+import {
+  vaultKeyBindingSchema,
+  type StoredVaultKeyBinding,
+  type VaultKeyBinding,
+} from '@hvault/shared';
 import { cryptoService } from './cryptoService';
 
 /** The account's stored wrapper: the vault key sealed under the master key. */
@@ -16,6 +32,151 @@ export interface WrappedVaultKey {
   readonly encrypted: string;
   readonly iv: string;
   readonly tag: string;
+  /**
+   * What it was sealed with; `undefined` for an unbound one. Required, so the compiler
+   * finds every place that builds a wrapper and would forget it.
+   */
+  readonly binding: VaultKeyBinding | undefined;
+}
+
+/** The live wrapper of a sign-in or unlock answer, a profile or a backup file. */
+export const liveWrapperOf = (source: {
+  encryptedVaultKey: string;
+  vaultKeyIv: string;
+  vaultKeyTag: string;
+  vaultKeyBinding?: VaultKeyBinding | undefined;
+}): WrappedVaultKey => ({
+  encrypted: source.encryptedVaultKey,
+  iv: source.vaultKeyIv,
+  tag: source.vaultKeyTag,
+  binding: source.vaultKeyBinding,
+});
+
+/** The wrapper an interrupted rotation left on the account, or `null` when none is there. */
+export function pendingWrapperOf(profile: {
+  pendingEncryptedVaultKey?: string | undefined;
+  pendingVaultKeyIv?: string | undefined;
+  pendingVaultKeyTag?: string | undefined;
+  pendingVaultKeyBinding?: VaultKeyBinding | undefined;
+}): WrappedVaultKey | null {
+  const {
+    pendingEncryptedVaultKey: encrypted,
+    pendingVaultKeyIv: iv,
+    pendingVaultKeyTag: tag,
+    pendingVaultKeyBinding: binding,
+  } = profile;
+  if (encrypted === undefined || iv === undefined || tag === undefined) return null;
+  return { encrypted, iv, tag, binding };
+}
+
+/**
+ * The raw vault key inside `wrapper`, for the caller to clear; {@link openVaultKey} hands
+ * out a key instead. THROWS when it does not open under `mek`.
+ *
+ * The binding is parsed HERE, because it can come from a file or a stored copy: a
+ * malformed one opens nothing, and is never read as "unbound".
+ */
+export async function openRawVaultKey(
+  { encrypted, iv, tag, binding }: WrappedVaultKey,
+  mek: CryptoKey,
+): Promise<ArrayBuffer> {
+  if (binding === undefined) return cryptoService.decryptVaultKey(encrypted, iv, tag, mek);
+  const parsed = vaultKeyBindingSchema.safeParse(binding);
+  if (!parsed.success) {
+    throw new Error('Failed to decrypt vault key. The vault key data is corrupted.');
+  }
+  const { epochId, generation } = parsed.data;
+  const additionalData = new TextEncoder().encode(
+    `hvault/vault-key/v2|${epochId}|${String(generation)}`,
+  );
+  return cryptoService.decryptVaultKey(encrypted, iv, tag, mek, additionalData);
+}
+
+/** The vault key inside `wrapper`. Its raw bytes are cleared on every path. */
+export async function openVaultKey(wrapper: WrappedVaultKey, mek: CryptoKey): Promise<CryptoKey> {
+  const raw = await openRawVaultKey(wrapper, mek);
+  try {
+    return await cryptoService.importVaultKey(raw);
+  } finally {
+    cryptoService.clearKey(raw);
+  }
+}
+
+/** Seals `vaultKey` under `mek`. */
+export async function wrapVaultKey(vaultKey: CryptoKey, mek: CryptoKey): Promise<WrappedVaultKey> {
+  const { encrypted, iv, tag } = await cryptoService.encryptVaultKey(vaultKey, mek);
+  return { encrypted, iv, tag, binding: undefined };
+}
+
+/** A fresh vault key, and its wrapper under `mek`. */
+export async function mintVaultKey(
+  mek: CryptoKey,
+): Promise<{ vaultKey: CryptoKey; wrapper: WrappedVaultKey }> {
+  const { newVaultKey, encrypted, iv, tag } = await cryptoService.rotateVaultKey(mek);
+  return { vaultKey: newVaultKey, wrapper: { encrypted, iv, tag, binding: undefined } };
+}
+
+/** Whether two wrappers are the same one: every byte, and what it is bound to. */
+export const isSameWrapper = (a: WrappedVaultKey, b: WrappedVaultKey): boolean =>
+  a.encrypted === b.encrypted &&
+  a.iv === b.iv &&
+  a.tag === b.tag &&
+  a.binding?.epochId === b.binding?.epochId &&
+  a.binding?.generation === b.binding?.generation;
+
+/**
+ * A bound wrapper's IV travels INSIDE its binding, and the plain IV field is left out: a
+ * server that does not know the binding would drop it and store a wrapper nothing opens,
+ * and without the plain IV it refuses the request instead.
+ */
+const sentBinding = ({ binding, iv }: WrappedVaultKey): StoredVaultKeyBinding | undefined =>
+  binding && { ...binding, iv };
+
+/** The fields of a registration that carry the new account's `wrapper`. */
+export function registeredWrapperFields(wrapper: WrappedVaultKey): {
+  encryptedVaultKey: string;
+  vaultKeyTag: string;
+  vaultKeyIv?: string;
+  vaultKeyBinding?: StoredVaultKeyBinding;
+} {
+  const vaultKeyBinding = sentBinding(wrapper);
+  return {
+    encryptedVaultKey: wrapper.encrypted,
+    vaultKeyTag: wrapper.tag,
+    ...(vaultKeyBinding ? { vaultKeyBinding } : { vaultKeyIv: wrapper.iv }),
+  };
+}
+
+/** The fields of a request that carry `wrapper` as the account's new live one. */
+export function newWrapperFields(wrapper: WrappedVaultKey): {
+  newEncryptedVaultKey: string;
+  newVaultKeyTag: string;
+  newVaultKeyIv?: string;
+  newVaultKeyBinding?: StoredVaultKeyBinding;
+} {
+  const newVaultKeyBinding = sentBinding(wrapper);
+  return {
+    newEncryptedVaultKey: wrapper.encrypted,
+    newVaultKeyTag: wrapper.tag,
+    ...(newVaultKeyBinding ? { newVaultKeyBinding } : { newVaultKeyIv: wrapper.iv }),
+  };
+}
+
+/** The fields of a password change that carry an interrupted rotation's wrapper across. */
+export function newPendingWrapperFields(wrapper: WrappedVaultKey): {
+  newPendingEncryptedVaultKey: string;
+  newPendingVaultKeyTag: string;
+  newPendingVaultKeyIv?: string;
+  newPendingVaultKeyBinding?: StoredVaultKeyBinding;
+} {
+  const newPendingVaultKeyBinding = sentBinding(wrapper);
+  return {
+    newPendingEncryptedVaultKey: wrapper.encrypted,
+    newPendingVaultKeyTag: wrapper.tag,
+    ...(newPendingVaultKeyBinding
+      ? { newPendingVaultKeyBinding }
+      : { newPendingVaultKeyIv: wrapper.iv }),
+  };
 }
 
 /**
@@ -32,7 +193,7 @@ export async function holdsAccountVaultKey(
   wrapper: WrappedVaultKey,
   mek: CryptoKey,
 ): Promise<boolean> {
-  const raw = await cryptoService.decryptVaultKey(wrapper.encrypted, wrapper.iv, wrapper.tag, mek);
+  const raw = await openRawVaultKey(wrapper, mek);
   try {
     return await cryptoService.vaultKeyEqualsRaw(heldKey, raw);
   } finally {

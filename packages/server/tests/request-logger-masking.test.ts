@@ -216,12 +216,14 @@ const LOGGABLE_BODY_KEYS = new Map<string, string>([
   // `encryptedData` is: the same class of bulk ciphertext, not a wrapped key.
   ['encryptedPassword', CIPHERTEXT],
   ['encryptionVersion', PUBLIC_PARAMETER],
+  ['epochId', PUBLIC_PARAMETER],
   ['excludeAmbiguous', METADATA],
   ['favorite', METADATA],
   ['fingerprint', PERSONAL],
   ['folderId', METADATA],
   ['folders', METADATA],
   ['format', METADATA],
+  ['generation', PUBLIC_PARAMETER],
   // The first five hex digits of a SHA-1: the k-anonymity range the server forwards
   // to the breach service, public by design.
   ['hashPrefix', PUBLIC_PARAMETER],
@@ -259,8 +261,12 @@ const LOGGABLE_BODY_KEYS = new Map<string, string>([
   ['newBwkTag', PUBLIC_PARAMETER],
   ['newBwkVaultKeyIv', PUBLIC_PARAMETER],
   ['newBwkVaultKeyTag', PUBLIC_PARAMETER],
+  // What a wrapped key is bound to: its epoch, its generation and its IV, all authenticated
+  // and none of them secret. The wrapped key beside it is masked.
+  ['newPendingVaultKeyBinding', PUBLIC_PARAMETER],
   ['newPendingVaultKeyIv', PUBLIC_PARAMETER],
   ['newPendingVaultKeyTag', PUBLIC_PARAMETER],
+  ['newVaultKeyBinding', PUBLIC_PARAMETER],
   ['newVaultKeyIv', PUBLIC_PARAMETER],
   ['newVaultKeyTag', PUBLIC_PARAMETER],
   ['noncePrefix', PUBLIC_PARAMETER],
@@ -289,6 +295,9 @@ const LOGGABLE_BODY_KEYS = new Map<string, string>([
   ['userAgent', PERSONAL],
   // The vault-field format a rotating client understands.
   ['vaultFieldFormat', METADATA],
+  ['vaultKeyBinding', PUBLIC_PARAMETER],
+  // The wrapped-key format a client says it can open.
+  ['vaultKeyFormat', METADATA],
   ['vaultKeyIv', PUBLIC_PARAMETER],
   ['vaultKeyTag', PUBLIC_PARAMETER],
   ['vaultKeyVersion', METADATA],

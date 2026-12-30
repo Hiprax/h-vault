@@ -16,7 +16,11 @@ import type { IUserProfile, ItemType, PurgeUnreadableInput } from '@hvault/share
 import { useAuthStore } from '../../stores/authStore';
 import { getProfileApi } from '../api/userApi';
 import { readDocumentsConfigFresh } from '../api/configApi';
-import { holdsAccountVaultKey, type WrappedVaultKey } from '../crypto/accountVaultKey';
+import {
+  holdsAccountVaultKey,
+  liveWrapperOf,
+  type WrappedVaultKey,
+} from '../crypto/accountVaultKey';
 import { zeroDek } from '../crypto/documentCryptoService';
 import {
   classifyFolder,
@@ -87,11 +91,7 @@ export async function scanUnreadableEntries(
   if (!body.success) throw new Error('Failed to read the account');
   const profile = body.data;
   onProfile(profile);
-  const wrapper: WrappedVaultKey = {
-    encrypted: profile.encryptedVaultKey,
-    iv: profile.vaultKeyIv,
-    tag: profile.vaultKeyTag,
-  };
+  const wrapper = liveWrapperOf(profile);
 
   let current: boolean;
   try {

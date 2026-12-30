@@ -1,6 +1,10 @@
 import type { IUserProfile } from '@hvault/shared';
 import { cryptoService } from '../services/crypto/cryptoService';
-import { holdsAccountVaultKey, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
+import {
+  holdsAccountVaultKey,
+  liveWrapperOf,
+  type WrappedVaultKey,
+} from '../services/crypto/accountVaultKey';
 
 /**
  * The proof of the master password a sensitive request carries: the auth hash,
@@ -68,13 +72,10 @@ export async function judgeHeldKey(
   mek: CryptoKey,
 ): Promise<'current' | 'replaced' | 'unopened' | 'rotated'> {
   if ((account.vaultKeyVersion ?? 0) !== heldVersion) return 'rotated';
-  const wrapper = {
-    encrypted: account.encryptedVaultKey,
-    iv: account.vaultKeyIv,
-    tag: account.vaultKeyTag,
-  };
   try {
-    return (await holdsAccountVaultKey(heldKey, wrapper, mek)) ? 'current' : 'replaced';
+    return (await holdsAccountVaultKey(heldKey, liveWrapperOf(account), mek))
+      ? 'current'
+      : 'replaced';
   } catch {
     return 'unopened';
   }

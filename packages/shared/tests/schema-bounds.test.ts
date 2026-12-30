@@ -41,8 +41,8 @@ import {
   login2faSchema,
   registerSchema,
   resetPasswordSchema,
-  verifyUnlockResultSchema,
 } from '../src/schemas/auth.js';
+import { verifyUnlockResultSchema } from '../src/schemas/common.js';
 import {
   createFolderSchema,
   updateFolderSchema,

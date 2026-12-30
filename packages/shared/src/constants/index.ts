@@ -160,6 +160,20 @@ export const MAX_WRAPPED_VAULT_KEY_LENGTH = 200;
 export const MAX_VAULT_KEY_IV_LENGTH = 24;
 export const MAX_VAULT_KEY_TAG_LENGTH = 32;
 /**
+ * The vault-key wrapper format a client that opens BOUND wrappers names at sign-in,
+ * second factor and unlock. A bound wrapper is sealed with its epoch and generation
+ * as additional data, so a client that does not know them cannot open it: without
+ * this number such an account is told to reload instead of that its password is wrong.
+ */
+export const VAULT_KEY_FORMAT = 2;
+/**
+ * The epoch of a vault-key binding: 16 random bytes in base64url, or `legacy`, the
+ * fixed epoch every account whose wrapper was never bound belongs to. Neither may
+ * contain the `|` that separates the parts of the additional data.
+ */
+export const VAULT_KEY_EPOCH_PATTERN = /^(?:legacy|[A-Za-z0-9_-]{22})$/;
+export const MAX_VAULT_KEY_EPOCH_LENGTH = 22;
+/**
  * The longest IV a sealed vault field carries on the wire: twelve random bytes in
  * base64, behind the `v2:` marker of a field bound to its row. The bound the
  * existing field schemas spell inline as `.max(24)`; named here for the fields

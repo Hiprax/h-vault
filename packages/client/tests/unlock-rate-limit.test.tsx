@@ -277,7 +277,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
@@ -315,7 +315,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });

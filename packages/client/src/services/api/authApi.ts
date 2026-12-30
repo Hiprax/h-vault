@@ -12,8 +12,10 @@ import type {
   LoginResponse,
   SuccessfulLoginResponse,
   RegisterResponse,
+  StoredVaultKeyBinding,
   EmailStatusResponse,
 } from '@hvault/shared';
+import { VAULT_KEY_FORMAT } from '@hvault/shared';
 import { sessionEpoch } from '../../lib/sessionEpoch.js';
 import { api, performTokenRefresh } from './client.js';
 import { withRefreshLock, type RefreshLockTerms } from './refreshLock.js';
@@ -26,8 +28,9 @@ export interface RegisterPayload {
   email: string;
   authHash: string;
   encryptedVaultKey: string;
-  vaultKeyIv: string;
+  vaultKeyIv?: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: StoredVaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: string;
   encryptionVersion: number;
@@ -76,8 +79,9 @@ export interface ResetPasswordPayload {
   email: string;
   newAuthHash: string;
   newEncryptedVaultKey: string;
-  newVaultKeyIv: string;
+  newVaultKeyIv?: string;
   newVaultKeyTag: string;
+  newVaultKeyBinding?: StoredVaultKeyBinding;
 }
 
 // ---------------------------------------------------------------------------
@@ -116,13 +120,13 @@ function postInTurn<T>(
 }
 
 export function loginApi(data: LoginPayload): Promise<AxiosResponse<ApiResponse<LoginResponse>>> {
-  return postInTurn('/auth/login', data);
+  return postInTurn('/auth/login', { ...data, vaultKeyFormat: VAULT_KEY_FORMAT });
 }
 
 export function login2faApi(
   data: Login2faPayload,
 ): Promise<AxiosResponse<ApiResponse<SuccessfulLoginResponse>>> {
-  return postInTurn('/auth/login/2fa', data);
+  return postInTurn('/auth/login/2fa', { ...data, vaultKeyFormat: VAULT_KEY_FORMAT });
 }
 
 /**

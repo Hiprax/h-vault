@@ -295,7 +295,7 @@ describe('scanUnreadableEntries', () => {
 
 describe('isCleanScan', () => {
   const clean: UnreadableScan = {
-    wrapper: { encrypted: 'e', iv: 'i', tag: 't' },
+    wrapper: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
     items: [],
     folders: [],
     damaged: { items: 0, folders: 0 },
@@ -325,7 +325,7 @@ describe('isCleanScan', () => {
 describe('buildPurgePayload', () => {
   it('names the proof, the wrapper judged under, and each row with its IVs, and nothing else', () => {
     const scan: UnreadableScan = {
-      wrapper: { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag' },
+      wrapper: { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag', binding: undefined },
       items: [
         { id: 'i1', nameIv: 'n1', dataIv: 'd1', itemType: 'login', createdAt: 'c', inTrash: true },
       ],

@@ -18,6 +18,7 @@ import { resetPasswordApi } from '../services/api/authApi';
 import { cn, getApiErrorMessage } from '../lib/utils';
 import { useLinkToken } from '../lib/linkToken';
 import { accountEmailSchema } from '../lib/accountEmail';
+import { newWrapperFields, wrapVaultKey } from '../services/crypto/accountVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -135,15 +136,13 @@ export default function ResetPasswordPage() {
       newVaultKeyCK = await cryptoService.importVaultKey(newVaultKeyRaw);
       cryptoService.clearKey(newVaultKeyRaw);
       newVaultKeyRaw = null;
-      const encryptedVaultKeyData = await cryptoService.encryptVaultKey(newVaultKeyCK, newMek);
+      const wrapper = await wrapVaultKey(newVaultKeyCK, newMek);
 
       await resetPasswordApi({
         token,
         email: values.email,
         newAuthHash,
-        newEncryptedVaultKey: encryptedVaultKeyData.encrypted,
-        newVaultKeyIv: encryptedVaultKeyData.iv,
-        newVaultKeyTag: encryptedVaultKeyData.tag,
+        ...newWrapperFields(wrapper),
       });
 
       setIsSuccess(true);

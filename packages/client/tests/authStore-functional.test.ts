@@ -1040,6 +1040,7 @@ describe('authStore.unlock', () => {
     encrypted: 'enc-vk-stored',
     iv: 'vk-iv-stored',
     tag: 'vk-tag-stored',
+    binding: undefined,
   };
 
   beforeEach(() => {
@@ -1162,7 +1163,12 @@ describe('authStore.unlock — the live wrapper verify-unlock answers with', () 
   // made in another session re-wraps a NEW key under the same master key, so the
   // cached one still opens — onto the superseded key, under which no row can be
   // read. The live wrapper is the account's current one.
-  const cached = { encrypted: 'enc-vk-cached', iv: 'vk-iv-cached', tag: 'vk-tag-cached' };
+  const cached = {
+    encrypted: 'enc-vk-cached',
+    iv: 'vk-iv-cached',
+    tag: 'vk-tag-cached',
+    binding: undefined,
+  };
   const live = {
     encryptedVaultKey: 'enc-vk-live',
     vaultKeyIv: 'vk-iv-live',
@@ -1339,7 +1345,7 @@ describe('authStore.lock — the reason a vault locked itself', () => {
       isLocked: false,
       vaultKey: mockVaultKeyCK,
       mek: mockMek,
-      encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },
+      encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
     });
     vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(new ArrayBuffer(32));
   });

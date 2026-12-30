@@ -23,6 +23,7 @@ import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { loadSettingsLazyModules } from './settingsLazyModules';
 import { loadBeforeTests } from './support/loadBeforeTests';
 import { accessTokenFor } from './support/accessTokens';
+import { LIVE, PENDING, bindKey, type Binding } from './support/boundWrapper';
 import { settleBusyPage } from './support/settlePage';
 
 const mocks = vi.hoisted(() => ({ toast: vi.fn() }));
@@ -85,6 +86,8 @@ interface Wrapper {
   encrypted: string;
   iv: string;
   tag: string;
+  /** What the wrapper was sealed with, when it is bound; see `support/boundWrapper.ts`. */
+  binding?: Binding;
 }
 type Answer = (config: AxiosResponse['config']) => Promise<AxiosResponse>;
 
@@ -93,6 +96,7 @@ let stored: { wrapper: Wrapper; vaultKeyVersion: number; pending?: Wrapper };
 let onProfile: Answer;
 let onChange: Answer;
 let onRefresh: Answer;
+let onRotate: Answer;
 /** Every request sent, in order, and the bodies of the password changes. */
 let seen: string[];
 let changes: Record<string, unknown>[];
@@ -132,7 +136,7 @@ const server: AxiosAdapter = (config) => {
   }
   if (url === ROTATE) {
     rotations.push(JSON.parse(config.data as string) as Record<string, unknown>);
-    return answer({ success: true, data: { updatedCount: 0 } })(config);
+    return onRotate(config);
   }
   if (url === BACKUP_SETUP || url === BACKUP_CHANGE) {
     backupKeys.push(JSON.parse(config.data as string) as Record<string, unknown>);
@@ -176,6 +180,7 @@ const profile: Answer = (config) =>
       encryptedVaultKey: stored.wrapper.encrypted,
       vaultKeyIv: stored.wrapper.iv,
       vaultKeyTag: stored.wrapper.tag,
+      vaultKeyBinding: stored.wrapper.binding,
       vaultKeyVersion: stored.vaultKeyVersion,
       interruptedRotation: stored.pending !== undefined,
       ...(stored.pending === undefined
@@ -184,6 +189,7 @@ const profile: Answer = (config) =>
             pendingEncryptedVaultKey: stored.pending.encrypted,
             pendingVaultKeyIv: stored.pending.iv,
             pendingVaultKeyTag: stored.pending.tag,
+            pendingVaultKeyBinding: stored.pending.binding,
           }),
       kdfIterations: 600_000,
       settings: {
@@ -226,6 +232,7 @@ beforeEach(async () => {
   stored = { wrapper: held.wrapper, vaultKeyVersion: VERSION };
   onProfile = profile;
   onChange = answer({ success: true, data: null });
+  onRotate = answer({ success: true, data: { updatedCount: 0 } });
   onRefresh = (config) =>
     answer({ success: true, data: { accessToken: accessTokenFor(USER.userId, 2) } })(config);
   seen = [];
@@ -644,6 +651,142 @@ describe('a vault key rotation from a tab the account has moved on from', () => 
 
     expect(rotations).toHaveLength(1);
     expect(rotations[0]).toMatchObject({ newEncryptedVaultKey: stored.pending.encrypted });
+  });
+});
+
+describe('an account whose vault key is bound to its epoch and generation', () => {
+  // The client reads that form and does not write it yet: what it seals itself still
+  // goes out in the plain one, with no binding named, and the server decides.
+  const PLAIN = ['newEncryptedVaultKey', 'newVaultKeyIv', 'newVaultKeyTag'];
+  const PLAIN_PENDING = [
+    'newPendingEncryptedVaultKey',
+    'newPendingVaultKeyIv',
+    'newPendingVaultKeyTag',
+  ];
+  const keyFields = (body: Record<string, unknown> | undefined): string[] =>
+    Object.keys(body ?? {}).filter((name) => /VaultKey/.test(name) && /^new/.test(name));
+
+  const currentMek = (): Promise<CryptoKey> => digestKey(`mek:${CURRENT}`);
+
+  beforeEach(async () => {
+    stored.wrapper = await bindKey(useAuthStore.getState().vaultKey!, await currentMek(), LIVE);
+  });
+
+  it('finishes an interrupted rotation with the stored wrapper verbatim, binding included', async () => {
+    const pending = await newVaultKey(CURRENT);
+    const wrapper = await bindKey(pending.key, await currentMek(), PENDING);
+    stored.pending = wrapper;
+
+    expect(await rotate('Finish Rotation', 'Confirm Rotation')).toContain(FINISHED);
+
+    expect(rotations).toHaveLength(1);
+    const [body] = rotations;
+    // The IV travels only inside the binding: a server that would drop the binding
+    // refuses the request for the missing IV instead of storing half a wrapper.
+    expect(keyFields(body).sort()).toEqual([
+      'newEncryptedVaultKey',
+      'newVaultKeyBinding',
+      'newVaultKeyTag',
+    ]);
+    expect(body).toMatchObject({
+      newEncryptedVaultKey: wrapper.encrypted,
+      newVaultKeyTag: wrapper.tag,
+    });
+    expect(body?.newVaultKeyBinding).toEqual({ ...PENDING, iv: wrapper.iv });
+    // And this session goes on with that key and that binding.
+    expect(useAuthStore.getState().encryptedVaultKeyData).toEqual(wrapper);
+    const raw = await crypto.subtle.exportKey('raw', pending.key);
+    expect(await cryptoService.vaultKeyEqualsRaw(useAuthStore.getState().vaultKey!, raw)).toBe(
+      true,
+    );
+  });
+
+  it('takes a Finish whose answer was lost for committed only when the binding is the one it sent', async () => {
+    const pending = await newVaultKey(CURRENT);
+    const wrapper = await bindKey(pending.key, await currentMek(), PENDING);
+    stored.pending = wrapper;
+    const before = useAuthStore.getState().vaultKey;
+    onRotate = (config) => {
+      // The very bytes, under a binding that is not theirs: nothing opens that.
+      stored = { wrapper: { ...wrapper, binding: LIVE }, vaultKeyVersion: VERSION + 1 };
+      return refuse(502, 'Bad Gateway')(config);
+    };
+
+    expect(await rotate('Finish Rotation', 'Confirm Rotation')).not.toContain(FINISHED);
+
+    expect(rotations).toHaveLength(1);
+    expect(useAuthStore.getState().vaultKey).toBe(before);
+  });
+
+  it('opens it before a rotation, a Discard and a password change, which still send the plain form', async () => {
+    const key = useAuthStore.getState().vaultKey!;
+    expect(await rotate('Rotate Key', 'Confirm Rotation')).toContain(ROTATED);
+    expect(keyFields(rotations[0]).sort()).toEqual(PLAIN);
+    // The key it sealed is the one the session is on now, unbound.
+    expect(useAuthStore.getState().encryptedVaultKeyData).toEqual({
+      encrypted: rotations[0]?.newEncryptedVaultKey,
+      iv: rotations[0]?.newVaultKeyIv,
+      tag: rotations[0]?.newVaultKeyTag,
+      binding: undefined,
+    });
+    cleanup();
+
+    const again = async () => {
+      useAuthStore.setState({ vaultKey: key, mek: await currentMek(), vaultKeyVersion: VERSION });
+    };
+    await again();
+    stored.pending = await bindKey((await newVaultKey(CURRENT)).key, await currentMek(), PENDING);
+    const abandon = 'Rotate with a new key instead, abandoning the interrupted one';
+    expect(await rotate(abandon, 'Confirm Rotation')).toContain(ROTATED);
+    expect(rotations[1]).toMatchObject({ discardPendingVaultKey: true });
+    expect(keyFields(rotations[1]).sort()).toEqual(PLAIN);
+    cleanup();
+
+    await again();
+    expect(await changePassword()).toEqual([CHANGED]);
+    expect(keyFields(changes[0]).sort()).toEqual([...PLAIN, ...PLAIN_PENDING].sort());
+    expect(await opensTo(changes[0]!, key)).toBe(true);
+  });
+
+  it('names it in the plain form in a re-seal, which stores no key and so says nothing of the binding', async () => {
+    const live = stored.wrapper;
+
+    expect(await rotate('Re-seal', 'Confirm Re-seal')).toContain('Vault entries re-sealed');
+
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]).toMatchObject({
+      reseal: true,
+      newEncryptedVaultKey: live.encrypted,
+      newVaultKeyIv: live.iv,
+      newVaultKeyTag: live.tag,
+    });
+    expect(keyFields(rotations[0]).sort()).toEqual(PLAIN);
+  });
+
+  it('opens it again for the one retry after a rotation made elsewhere', async () => {
+    const theirs = await newVaultKey(CURRENT);
+    onChange = async (config) => {
+      onChange = answer({ success: true, data: null });
+      stored = {
+        wrapper: await bindKey(theirs.key, await currentMek(), PENDING),
+        vaultKeyVersion: VERSION + 1,
+      };
+      return Promise.reject(
+        new AxiosError('conflict', 'ERR_BAD_REQUEST', config, undefined, {
+          status: 409,
+          statusText: 'Conflict',
+          data: { success: false, message: 'rotated', data: { vaultKeyVersion: VERSION + 1 } },
+          headers: {},
+          config,
+        }),
+      );
+    };
+
+    expect(await changePassword()).toEqual([CHANGED]);
+
+    expect(changes).toHaveLength(2);
+    expect(await opensTo(changes[1]!, theirs.key)).toBe(true);
+    expect(keyFields(changes[1]).sort()).toEqual(PLAIN);
   });
 });
 

@@ -4,7 +4,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from '@hvault/shared/zod';
 import { Lock, Eye, EyeOff, LogOut, CircleExclamationPoint, Shield, Clock } from 'lucide-react';
-import { verifyUnlockResultSchema } from '@hvault/shared';
+import { VAULT_KEY_FORMAT, verifyUnlockResultSchema } from '@hvault/shared';
 import type { VerifyUnlockResult } from '@hvault/shared';
 import { useAuthStore } from '../../stores/authStore';
 import { api, performTokenRefresh } from '../../services/api/client';
@@ -159,6 +159,7 @@ async function liveVaultKeyFromProfile(): Promise<VerifyUnlockResult | undefined
         encryptedVaultKey: body.data.encryptedVaultKey,
         vaultKeyIv: body.data.vaultKeyIv,
         vaultKeyTag: body.data.vaultKeyTag,
+        vaultKeyBinding: body.data.vaultKeyBinding,
         // An account that has never rotated stores no generation, and is on 0.
         vaultKeyVersion: body.data.vaultKeyVersion ?? 0,
       });
@@ -275,7 +276,7 @@ export function UnlockScreen() {
   const verifyUnlock = (authHash: string, epoch: number) =>
     api.post(
       '/auth/verify-unlock',
-      { authHash },
+      { authHash, vaultKeyFormat: VAULT_KEY_FORMAT },
       // Bound to the session the password was typed in: see `handleUnlock`.
       { _skipAuthRefresh: true, _hvEpoch: epoch },
     );

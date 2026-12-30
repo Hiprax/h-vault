@@ -82,6 +82,20 @@ import {
   isAllowedRegistrationDomain,
   returnInvitationClaim,
 } from '../utils/invitations.js';
+import {
+  OUTDATED_CLIENT_MESSAGE,
+  OUTDATED_RESET_CLIENT_MESSAGE,
+  PENDING_WRAPPER_DROPPED,
+  WRAPPER_BINDING_FIELDS,
+  assertBindingKept,
+  bindingKeptFilter,
+  holdsBoundWrapper,
+  isOutdatedClient,
+  liveWrapperAnswer,
+  newLiveWrapper,
+  refuseOutdatedClient,
+  wrapperWrite,
+} from '../utils/vaultKeyWrapper.js';
 import { clearCsrfCookie } from '../middleware/csrf.js';
 import {
   clearRefreshCookie,
@@ -454,6 +468,7 @@ const ALLOWED_REGISTER_FIELDS = new Set([
   'encryptedVaultKey',
   'vaultKeyIv',
   'vaultKeyTag',
+  'vaultKeyBinding',
   'kdfIterations',
   'kdfAlgorithm',
   'encryptionVersion',
@@ -557,6 +572,8 @@ export const register = catchAsync(async (req: Request, res: Response): Promise<
   try {
     user = await User.create({
       ...sanitized,
+      // A bound wrapper brings its IV inside the binding; it is stored in both places.
+      ...(body.vaultKeyBinding ? { vaultKeyIv: body.vaultKeyBinding.iv } : {}),
       authHash: hashedAuth,
       // A new account starts caught up: the release notes are for what changed
       // since someone last used the app, and this account has not used it yet.
@@ -721,7 +738,7 @@ async function recoverInterruptedRotation(
 
 export const login = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as LoginInput;
-  const { email, authHash, deviceInfo, rememberMe } = body;
+  const { email, authHash, deviceInfo, rememberMe, vaultKeyFormat } = body;
   const { ip, userAgent } = getRequestContext(req);
 
   // The device proof the browser presented, looked up by its hash alone BEFORE
@@ -787,7 +804,16 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
   // atomic claim: of two requests racing with it, only the one whose delete landed is
   // proven, so it cannot carry a browser past the password lockout twice. The other
   // goes on as the unproven browser it now is.
-  if (isMatch && countedProof?.singleUse && !(await consumeDeviceProof(countedProof))) {
+  //
+  // Not for a client that cannot open this account's vault key: it is refused below, once
+  // its browser has counted as proven, so the proof stays for the client that can use it.
+  const outdatedClient = isOutdatedClient(user, vaultKeyFormat);
+  if (
+    isMatch &&
+    !outdatedClient &&
+    countedProof?.singleUse &&
+    !(await consumeDeviceProof(countedProof))
+  ) {
     slot = await reserveAttempt(user._id, 'password');
   }
 
@@ -899,6 +925,11 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     return;
   }
 
+  // An outdated client on an account whose vault key it cannot open. Here, where the
+  // password is proven and its attempt taken back, and before a trusted device, a
+  // challenge or a session is spent on a sign-in that would open nothing.
+  if (outdatedClient) throw httpErrors.conflict(OUTDATED_CLIENT_MESSAGE);
+
   // The same served discharge for a PROVEN browser, which reserved nothing on the
   // account. Without it the counter would sit at the threshold, and the first typo from
   // an unrecognised browser would re-lock the account for another half hour.
@@ -979,9 +1010,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
       success: true,
       data: {
         accessToken,
-        encryptedVaultKey: user.encryptedVaultKey,
-        vaultKeyIv: user.vaultKeyIv,
-        vaultKeyTag: user.vaultKeyTag,
+        ...liveWrapperAnswer(user),
         kdfIterations: user.kdfIterations,
         kdfAlgorithm: user.kdfAlgorithm,
         // Which vault key the wrapped key above IS. A rotation revokes nothing
@@ -1093,7 +1122,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
 
 export const login2fa = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as Login2faInput;
-  const { tempToken, code, deviceInfo } = body;
+  const { tempToken, code, deviceInfo, vaultKeyFormat } = body;
   const { ip, userAgent } = getRequestContext(req);
 
   let payload: JwtTempPayload;
@@ -1168,6 +1197,10 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
   if (!user.twoFactorEnabled || !user.twoFactorSecret) {
     throw httpErrors.badRequest(ERROR_CODES.TWO_FA_NOT_ENABLED);
   }
+
+  // Asked again here, because the wrapper may have been bound since the password step.
+  // Before the code is read: neither it nor the challenge is spent on this refusal.
+  refuseOutdatedClient(user, vaultKeyFormat);
 
   // The browser's device proof, read now, before the code is checked, so a read
   // failure is a 500 that has spent nothing rather than one after a TOTP step or a
@@ -1346,9 +1379,7 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
     success: true,
     data: {
       accessToken,
-      encryptedVaultKey: user.encryptedVaultKey,
-      vaultKeyIv: user.vaultKeyIv,
-      vaultKeyTag: user.vaultKeyTag,
+      ...liveWrapperAnswer(user),
       kdfIterations: user.kdfIterations,
       kdfAlgorithm: user.kdfAlgorithm,
       // The 2FA leg completes a sign-in exactly as the direct one does, so it
@@ -2017,9 +2048,22 @@ export const forgotPassword = catchAsync(async (req: Request, res: Response): Pr
 
 // ─── Reset Password ─────────────────────────────────────────────────────────
 
+/**
+ * Thrown inside a reset when the condition its credential write depends on no longer
+ * holds. Answered only after the transaction has ended, where one read of the account
+ * says which part of the condition it was.
+ */
+class ProvenCredentialMoved extends Error {
+  constructor() {
+    super('the account moved between the proof of the link and the write');
+    this.name = 'ProvenCredentialMoved';
+  }
+}
+
 export const resetPassword = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as ResetPasswordInput;
-  const { token, email, newAuthHash, newEncryptedVaultKey, newVaultKeyIv, newVaultKeyTag } = body;
+  const { token, email, newAuthHash } = body;
+  const newWrapper = newLiveWrapper(body);
 
   let payload: JwtResetPayload;
   try {
@@ -2061,6 +2105,10 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
     throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   }
 
+  // An outdated page would replace a bound vault key by an unbound one. Refused before
+  // anything is spent or revoked: the link still works for the updated page.
+  assertBindingKept(user, [newWrapper], OUTDATED_RESET_CLIENT_MESSAGE);
+
   const hashedAuth = await bcrypt.hash(newAuthHash, config.BCRYPT_ROUNDS);
 
   // The link is good for the credential it names and nothing else, and hashing the
@@ -2069,10 +2117,15 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
   // requests that proved one credential, exactly one replaces it. `authHash` alone
   // decides that: bcrypt salts every hash afresh, so a change always moves it, even
   // one back to the same password.
+  //
+  // A rotation or a password change on another device may also have bound the vault key
+  // since the check above, and a rotation leaves `authHash` alone, so that check is part
+  // of the condition as well.
   const provenCredential = {
     _id: user._id,
     authHash: user.authHash,
     deletionPending: { $ne: true },
+    ...bindingKeptFilter(newWrapper),
   };
 
   /**
@@ -2101,21 +2154,20 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
     return { trustedDevices, recipients };
   };
 
-  /** The one write that replaces the credential, or the answer a dead link gets. */
+  /** The one write that replaces the credential; it throws when the condition missed. */
   const storeNewCredential = async (session?: mongoose.ClientSession): Promise<void> => {
     // Built per attempt: the driver may run a transaction again, and a
     // `passwordChangedAt` from the first attempt would let an access token issued
     // in between outlive the password.
     const lockoutCleared = lockoutClearUpdate('password');
+    const wrapper = wrapperWrite('live', newWrapper);
     const written = await User.updateOne(
       provenCredential,
       {
         $set: {
           ...lockoutCleared.$set,
           authHash: hashedAuth,
-          encryptedVaultKey: newEncryptedVaultKey,
-          vaultKeyIv: newVaultKeyIv,
-          vaultKeyTag: newVaultKeyTag,
+          ...wrapper.$set,
           passwordChangedAt: new Date(),
           // The write fence, for the same reason as the pending wrapper below: a
           // reset that lands while a rotation was still flagged would otherwise leave
@@ -2125,6 +2177,7 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
         },
         $unset: {
           ...lockoutCleared.$unset,
+          ...wrapper.$unset,
           // An interrupted rotation's wrapper is dropped HERE, and this is the one
           // place dropping it is correct rather than destructive.
           //
@@ -2146,42 +2199,57 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
           // can never be finished, for ever; and `bulkReEncrypt`'s outstanding-rotation
           // guard reads the same field, so every future rotation on the account would
           // be refused until the user discarded a wrapper nothing had told them about.
-          pendingEncryptedVaultKey: 1,
-          pendingVaultKeyIv: 1,
-          pendingVaultKeyTag: 1,
+          ...PENDING_WRAPPER_DROPPED,
         },
       },
       session ? { session } : {},
     );
-    if (written.matchedCount === 0) {
-      throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
-    }
+    if (written.matchedCount === 0) throw new ProvenCredentialMoved();
+  };
+
+  /** Why the condition missed, read once more after whatever it stopped has ended. */
+  const refusalForMovedCredential = async (): Promise<Error> => {
+    const current = await User.findOne({
+      _id: user._id,
+      authHash: user.authHash,
+      deletionPending: { $ne: true },
+    })
+      .read('primary')
+      .select(WRAPPER_BINDING_FIELDS)
+      .lean();
+    // Still the credential the link names, and a wrapper is bound now: another device
+    // bound it meanwhile, and the link is not dead.
+    return current !== null && holdsBoundWrapper(current)
+      ? httpErrors.conflict(OUTDATED_RESET_CLIENT_MESSAGE)
+      : httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   };
 
   const transactional = supportsTransactions(mongoose.connection);
   let revoked = { trustedDevices: 0, recipients: 0 };
-  if (transactional) {
-    const session = await mongoose.startSession();
-    try {
-      // Assigned, never added to: the driver may run the callback again. A link that
-      // turns out to be dead throws, which takes every revocation back.
-      await session.withTransaction(async () => {
-        revoked = await revokeOldFooting(session);
-        await storeNewCredential(session);
-      });
-    } finally {
-      await session.endSession();
+  try {
+    if (transactional) {
+      const session = await mongoose.startSession();
+      try {
+        // Assigned, never added to: the driver may run the callback again. A condition
+        // that missed throws, which takes every revocation back.
+        await session.withTransaction(async () => {
+          revoked = await revokeOldFooting(session);
+          await storeNewCredential(session);
+        });
+      } finally {
+        await session.endSession();
+      }
+    } else {
+      // No transaction to take the revocations back, so the credential is looked at
+      // once more before the first of them. A loser that passes this look and then
+      // misses its write has still ended every session, the winner's new one included:
+      // the owner signs in again.
+      if (!(await User.exists(provenCredential).read('primary'))) throw new ProvenCredentialMoved();
+      revoked = await revokeOldFooting();
+      await storeNewCredential();
     }
-  } else {
-    // No transaction to take the revocations back, so the credential is looked at
-    // once more before the first of them. A loser that passes this look and then
-    // misses its write has still ended every session, the winner's new one included:
-    // the owner signs in again.
-    if (!(await User.exists(provenCredential).read('primary'))) {
-      throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
-    }
-    revoked = await revokeOldFooting();
-    await storeNewCredential();
+  } catch (error) {
+    throw error instanceof ProvenCredentialMoved ? await refusalForMovedCredential() : error;
   }
   // An erasure that claims the account right AFTER the write: nothing more is written
   // for it (no opt-out change, no audit row, no notice) and the link is answered as
@@ -2438,7 +2506,7 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
     throw httpErrors.unauthorized('Authentication required');
   }
 
-  const { authHash } = req.body as VerifyUnlockInput;
+  const { authHash, vaultKeyFormat } = req.body as VerifyUnlockInput;
 
   const fullUser = await User.findById(user._id).select('+authHash').read('primary');
   if (!fullUser) {
@@ -2459,6 +2527,9 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
     throw httpErrors.unauthorized('Invalid credentials');
   }
 
+  // Before the audit row: nothing was unlocked.
+  refuseOutdatedClient(fullUser, vaultKeyFormat);
+
   await createAuditLog(
     user._id,
     'vault_unlock',
@@ -2473,9 +2544,7 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
   // credential this request just proved nor an interrupted rotation's wrapper can
   // ever ride along with it.
   const data: VerifyUnlockResult = {
-    encryptedVaultKey: fullUser.encryptedVaultKey,
-    vaultKeyIv: fullUser.vaultKeyIv,
-    vaultKeyTag: fullUser.vaultKeyTag,
+    ...liveWrapperAnswer(fullUser),
     vaultKeyVersion: vaultKeyVersionOf(fullUser),
   };
 

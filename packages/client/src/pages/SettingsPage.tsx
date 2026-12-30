@@ -55,7 +55,18 @@ import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey, useUIStore } from '../stores/uiStore';
 import { beginOwnRotation, endOwnRotation } from '../stores/heldVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
-import { holdsAccountVaultKey, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
+import {
+  holdsAccountVaultKey,
+  isSameWrapper,
+  liveWrapperOf,
+  mintVaultKey,
+  newPendingWrapperFields,
+  newWrapperFields,
+  openVaultKey,
+  pendingWrapperOf,
+  wrapVaultKey,
+  type WrappedVaultKey,
+} from '../services/crypto/accountVaultKey';
 import { api } from '../services/api/client';
 import {
   getProfileApi,
@@ -563,13 +574,6 @@ function isRefusedRefresh(err: unknown): boolean {
   return isAxiosError(err) && err.config?.url === '/auth/refresh' && isSessionGone(err);
 }
 
-/** The three fields a master-password change sends to carry a pending wrapper across. */
-interface RewrappedPendingVaultKey {
-  newPendingEncryptedVaultKey: string;
-  newPendingVaultKeyIv: string;
-  newPendingVaultKeyTag: string;
-}
-
 /**
  * What became of the backup's copy of the vault key after a rotation: written again
  * for the new key; not made, because no backup password was given; not written though
@@ -578,17 +582,12 @@ interface RewrappedPendingVaultKey {
 type BackupCopyOutcome = 'updated' | 'cleared' | 'failed' | 'none';
 
 /**
- * Whether `account`, as just read, stores exactly `wrapper`. The server stores the very
- * bytes a rotation sends, so of the wrapper this page sent it says two things: that
- * rotation committed, and no later one has replaced its key.
+ * Whether `account`, as just read, stores exactly `wrapper`, its binding included. The
+ * server stores the very bytes a rotation sends, so of the wrapper this page sent it says
+ * two things: that rotation committed, and no later one has replaced its key.
  */
-function storesWrapper(account: IUserProfile, wrapper: WrappedVaultKey): boolean {
-  return (
-    account.encryptedVaultKey === wrapper.encrypted &&
-    account.vaultKeyIv === wrapper.iv &&
-    account.vaultKeyTag === wrapper.tag
-  );
-}
+const storesWrapper = (account: IUserProfile, wrapper: WrappedVaultKey): boolean =>
+  isSameWrapper(liveWrapperOf(account), wrapper);
 
 /**
  * The interrupted rotation's vault key, re-wrapped from the OLD master-encryption
@@ -615,14 +614,10 @@ async function rewrapPendingVaultKey(
   profile: IUserProfile | null,
   oldMek: CryptoKey | null,
   newMek: CryptoKey,
-): Promise<RewrappedPendingVaultKey | null> {
+): Promise<ReturnType<typeof newPendingWrapperFields> | null> {
   if (profile?.interruptedRotation !== true) return null;
-  const { pendingEncryptedVaultKey, pendingVaultKeyIv, pendingVaultKeyTag } = profile;
-  if (
-    pendingEncryptedVaultKey === undefined ||
-    pendingVaultKeyIv === undefined ||
-    pendingVaultKeyTag === undefined
-  ) {
+  const pending = pendingWrapperOf(profile);
+  if (pending === null) {
     // The profile says one is outstanding but did not send it. Nothing can be
     // carried, so let the server refuse rather than guess: it reads the account
     // rather than this response and is the authority on whether one exists.
@@ -634,27 +629,9 @@ async function rewrapPendingVaultKey(
     );
   }
 
-  const raw = await cryptoService.decryptVaultKey(
-    pendingEncryptedVaultKey,
-    pendingVaultKeyIv,
-    pendingVaultKeyTag,
-    oldMek,
-  );
-  let pendingKey: CryptoKey;
+  const pendingKey = await openVaultKey(pending, oldMek);
   try {
-    pendingKey = await cryptoService.importVaultKey(raw);
-  } finally {
-    // The 32 plaintext bytes of a real vault key: zeroed on the rejecting path as
-    // well as the accepting one, exactly as the finish-rotation driver does it.
-    cryptoService.clearKey(raw);
-  }
-  try {
-    const wrapped = await cryptoService.encryptVaultKey(pendingKey, newMek);
-    return {
-      newPendingEncryptedVaultKey: wrapped.encrypted,
-      newPendingVaultKeyIv: wrapped.iv,
-      newPendingVaultKeyTag: wrapped.tag,
-    };
+    return newPendingWrapperFields(await wrapVaultKey(pendingKey, newMek));
   } finally {
     await cryptoService.clearCryptoKey(pendingKey);
   }
@@ -1096,7 +1073,7 @@ export default function SettingsPage() {
         return;
       }
 
-      const newEncrypted = await cryptoService.encryptVaultKey(vaultKey, newMek);
+      const newWrapper = await wrapVaultKey(vaultKey, newMek);
 
       // The OTHER key a password change can destroy. See `rewrapPendingVaultKey`.
       // Opened with the typed password's key once that has opened the account's own
@@ -1112,9 +1089,7 @@ export default function SettingsPage() {
         await changePasswordApi({
           currentAuthHash,
           newAuthHash,
-          newEncryptedVaultKey: newEncrypted.encrypted,
-          newVaultKeyIv: newEncrypted.iv,
-          newVaultKeyTag: newEncrypted.tag,
+          ...newWrapperFields(newWrapper),
           // WHICH vault key the wrapper above was built from. This request
           // REPLACES the stored wrapper, so a wrapper built from a key a
           // rotation elsewhere has already superseded would destroy the only
@@ -1151,22 +1126,8 @@ export default function SettingsPage() {
         // us, which is not something a retry fixes.
         const mek = useAuthStore.getState().mek;
         if (!mek) throw err;
-        const rawLiveVaultKey = await cryptoService.decryptVaultKey(
-          profile.data.encryptedVaultKey,
-          profile.data.vaultKeyIv,
-          profile.data.vaultKeyTag,
-          mek,
-        );
-        // `finally`, not a following statement: these are the 32 plaintext bytes
-        // of the account's LIVE vault key, and an `importVaultKey` that rejected
-        // would otherwise leave them in the heap until the collector got to them.
-        // Same shape as `documentsStore`'s own recovery of this exact value.
-        try {
-          recoveredVaultKey = await cryptoService.importVaultKey(rawLiveVaultKey);
-        } finally {
-          cryptoService.clearKey(rawLiveVaultKey);
-        }
-        const rewrapped = await cryptoService.encryptVaultKey(recoveredVaultKey, newMek);
+        recoveredVaultKey = await openVaultKey(liveWrapperOf(profile.data), mek);
+        const rewrapped = await wrapVaultKey(recoveredVaultKey, newMek);
         // Re-derived from the profile just read rather than reused from the first
         // attempt: that read is the authority on whether an interrupted rotation
         // is outstanding, and a crash between the two attempts would make the
@@ -1177,9 +1138,7 @@ export default function SettingsPage() {
         await changePasswordApi({
           currentAuthHash,
           newAuthHash,
-          newEncryptedVaultKey: rewrapped.encrypted,
-          newVaultKeyIv: rewrapped.iv,
-          newVaultKeyTag: rewrapped.tag,
+          ...newWrapperFields(rewrapped),
           ...(retryPending ?? {}),
           // The generation the profile itself reports, which is the one that
           // names the wrapper just unwrapped — not the number the refusal
@@ -2026,10 +1985,7 @@ export default function SettingsPage() {
     let mintedVaultKey: CryptoKey | null = null;
     // What a rotation (never a re-seal, which sends the STORED wrapper) asked the
     // server to commit, once the request is on its way: the key and its wrapper.
-    let sentForCommit: {
-      newVaultKey: CryptoKey;
-      wrapper: { encrypted: string; iv: string; tag: string };
-    } | null = null;
+    let sentForCommit: { newVaultKey: CryptoKey; wrapper: WrappedVaultKey } | null = null;
     // Rows no candidate key opened. They are carried into the payload UNCHANGED
     // (see `passThroughItem`) and reported at the end, never omitted and never
     // silently dropped.
@@ -2063,7 +2019,7 @@ export default function SettingsPage() {
      */
     const adoptRotatedVaultKey = (
       newVaultKey: CryptoKey,
-      wrapper: { encrypted: string; iv: string; tag: string },
+      wrapper: WrappedVaultKey,
       vaultKeyVersion: number,
     ): void => {
       const current = useAuthStore.getState();
@@ -2269,9 +2225,7 @@ export default function SettingsPage() {
       // tab may have finished the rotation in between and committing a superseded
       // wrapper would undo it.
       let newVaultKey: CryptoKey;
-      let encrypted: string;
-      let iv: string;
-      let tag: string;
+      let wrapper: WrappedVaultKey;
       // The generation a re-seal names; read with the wrapper, from ONE response.
       let resealVaultKeyVersion = 0;
       if (resealing) {
@@ -2286,14 +2240,10 @@ export default function SettingsPage() {
         setProfile(currentBody.data);
         const stored = currentBody.data;
         freshProfile = stored;
-        const storedWrapper = {
-          encrypted: stored.encryptedVaultKey,
-          iv: stored.vaultKeyIv,
-          tag: stored.vaultKeyTag,
-        };
+        wrapper = liveWrapperOf(stored);
         // Throws when the MEK cannot open the stored wrapper, which aborts the
         // re-seal through the `catch` below exactly as it always has.
-        const holdsStoredKey = await holdsAccountVaultKey(oldVaultKey, storedWrapper, mek);
+        const holdsStoredKey = await holdsAccountVaultKey(oldVaultKey, wrapper, mek);
         if (!holdsStoredKey) {
           toast({
             title: `${abortedLabel}: ${STALE_KEY_ABORT}`,
@@ -2306,7 +2256,7 @@ export default function SettingsPage() {
             rotationPassword,
             user.email,
             oldVaultKey,
-            storedWrapper,
+            wrapper,
           );
           if (proof === null) {
             toast({
@@ -2338,26 +2288,13 @@ export default function SettingsPage() {
           backupKey = copy.key;
         }
         newVaultKey = oldVaultKey;
-        encrypted = stored.encryptedVaultKey;
-        iv = stored.vaultKeyIv;
-        tag = stored.vaultKeyTag;
         // An account with no stored generation has never rotated, so `0`.
         resealVaultKeyVersion = stored.vaultKeyVersion ?? 0;
       } else if (finishing) {
         const atFinish = await readFreshProfile();
         freshProfile = atFinish;
-        const {
-          interruptedRotation,
-          pendingEncryptedVaultKey,
-          pendingVaultKeyIv,
-          pendingVaultKeyTag,
-        } = atFinish;
-        if (
-          interruptedRotation !== true ||
-          pendingEncryptedVaultKey === undefined ||
-          pendingVaultKeyIv === undefined ||
-          pendingVaultKeyTag === undefined
-        ) {
+        const pending = pendingWrapperOf(atFinish);
+        if (atFinish.interruptedRotation !== true || pending === null) {
           toast({ title: 'There is no interrupted rotation left to finish.', type: 'success' });
           // The dialog is dismissed and the typed password cleared before the
           // return, and both matter. Left open it still reads "Finish Interrupted
@@ -2371,14 +2308,8 @@ export default function SettingsPage() {
           return;
         }
 
-        let rawPendingKey: ArrayBuffer;
         try {
-          rawPendingKey = await cryptoService.decryptVaultKey(
-            pendingEncryptedVaultKey,
-            pendingVaultKeyIv,
-            pendingVaultKeyTag,
-            mek,
-          );
+          newVaultKey = await openVaultKey(pending, mek);
         } catch {
           // The wrapper is sealed under the MEK the rotation ran with. A master
           // password change since the crash replaces the MEK, and no retry and no
@@ -2392,21 +2323,13 @@ export default function SettingsPage() {
           });
           return;
         }
-        try {
-          newVaultKey = await cryptoService.importVaultKey(rawPendingKey);
-          mintedVaultKey = newVaultKey;
-        } finally {
-          // The 32 plaintext bytes of a live vault key: zeroed on the rejecting
-          // path as well as the accepting one.
-          cryptoService.clearKey(rawPendingKey);
-        }
-        // The wrapper is committed VERBATIM, so the key the server stores is
-        // exactly the key the crashed rotation had already sealed rows under.
-        encrypted = pendingEncryptedVaultKey;
-        iv = pendingVaultKeyIv;
-        tag = pendingVaultKeyTag;
+        mintedVaultKey = newVaultKey;
+        // The wrapper is committed VERBATIM, its binding included, so the key the
+        // server stores is exactly the key the crashed rotation had already sealed
+        // rows under.
+        wrapper = pending;
       } else {
-        ({ newVaultKey, encrypted, iv, tag } = await cryptoService.rotateVaultKey(mek));
+        ({ vaultKey: newVaultKey, wrapper } = await mintVaultKey(mek));
         mintedVaultKey = newVaultKey;
       }
 
@@ -2758,7 +2681,7 @@ export default function SettingsPage() {
       // Phase 2: All re-encryptions succeeded — commit atomically to the server
       setRotationProgress(95);
       const idempotencyKey = crypto.randomUUID();
-      if (!resealing) sentForCommit = { newVaultKey, wrapper: { encrypted, iv, tag } };
+      if (!resealing) sentForCommit = { newVaultKey, wrapper };
       requestSent = true;
       const committed = await bulkReEncryptApi({
         authHash,
@@ -2769,9 +2692,9 @@ export default function SettingsPage() {
         // account holds, so an omitted leg is refused outright rather than
         // leaving those rows sealed under the key being replaced.
         documents: reWrappedDocuments,
-        newEncryptedVaultKey: encrypted,
-        newVaultKeyIv: iv,
-        newVaultKeyTag: tag,
+        // A re-seal names the stored wrapper and writes none, so it says nothing of
+        // the binding: the server keeps the one it has.
+        ...newWrapperFields(resealing ? { ...wrapper, binding: undefined } : wrapper),
         ...(discarding ? { discardPendingVaultKey: true } : {}),
         ...(resealing ? { reseal: true } : {}),
         // The generation this rotation moves FROM. The server refuses a rotation
@@ -2799,15 +2722,7 @@ export default function SettingsPage() {
         if (reply.success && reply.data.updatedCount === named) {
           try {
             const current = await readFreshProfile();
-            const stillLive = await holdsAccountVaultKey(
-              oldVaultKey,
-              {
-                encrypted: current.encryptedVaultKey,
-                iv: current.vaultKeyIv,
-                tag: current.vaultKeyTag,
-              },
-              mek,
-            );
+            const stillLive = await holdsAccountVaultKey(oldVaultKey, liveWrapperOf(current), mek);
             if (stillLive) {
               copyUpdated = (await rewrapBackupAfterRotation(current, oldVaultKey)) === 'updated';
             }
@@ -2837,11 +2752,7 @@ export default function SettingsPage() {
         // an over-estimate, because `idempotencyKey` is minted fresh per attempt
         // just above. A replay can therefore only be a retransmission of THIS
         // request, whose first delivery did the increment.
-        adoptRotatedVaultKey(
-          newVaultKey,
-          { encrypted, iv, tag },
-          useAuthStore.getState().vaultKeyVersion + 1,
-        );
+        adoptRotatedVaultKey(newVaultKey, wrapper, useAuthStore.getState().vaultKeyVersion + 1);
 
         // Step 5: the backup copy. Not after a re-seal: the key did not change, so
         // the backup's copy of it is still right.
@@ -2856,7 +2767,7 @@ export default function SettingsPage() {
           // Another browser can have rotated since the commit. The generation just read
           // is then its key's: a copy of this one's would be stored under it, stale from
           // the start, and clearing the copy would remove the other rotation's own.
-          if (storesWrapper(current, { encrypted, iv, tag })) committedProfile = current;
+          if (storesWrapper(current, wrapper)) committedProfile = current;
         } catch {
           // The rotation stands. The copy cannot be written without this read, which
           // the warning below says.

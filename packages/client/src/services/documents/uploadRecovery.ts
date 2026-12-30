@@ -67,6 +67,7 @@ import {
   isAccountLocked,
   isSessionGone,
 } from '../auth/sessionFailure.js';
+import { liveWrapperOf, openVaultKey } from '../crypto/accountVaultKey.js';
 import { cryptoService } from '../crypto/cryptoService.js';
 import { deriveWrapKey, wrapDek } from '../crypto/documentCryptoService.js';
 import { logger } from '../../lib/logger.js';
@@ -561,17 +562,7 @@ async function currentVaultKey(signal: AbortSignal): Promise<CryptoKey> {
   const { mek } = useAuthStore.getState();
   if (!mek) throw new Error('Vault is locked. Unlock it before performing document operations.');
   const profile = payloadOf(await getProfileApi(signal), 'read the profile');
-  const raw = await cryptoService.decryptVaultKey(
-    profile.encryptedVaultKey,
-    profile.vaultKeyIv,
-    profile.vaultKeyTag,
-    mek,
-  );
-  try {
-    return await cryptoService.importVaultKey(raw);
-  } finally {
-    cryptoService.clearKey(raw);
-  }
+  return openVaultKey(liveWrapperOf(profile), mek);
 }
 
 /**

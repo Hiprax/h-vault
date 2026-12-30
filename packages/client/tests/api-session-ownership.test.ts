@@ -183,7 +183,7 @@ function unlockedAs(user: typeof ALICE, accessToken: string | null = accessToken
     isLocked: false,
     vaultKey: ALICE_VAULT_KEY,
     mek: ALICE_MEK,
-    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },
+    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
   });
 }
 

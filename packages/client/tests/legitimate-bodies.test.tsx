@@ -79,6 +79,7 @@ vi.mock('../src/hooks/useUserSettings', () => ({
 
 import { useAuthStore } from '../src/stores/authStore';
 import { useVaultStore } from '../src/stores/vaultStore';
+import { wrapVaultKey, type WrappedVaultKey } from '../src/services/crypto/accountVaultKey';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { encryptVaultField } from '../src/services/crypto/vaultField';
 import { deriveWrapKey, wrapDek } from '../src/services/crypto/documentCryptoService';
@@ -120,7 +121,7 @@ function measure(text: string): JsonStructureLimits & { bytes: number } {
 
 let vaultKey: CryptoKey;
 let mek: CryptoKey;
-let wrapper: { encrypted: string; iv: string; tag: string };
+let wrapper: WrappedVaultKey;
 /** Rows as the server returns them, at every cap an account has. */
 let items: Record<string, unknown>[];
 let folders: Record<string, unknown>[];
@@ -296,7 +297,7 @@ beforeEach(async () => {
   );
   mek = await digestKey('mek:MasterPassword1!');
   vaultKey = await cryptoService.importVaultKey(cryptoService.generateVaultKey());
-  wrapper = await cryptoService.encryptVaultKey(vaultKey, mek);
+  wrapper = await wrapVaultKey(vaultKey, mek);
   mocks.get.mockImplementation(answerGet);
   mocks.post.mockResolvedValue({ data: { success: true, data: {} } });
   mocks.put.mockResolvedValue({ data: { success: false } });

@@ -47,7 +47,7 @@ import { isLiveTransfer, useDocumentsStore } from './documentsStore.js';
 import { useAuthStore } from './authStore.js';
 import { useUIStore } from './uiStore.js';
 import { getProfileApi } from '../services/api/userApi.js';
-import { holdsAccountVaultKey } from '../services/crypto/accountVaultKey.js';
+import { holdsAccountVaultKey, liveWrapperOf } from '../services/crypto/accountVaultKey.js';
 import { logger } from '../lib/logger.js';
 
 /** How long a reached answer about one held key is reused before it is asked again. */
@@ -123,11 +123,7 @@ async function judge(failedKey: CryptoKey): Promise<Verdict> {
     return { kind: 'unknown' };
   }
 
-  const wrapper = {
-    encrypted: profile.encryptedVaultKey,
-    iv: profile.vaultKeyIv,
-    tag: profile.vaultKeyTag,
-  };
+  const wrapper = liveWrapperOf(profile);
   let holds: boolean;
   try {
     holds = await holdsAccountVaultKey(failedKey, wrapper, mek);

@@ -1,5 +1,10 @@
 import type { z } from 'zod';
 import type {
+  sentVaultKeyBindingSchema,
+  vaultKeyBindingSchema,
+  verifyUnlockResultSchema,
+} from '../schemas/common.js';
+import type {
   registerSchema,
   createInvitationSchema,
   loginSchema,
@@ -10,7 +15,6 @@ import type {
   changePasswordSchema,
   unlockAccountSchema,
   verifyUnlockSchema,
-  verifyUnlockResultSchema,
   resendVerificationSchema,
 } from '../schemas/auth.js';
 import type {
@@ -213,11 +217,24 @@ export interface TwoFactorRequiredLoginResponse {
   tempToken: string;
 }
 
+/**
+ * What a bound vault-key wrapper was sealed with, as every answer and backup file names
+ * it (`vaultKeyBindingSchema`). Absent beside an unbound wrapper.
+ */
+export type VaultKeyBinding = z.infer<typeof vaultKeyBindingSchema>;
+
+/**
+ * The binding as a request carries it and the server stores it: with the IV of the
+ * wrapper it belongs to. A stored one counts only while that IV is the stored IV.
+ */
+export type StoredVaultKeyBinding = z.infer<typeof sentVaultKeyBindingSchema>;
+
 export interface SuccessfulLoginResponse {
   accessToken: string;
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: VaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   /**
@@ -325,6 +342,7 @@ export interface IUserProfile {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: VaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   encryptionVersion: number;
@@ -364,6 +382,7 @@ export interface IUserProfile {
   pendingEncryptedVaultKey?: string;
   pendingVaultKeyIv?: string;
   pendingVaultKeyTag?: string;
+  pendingVaultKeyBinding?: VaultKeyBinding;
   /**
    * Whether this account may mint invitations to register: the server's
    * `REGISTRATION_MODE` is `invite` and the account is listed in
@@ -580,6 +599,7 @@ export interface IBackupFile {
   encryptedVaultKey?: string;
   vaultKeyIv?: string;
   vaultKeyTag?: string;
+  vaultKeyBinding?: VaultKeyBinding;
   backupEncryption?: {
     encryptedBWK?: string;
     bwkIv?: string;
@@ -656,6 +676,7 @@ export interface IUser {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: StoredVaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   encryptionVersion: number;
@@ -672,6 +693,7 @@ export interface IUser {
   pendingEncryptedVaultKey?: string;
   pendingVaultKeyIv?: string;
   pendingVaultKeyTag?: string;
+  pendingVaultKeyBinding?: StoredVaultKeyBinding;
   lastTotpTimestamp?: number;
   deletionPending?: boolean;
   passwordChangedAt?: string;

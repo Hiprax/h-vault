@@ -30,6 +30,7 @@
 import { useAuthStore, REMEMBER_HINT_KEY } from '../../stores/authStore.js';
 import { refreshTokenApi } from '../api/authApi.js';
 import { getProfileApi } from '../api/userApi.js';
+import { liveWrapperOf } from '../crypto/accountVaultKey.js';
 import { isSessionGone } from './sessionFailure.js';
 import { advanceSessionEpoch, sessionEpoch } from '../../lib/sessionEpoch.js';
 
@@ -119,11 +120,7 @@ export async function resumeSession(): Promise<boolean> {
       // Locked: crypto material is never set here; the Unlock screen re-derives
       // the vault key from the master password.
       isLocked: true,
-      encryptedVaultKeyData: {
-        encrypted: profile.encryptedVaultKey,
-        iv: profile.vaultKeyIv,
-        tag: profile.vaultKeyTag,
-      },
+      encryptedVaultKeyData: liveWrapperOf(profile),
       // Which generation the wrapped key above is, from the same response. The
       // Unlock screen replaces both with what verify-unlock answers, and falls
       // back to this blob only when that answer carries none, so if this were

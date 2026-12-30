@@ -41,6 +41,8 @@ import {
   MAX_WRAPPED_VAULT_KEY_LENGTH,
   MAX_VAULT_KEY_IV_LENGTH,
   MAX_VAULT_KEY_TAG_LENGTH,
+  VAULT_KEY_EPOCH_PATTERN,
+  VAULT_KEY_FORMAT,
   SECURITY_NOTIFICATION_PREFERENCE_EVENTS,
   CRITICAL_SECURITY_NOTIFICATION_EVENTS,
 } from '@hvault/shared';
@@ -254,6 +256,50 @@ const VAULT_KEY_VERSION_PROPERTY = {
   description:
     "The generation of the vault key the ciphertext in this request was sealed under, as the client recorded it when it received its wrapped vault key. Refused with 409 — carrying the account's current generation in `data.vaultKeyVersion` — when it is not the current one, and also when it is ABSENT on an account that has rotated at least once, since a client that cannot name a generation may be holding a superseded key.",
 };
+
+/** The epoch and generation a bound vault-key wrapper is sealed with. */
+const VAULT_KEY_BINDING_PROPERTIES = {
+  epochId: {
+    type: 'string',
+    pattern: VAULT_KEY_EPOCH_PATTERN.source,
+    example: 'legacy',
+  },
+  generation: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, example: 0 },
+};
+
+/** The binding of a wrapper in an ANSWER, where the plain IV field stays. */
+const VAULT_KEY_BINDING_ANSWER = {
+  type: 'object',
+  description:
+    'What the wrapped vault key beside it was sealed with: the additional data of the seal is `hvault/vault-key/v2|<epochId>|<generation>`, and the wrapper opens with exactly that. Absent when the wrapper was sealed without additional data.',
+  required: ['epochId', 'generation'],
+  properties: VAULT_KEY_BINDING_PROPERTIES,
+};
+
+/** The binding of a wrapper in a REQUEST, which replaces the plain IV field. */
+const VAULT_KEY_BINDING_REQUEST = {
+  type: 'object',
+  description:
+    'What the wrapped vault key in this request was sealed with (additional data `hvault/vault-key/v2|<epochId>|<generation>`), WITH its IV. A wrapper sealed that way carries its IV only here and omits the plain IV field; one sealed without additional data carries the plain IV field and omits this. Neither, or both, is refused with 400. Once the account holds a bound wrapper, an unbound one is refused with 409.',
+  required: ['epochId', 'generation', 'iv'],
+  properties: {
+    ...VAULT_KEY_BINDING_PROPERTIES,
+    iv: { type: 'string', minLength: 1, maxLength: MAX_VAULT_KEY_IV_LENGTH },
+  },
+};
+
+const VAULT_KEY_FORMAT_PROPERTY = {
+  type: 'integer',
+  enum: [VAULT_KEY_FORMAT],
+  description:
+    'Sent by a client that can open a wrapped vault key bound to its epoch and generation (`vaultKeyBinding`). Without it, an account that holds such a wrapper answers 409 once the password is proven.',
+};
+
+/** The 409 of every step that proves a password and then hands out the wrapped key. */
+const outdatedClientConflict = (untouched: string): Record<string, unknown> =>
+  errorResponse(
+    `The password is right and this client is too old for the account: a wrapped vault key it holds is bound to its epoch and generation, and the request did not say \`vaultKeyFormat: 2\`. ${untouched} Reload the app and try again. Carries no \`data\`.`,
+  );
 
 /**
  * The nonce a create sends so the new row's id is known before the row exists.
@@ -716,7 +762,6 @@ export const swaggerSpec: JsonObject = {
           'email',
           'authHash',
           'encryptedVaultKey',
-          'vaultKeyIv',
           'vaultKeyTag',
           'kdfIterations',
           'kdfAlgorithm',
@@ -727,6 +772,7 @@ export const swaggerSpec: JsonObject = {
           encryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           vaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           vaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          vaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
           kdfIterations: {
             type: 'integer',
             minimum: 100000,
@@ -787,6 +833,7 @@ export const swaggerSpec: JsonObject = {
             description:
               'Opt-in "remember me on this device". Extends the refresh-token horizon to the remember lifetime and, for a 2FA account, lets this device skip the 2FA step on later logins until the trust grant expires. Carried into the signed 2FA temp token, so it cannot be tampered with at the 2FA step. The master password is still always required to decrypt the vault.',
           },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
           deviceInfo: { $ref: '#/components/schemas/DeviceInfo' },
         },
       },
@@ -801,6 +848,7 @@ export const swaggerSpec: JsonObject = {
               encryptedVaultKey: { type: 'string' },
               vaultKeyIv: { type: 'string' },
               vaultKeyTag: { type: 'string' },
+              vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
               kdfIterations: { type: 'integer' },
               kdfAlgorithm: { type: 'string' },
               vaultKeyVersion: {
@@ -832,6 +880,7 @@ export const swaggerSpec: JsonObject = {
         properties: {
           tempToken: { type: 'string', minLength: 1 },
           code: { type: 'string', minLength: 6, maxLength: 16 },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
           deviceInfo: { $ref: '#/components/schemas/DeviceInfo' },
         },
       },
@@ -858,13 +907,7 @@ export const swaggerSpec: JsonObject = {
       },
       ResetPasswordRequest: {
         type: 'object',
-        required: [
-          'token',
-          'newAuthHash',
-          'newEncryptedVaultKey',
-          'newVaultKeyIv',
-          'newVaultKeyTag',
-        ],
+        required: ['token', 'newAuthHash', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           token: { type: 'string', minLength: 1 },
           email: {
@@ -878,6 +921,7 @@ export const swaggerSpec: JsonObject = {
           newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
         },
       },
       UnlockAccountRequest: {
@@ -1063,7 +1107,7 @@ export const swaggerSpec: JsonObject = {
 
       BulkReEncryptRequest: {
         type: 'object',
-        required: ['authHash', 'items', 'newEncryptedVaultKey', 'newVaultKeyIv', 'newVaultKeyTag'],
+        required: ['authHash', 'items', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           authHash: {
             type: 'string',
@@ -1172,6 +1216,7 @@ export const swaggerSpec: JsonObject = {
           newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
         },
       },
 
@@ -1262,6 +1307,7 @@ export const swaggerSpec: JsonObject = {
           },
           vaultKeyIv: { type: 'string' },
           vaultKeyTag: { type: 'string' },
+          vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           interruptedRotation: {
             type: 'boolean',
             description:
@@ -1274,6 +1320,7 @@ export const swaggerSpec: JsonObject = {
           },
           pendingVaultKeyIv: { type: 'string' },
           pendingVaultKeyTag: { type: 'string' },
+          pendingVaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           canInvite: {
             type: 'boolean',
             description:
@@ -1611,29 +1658,25 @@ export const swaggerSpec: JsonObject = {
       },
       ChangePasswordRequest: {
         type: 'object',
-        required: [
-          'currentAuthHash',
-          'newAuthHash',
-          'newEncryptedVaultKey',
-          'newVaultKeyIv',
-          'newVaultKeyTag',
-        ],
+        required: ['currentAuthHash', 'newAuthHash', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           currentAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
           newAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
           newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
           vaultKeyVersion: VAULT_KEY_VERSION_PROPERTY,
           newPendingEncryptedVaultKey: {
             type: 'string',
             minLength: 1,
             maxLength: 200,
             description:
-              "An interrupted vault key rotation's key, re-wrapped under the new master-encryption key. A crashed rotation leaves a second key on the account (reported by GET /user/profile as interruptedRotation), wrapped under the master-encryption key in force at the time, and every entry that rotation had already re-encrypted is readable only with it. Changing the master password replaces that master-encryption key, so a change that does not carry this across strands those entries for ever. Send all three fields or none: the request is refused with 409 when the account has such a key and this is absent, and the fields are ignored for an account that has none.",
+              "An interrupted vault key rotation's key, re-wrapped under the new master-encryption key. A crashed rotation leaves a second key on the account (reported by GET /user/profile as interruptedRotation), wrapped under the master-encryption key in force at the time, and every entry that rotation had already re-encrypted is readable only with it. Changing the master password replaces that master-encryption key, so a change that does not carry this across strands those entries for ever. Send the whole wrapper or none of it (its IV inside `newPendingVaultKeyBinding` when it is bound): the request is refused with 409 when the account has such a key and this is absent, and the fields are ignored for an account that has none.",
           },
           newPendingVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           newPendingVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          newPendingVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
         },
       },
       Setup2faRequest: {
@@ -1675,6 +1718,7 @@ export const swaggerSpec: JsonObject = {
             description:
               'The auth hash derived from the master password, never the password itself.',
           },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
         },
       },
       VerifyUnlockResult: {
@@ -1686,6 +1730,7 @@ export const swaggerSpec: JsonObject = {
           encryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           vaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           vaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           vaultKeyVersion: {
             type: 'integer',
             minimum: 0,
@@ -3076,6 +3121,9 @@ export const swaggerSpec: JsonObject = {
           403: errorResponse(
             'The CSRF token is missing or invalid. Never a lockout: a password lockout answers 401 as above.',
           ),
+          409: outdatedClientConflict(
+            'Nothing was counted, spent or issued: no challenge, no session, no trusted device.',
+          ),
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3114,6 +3162,7 @@ export const swaggerSpec: JsonObject = {
           403: errorResponse(
             '`ACCOUNT_LOCKED`: the SECOND factor is locked after too many wrong codes (counted here and at every other code check). The password is already proven at this step, so naming the lock confirms nothing; a PASSWORD lockout does not refuse this step. The same status also answers a missing or invalid CSRF token.',
           ),
+          409: outdatedClientConflict('Neither the code nor the challenge was spent.'),
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3184,6 +3233,7 @@ export const swaggerSpec: JsonObject = {
         requestBody: jsonRequestBody('VerifyUnlockRequest'),
         responses: {
           ...ACKNOWLEDGED_REAUTH_RESPONSES,
+          409: outdatedClientConflict('No unlock was recorded.'),
           200: jsonEnvelope(
             "Unlock verified. `data` is the account's CURRENT wrapped vault key and its generation, which the unlock derives the vault key from instead of the copy the browser cached at sign-in: a rotation made in another session re-wraps a new vault key under the same master key and revokes no session, so that cached copy would open the superseded key. Sent only after the auth hash matched; a 401 carries no `data`.",
             { $ref: '#/components/schemas/VerifyUnlockResult' },
@@ -3300,6 +3350,9 @@ export const swaggerSpec: JsonObject = {
           200: successResponse('Password reset successful'),
           403: { $ref: '#/components/responses/Forbidden' },
           400: { $ref: '#/components/responses/ValidationError' },
+          409: errorResponse(
+            'The account holds a wrapped vault key bound to its epoch and generation, and the new one in this request is unbound (`newVaultKeyBinding` is absent): the page is older than the vault key. The password is unchanged and the link still works. Reload the app and open the link again.',
+          ),
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3504,7 +3557,7 @@ export const swaggerSpec: JsonObject = {
           400: { $ref: '#/components/responses/ValidationError' },
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
-            "Every rotation is refused for a vault key version that is not the account's current one, or for none once the account has rotated. The same status, carrying no `data`, means the rotation was refused and the vault key was NOT changed: another rotation is already running, a named row could not be updated, the payload did not cover every row the account holds, an interrupted rotation is still outstanding and this request neither adopts its pending vault key nor sets discardPendingVaultKey (a re-seal must finish it first), a re-seal named a wrapper that is not the stored one, or the payload carries a field sealed to its row without `vaultFieldFormat: 2`. Re-read the vault and retry. It is also returned before the body is read when this account already has a restore or key rotation in flight." +
+            "Every rotation is refused for a vault key version that is not the account's current one, or for none once the account has rotated. The same status, carrying no `data`, means the rotation was refused and the vault key was NOT changed: another rotation is already running, a named row could not be updated, the payload did not cover every row the account holds, an interrupted rotation is still outstanding and this request neither adopts its pending vault key nor sets discardPendingVaultKey (a re-seal must finish it first), a re-seal named a wrapper that is not the stored one, the new wrapper is unbound while the account holds a bound one (an outdated page: reload it), or the payload carries a field sealed to its row without `vaultFieldFormat: 2`. Re-read the vault and retry. It is also returned before the body is read when this account already has a restore or key rotation in flight." +
               ROW_CHANGED_SINCE_READ_CONFLICT +
               RESEAL_LOCK_BUSY,
           ),
@@ -3858,7 +3911,7 @@ export const swaggerSpec: JsonObject = {
           ),
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with all three of those fields.' +
+            'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with that whole wrapper. It is also how a new wrapper that is unbound is refused while the account holds a bound one (an outdated page: reload it).' +
               RESEAL_LOCK_BUSY,
           ),
           429: { $ref: '#/components/responses/RateLimited' },

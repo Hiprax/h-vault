@@ -41,6 +41,7 @@ import {
   updateBackupRecipientsApi,
 } from '../services/api/backupApi';
 import { Pagination } from '../components/ui/Pagination';
+import { liveWrapperOf, openRawVaultKey } from '../services/crypto/accountVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
@@ -55,7 +56,12 @@ import {
   type BwkWrapper,
 } from '../services/crypto/backupKeyCopy';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
-import type { IBackupLogEntry, IBackupRecipient, IRestoreBackupResponse } from '@hvault/shared';
+import type {
+  IBackupLogEntry,
+  IBackupRecipient,
+  IRestoreBackupResponse,
+  VaultKeyBinding,
+} from '@hvault/shared';
 import { BackupOptionsGuide } from '../components/backup/BackupOptionsGuide';
 import { BackupPasswordPrompt } from '../components/backup/BackupPasswordPrompt';
 import {
@@ -924,6 +930,7 @@ export default function BackupSettingsPage() {
         encryptedVaultKey?: string;
         vaultKeyIv?: string;
         vaultKeyTag?: string;
+        vaultKeyBinding?: VaultKeyBinding;
         backupEncryption?: {
           encryptedBWK?: string;
           bwkIv?: string;
@@ -1114,14 +1121,17 @@ export default function BackupSettingsPage() {
         // The same account under the same master password: its master key opens the
         // wrapper. Not so for another account's backup, or one from before a password
         // change or a reset.
-        const { encryptedVaultKey, vaultKeyIv, vaultKeyTag } = backupData;
+        const { encryptedVaultKey, vaultKeyIv, vaultKeyTag, vaultKeyBinding } = backupData;
         const wrapped = Boolean(mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag);
         const masterKey =
           mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag
             ? await backupKeyCandidate(
                 'master-wrapper',
                 () =>
-                  cryptoService.decryptVaultKey(encryptedVaultKey, vaultKeyIv, vaultKeyTag, mek),
+                  openRawVaultKey(
+                    liveWrapperOf({ encryptedVaultKey, vaultKeyIv, vaultKeyTag, vaultKeyBinding }),
+                    mek,
+                  ),
                 liveKey,
               )
             : null;

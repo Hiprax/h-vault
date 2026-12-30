@@ -1272,13 +1272,20 @@ describe('the answers the documentation names beyond the happy path', () => {
       minLength: 1,
       maxLength: MAX_VAULT_KEY_TAG_LENGTH,
     });
+    // A bound wrapper opens only with its binding, so the answer has to name it; an
+    // unbound one has none, which is why it is not `required` above.
+    expect(result?.properties?.['vaultKeyBinding']).toMatchObject({
+      type: 'object',
+      required: ['epochId', 'generation'],
+    });
     expect(result?.properties?.['vaultKeyVersion']).toMatchObject({ type: 'integer', minimum: 0 });
     expect(result?.properties?.['vaultKeyVersion']?.['description']).toMatch(/generation/);
     expect(result?.description).toMatch(/current wrapped vault key/);
 
     // Every other answer the handler can give is still documented: the 404 is a
-    // deleted account, which this route still throws.
-    expect(Object.keys(responses).sort()).toEqual(['200', '400', '401', '404', '429']);
+    // deleted account, which this route still throws, and the 409 a client too old to open
+    // a bound wrapper.
+    expect(Object.keys(responses).sort()).toEqual(['200', '400', '401', '404', '409', '429']);
     // And the account deletion, which shares the reauthentication answers, still
     // only acknowledges.
     expect(paths['/user']?.['delete']?.responses?.['200']).toEqual({

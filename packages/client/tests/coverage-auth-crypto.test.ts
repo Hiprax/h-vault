@@ -424,7 +424,7 @@ describe('authStore.unlock with a pre-derived MEK', () => {
       user: { userId: 'u1', email: 'user@example.com' },
       isAuthenticated: true,
       isLocked: true,
-      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag' },
+      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag', binding: undefined },
     });
 
     await useAuthStore.getState().unlock('Master123!', preDerived);
@@ -445,7 +445,7 @@ describe('authStore.unlock with a pre-derived MEK', () => {
       user: { userId: 'u1', email: 'user@example.com' },
       isAuthenticated: true,
       isLocked: true,
-      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag' },
+      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag', binding: undefined },
     });
 
     await expect(useAuthStore.getState().unlock('Master123!', preDerived)).rejects.toThrow(

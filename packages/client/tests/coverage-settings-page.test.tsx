@@ -3836,6 +3836,7 @@ describe('SettingsPage — error paths and branches', () => {
       encrypted: HELD_WRAPPER.encryptedVaultKey,
       iv: HELD_WRAPPER.vaultKeyIv,
       tag: HELD_WRAPPER.vaultKeyTag,
+      binding: undefined,
     };
     useAuthStore.setState({ encryptedVaultKeyData: heldWrapperData });
     setProfile({ settings: CONFIGURED_BACKUP_SETTINGS });
@@ -4021,6 +4022,7 @@ describe('SettingsPage — error paths and branches', () => {
         encrypted: HELD_WRAPPER.encryptedVaultKey,
         iv: HELD_WRAPPER.vaultKeyIv,
         tag: HELD_WRAPPER.vaultKeyTag,
+        binding: undefined,
       },
     });
     mockListItems.mockResolvedValue({

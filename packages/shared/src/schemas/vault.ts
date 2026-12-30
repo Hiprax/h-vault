@@ -3,7 +3,9 @@ import {
   objectIdSchema,
   optionalVaultKeyVersionSchema,
   paginationSchema,
+  requireOneWrapperIv,
   rowIdNonceSchema,
+  sentVaultKeyBindingSchema,
 } from './common.js';
 import { documentKeyRewrapSchema } from './document.js';
 import {
@@ -263,8 +265,9 @@ export const bulkReEncryptSchema = z
       .optional()
       .default([]),
     newEncryptedVaultKey: z.string().min(1).max(200),
-    newVaultKeyIv: z.string().min(1).max(24),
+    newVaultKeyIv: z.string().min(1).max(24).optional(),
     newVaultKeyTag: z.string().min(1).max(32),
+    newVaultKeyBinding: sentVaultKeyBindingSchema.optional(),
     /**
      * Abandon an interrupted rotation's stored key instead of finishing it.
      *
@@ -320,6 +323,7 @@ export const bulkReEncryptSchema = z
    * question rather than two questions wearing one status code.
    */
   .superRefine((data, ctx) => {
+    requireOneWrapperIv(ctx, 'newVaultKeyIv', data.newVaultKeyIv, data.newVaultKeyBinding);
     if (data.reseal === true && data.vaultKeyVersion === undefined) {
       ctx.addIssue({
         code: 'custom',

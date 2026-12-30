@@ -31,6 +31,7 @@ import { installTestClock, uninstallTestClock } from './clock.js';
 import { authHeader } from './helpers.js';
 import { useReplicaSetConnection } from './mongoHarness.js';
 import {
+  bindVaultKey,
   createCryptoAccount,
   duringWalk,
   expectOpensWithItsOwnKeys,
@@ -41,6 +42,7 @@ import {
   type CryptoAccount,
 } from './support/backupCoherence.js';
 import { sealText } from './recovery/vaultFormat.js';
+import { LIVE } from './support/boundWrapper.js';
 
 interface SentMail {
   to: string;
@@ -222,6 +224,47 @@ describe('a backup opens with its own keys', () => {
     await runScheduler();
     expect(mailedBackups()).toHaveLength(1);
     await expectOpensWithItsOwnKeys(account, mailedBackups()[0]!);
+  });
+
+  it('from every producer when its wrapped key is bound, naming what it is bound to', async () => {
+    // Without the binding in the file, its own wrapper opens under nothing, and an
+    // account that stores no backup copy has no other key in there.
+    const account = await createCryptoAccount({ items: 2, folders: 1 });
+    await bindVaultKey(account, LIVE);
+    await User.updateOne(
+      { _id: account.user.id },
+      {
+        $unset: Object.fromEntries(
+          ['bwkEncryptedVaultKey', 'bwkVaultKeyIv', 'bwkVaultKeyTag'].map((field) => [
+            `settings.backup.${field}`,
+            1,
+          ]),
+        ),
+      },
+    );
+
+    const { status, body } = await download(account);
+    expect((await post(account.user, '/api/v1/backup/trigger')).status).toBe(200);
+    await runScheduler();
+
+    expect(status).toBe(200);
+    const files = [JSON.parse(body) as BackupFile, ...mailedBackups()];
+    expect(files).toHaveLength(3);
+    for (const file of files) {
+      expect(file.vaultKeyBinding).toEqual(LIVE);
+      await expectOpensWithItsOwnKeys(account, file, { copy: 'absent' });
+    }
+  });
+
+  it('without a binding the stored wrapper does not have', async () => {
+    const account = await createCryptoAccount();
+    expect(JSON.parse((await download(account)).body)).not.toHaveProperty('vaultKeyBinding');
+    // Nor the one an older server left beside the wrapper it replaced.
+    await User.collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(account.user.id) },
+      { $set: { vaultKeyBinding: { ...LIVE, iv: 'the-iv-of-an-earlier' } } },
+    );
+    expect(JSON.parse((await download(account)).body)).not.toHaveProperty('vaultKeyBinding');
   });
 
   it('from the primary alone: no row is read from a secondary that may lag behind the keys', async () => {

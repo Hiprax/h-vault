@@ -576,6 +576,7 @@ describe('authStore', () => {
           encrypted: 'enc',
           iv: 'iv',
           tag: 'tag',
+          binding: undefined,
         },
         kdfIterations: 700_000,
         twoFactorRequired: true,

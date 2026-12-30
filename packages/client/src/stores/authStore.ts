@@ -10,6 +10,13 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { encryptedStorage } from './encryptedStorage.js';
+import {
+  liveWrapperOf,
+  openVaultKey,
+  registeredWrapperFields,
+  wrapVaultKey,
+  type WrappedVaultKey,
+} from '../services/crypto/accountVaultKey.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import { registerApi, loginApi, login2faApi, logoutApi, lockApi } from '../services/api/authApi.js';
 import { clearCsrfToken, performTokenRefresh } from '../services/api/client.js';
@@ -104,12 +111,6 @@ interface AuthUser {
   email: string;
 }
 
-interface EncryptedVaultKeyData {
-  encrypted: string;
-  iv: string;
-  tag: string;
-}
-
 interface AuthState {
   // Session
   accessToken: string | null;
@@ -122,7 +123,7 @@ interface AuthState {
   mek: CryptoKey | null;
 
   // Encrypted vault key data (persisted so we can unlock without re-login)
-  encryptedVaultKeyData: EncryptedVaultKeyData | null;
+  encryptedVaultKeyData: WrappedVaultKey | null;
   /**
    * WHICH vault key `vaultKey` and `encryptedVaultKeyData` are — the account's
    * vault-key generation as it stood in the response that delivered them.
@@ -201,24 +202,10 @@ async function processLoginResponse(
   mek: CryptoKey,
 ): Promise<{
   vaultKey: CryptoKey;
-  encryptedVaultKeyData: EncryptedVaultKeyData;
+  encryptedVaultKeyData: WrappedVaultKey;
 }> {
-  const encryptedVaultKeyData: EncryptedVaultKeyData = {
-    encrypted: loginData.encryptedVaultKey,
-    iv: loginData.vaultKeyIv,
-    tag: loginData.vaultKeyTag,
-  };
-
-  const rawVaultKey = await cryptoService.decryptVaultKey(
-    encryptedVaultKeyData.encrypted,
-    encryptedVaultKeyData.iv,
-    encryptedVaultKeyData.tag,
-    mek,
-  );
-  const vaultKey = await cryptoService.importVaultKey(rawVaultKey);
-  cryptoService.clearKey(rawVaultKey);
-
-  return { vaultKey, encryptedVaultKeyData };
+  const encryptedVaultKeyData = liveWrapperOf(loginData);
+  return { vaultKey: await openVaultKey(encryptedVaultKeyData, mek), encryptedVaultKeyData };
 }
 
 /**
@@ -514,17 +501,12 @@ export const useAuthStore = create<AuthState>()(
         const rawVaultKey = cryptoService.generateVaultKey();
         const vaultKeyCK = await cryptoService.importVaultKey(rawVaultKey);
         cryptoService.clearKey(rawVaultKey);
-        const encryptedVaultKeyData = await cryptoService.encryptVaultKey(
-          vaultKeyCK,
-          masterEncryptionKey,
-        );
+        const wrapper = await wrapVaultKey(vaultKeyCK, masterEncryptionKey);
 
         const response = await registerApi({
           email,
           authHash,
-          encryptedVaultKey: encryptedVaultKeyData.encrypted,
-          vaultKeyIv: encryptedVaultKeyData.iv,
-          vaultKeyTag: encryptedVaultKeyData.tag,
+          ...registeredWrapperFields(wrapper),
           kdfIterations: KDF_ITERATIONS,
           kdfAlgorithm: KDF_ALGORITHM,
           encryptionVersion: ENCRYPTION_VERSION,
@@ -818,12 +800,8 @@ export const useAuthStore = create<AuthState>()(
         if (!user?.email) {
           throw new Error('Cannot unlock: user email is not available');
         }
-        const encryptedVaultKeyData: EncryptedVaultKeyData | null = liveVaultKey
-          ? {
-              encrypted: liveVaultKey.encryptedVaultKey,
-              iv: liveVaultKey.vaultKeyIv,
-              tag: liveVaultKey.vaultKeyTag,
-            }
+        const encryptedVaultKeyData = liveVaultKey
+          ? liveWrapperOf(liveVaultKey)
           : cachedVaultKeyData;
         if (!encryptedVaultKeyData) {
           throw new Error('Cannot unlock: encrypted vault key data is not available');
@@ -840,14 +818,7 @@ export const useAuthStore = create<AuthState>()(
 
         let vaultKey: CryptoKey;
         try {
-          const rawVaultKey = await cryptoService.decryptVaultKey(
-            encryptedVaultKeyData.encrypted,
-            encryptedVaultKeyData.iv,
-            encryptedVaultKeyData.tag,
-            masterEncryptionKey,
-          );
-          vaultKey = await cryptoService.importVaultKey(rawVaultKey);
-          cryptoService.clearKey(rawVaultKey);
+          vaultKey = await openVaultKey(encryptedVaultKeyData, masterEncryptionKey);
         } catch (error) {
           await cryptoService.clearCryptoKey(masterEncryptionKey);
           // A live wrapper that will not open is not a wrong password (the server

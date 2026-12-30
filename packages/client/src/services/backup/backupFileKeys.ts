@@ -24,7 +24,7 @@
  * Imports no other backup module, so the Backup page does not pull the full backup's
  * lazily loaded code in through it.
  */
-import type { ApiResponse, IUserProfile } from '@hvault/shared';
+import type { ApiResponse, IUserProfile, VaultKeyBinding } from '@hvault/shared';
 import { holdsAccountVaultKey } from '../crypto/accountVaultKey.js';
 import { completeBwkWrapper, sameBwkWrapper, type BwkWrapper } from '../crypto/backupKeyCopy.js';
 
@@ -44,8 +44,11 @@ async function holdsSessionKey(
   if (typeof encrypted !== 'string' || typeof iv !== 'string' || typeof tag !== 'string') {
     return false;
   }
+  // Absent means unbound; anything else is judged when the wrapper is opened, and one that
+  // is no binding opens nothing.
+  const binding = file.vaultKeyBinding as VaultKeyBinding | undefined;
   try {
-    return await holdsAccountVaultKey(vaultKey, { encrypted, iv, tag }, mek);
+    return await holdsAccountVaultKey(vaultKey, { encrypted, iv, tag, binding }, mek);
   } catch {
     return false;
   }

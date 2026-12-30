@@ -69,7 +69,7 @@ import type { UnreadableScan } from '../../src/services/vault/unreadableEntries'
 
 const HELD_KEY = { held: true } as unknown as CryptoKey;
 const MEK = { mek: true } as unknown as CryptoKey;
-const WRAPPER = { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag' };
+const WRAPPER = { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag', binding: undefined };
 const CREATED = '2026-01-02T00:00:00.000Z';
 const DATE = new Date(CREATED).toLocaleDateString();
 

@@ -247,6 +247,20 @@ describe('ResetPasswordPage - zxcvbn strength enforcement', () => {
     await waitFor(() => {
       expect(resetPasswordApi).toHaveBeenCalled();
     });
+    // The new wrapper goes out in the plain form, with no binding named: this client
+    // opens bound wrappers and does not seal one yet.
+    expect(vi.mocked(resetPasswordApi).mock.calls).toEqual([
+      [
+        {
+          token: expect.any(String) as string,
+          email: 'user@example.com',
+          newAuthHash: 'hash',
+          newEncryptedVaultKey: 'enc',
+          newVaultKeyIv: 'iv',
+          newVaultKeyTag: 'tag',
+        },
+      ],
+    ]);
   });
 });
 

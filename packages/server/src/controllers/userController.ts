@@ -36,6 +36,14 @@ import {
   vaultKeyVersionFilter,
   vaultKeyVersionOf,
 } from '../utils/controllerHelpers.js';
+import {
+  WRAPPER_BINDING_FIELDS,
+  assertBindingKept,
+  honouredBinding,
+  newLiveWrapper,
+  sentWrapper,
+  wrapperWrite,
+} from '../utils/vaultKeyWrapper.js';
 import { canInvite } from '../utils/invitations.js';
 import { vaultQuotaBytes } from '../utils/vaultQuota.js';
 import { readStringCookie } from '../utils/cookies.js';
@@ -239,6 +247,11 @@ export const getProfile = catchAsync(async (req: Request, res: Response): Promis
 
   const profile = {
     ...user,
+    // What the wrappers are bound to. Named here because the spread above carries the
+    // STORED bindings, which hold an IV of their own and may belong to a wrapper an older
+    // server has since replaced: such a one is `undefined` here and never sent.
+    vaultKeyBinding: honouredBinding(user, 'live'),
+    pendingVaultKeyBinding: honouredBinding(user, 'pending'),
     /**
      * Whether a crashed rotation left rows sealed under a key this account still
      * stores but does not yet use. The client offers to finish it.
@@ -650,24 +663,42 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
    * The interrupted rotation's key, re-wrapped by the client under the new MEK —
    * or `null` when the request did not offer a complete one.
    *
-   * All three fields or none: two thirds of a wrapper is not a wrapper, and
+   * All of it or none: two thirds of a wrapper is not a wrapper, and
    * writing a partial one would replace a recoverable key with an unopenable one,
    * which is worse than refusing. See {@link InterruptedRotationNotCarried}.
    */
-  const rewrappedPendingVaultKey =
-    body.newPendingEncryptedVaultKey !== undefined &&
-    body.newPendingVaultKeyIv !== undefined &&
-    body.newPendingVaultKeyTag !== undefined
-      ? {
-          pendingEncryptedVaultKey: body.newPendingEncryptedVaultKey,
-          pendingVaultKeyIv: body.newPendingVaultKeyIv,
-          pendingVaultKeyTag: body.newPendingVaultKeyTag,
-        }
-      : null;
+  const rewrappedPending = sentWrapper(
+    body.newPendingEncryptedVaultKey,
+    body.newPendingVaultKeyIv,
+    body.newPendingVaultKeyTag,
+    body.newPendingVaultKeyBinding,
+  );
+  const newWrapper = newLiveWrapper(body);
 
   const rotationLockId = await acquireVaultRotationLock(userId);
   try {
     await assertVaultNotRotating(userId);
+
+    // The account as it stands under the lock: what the two checks below are made on.
+    // `null` when the credential moved or an erasure began since the proof.
+    const stored = await User.findOne({
+      _id: userId,
+      authHash: user.authHash,
+      deletionPending: { $ne: true },
+    })
+      .read('primary')
+      .select(`pendingEncryptedVaultKey ${WRAPPER_BINDING_FIELDS}`)
+      .lean();
+    const interruptedRotationOutstanding = stored?.pendingEncryptedVaultKey !== undefined;
+    const carriedPending = interruptedRotationOutstanding ? rewrappedPending : null;
+
+    // An outdated page would store an unbound wrapper over a bound one. Before the
+    // generation: a page behind in both ways would otherwise be told the newer number,
+    // wrap again and send the same form once more, where only a reload helps.
+    if (stored) {
+      assertBindingKept(stored, carriedPending ? [newWrapper, carriedPending] : [newWrapper]);
+    }
+
     // `assertVaultKeyVersion` and NOT `resolveVaultKeyVersion`, for the reason
     // above: the helper ANSWERS the 409 where it is called, and here that would
     // be inside the span. The throw is caught below, after the `finally`, and
@@ -677,7 +708,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // ── The interrupted rotation's key, which is the OTHER key this write can
     // destroy ────────────────────────────────────────────────────────────────
     //
-    // Read INSIDE the span for the same reason the fence and the generation are:
+    // Read (above) INSIDE the span for the same reason the fence and the generation are:
     // holding the exclusion lock is what makes this answer still true when the
     // write below lands, since a rotation is what writes a pending wrapper and a
     // rotation cannot start while the lock is held. Its own read rather than a
@@ -697,17 +728,8 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // and moves no generation, so neither guard above can see one that committed since
     // the proof. Judged before the interrupted rotation, whose answer is about a
     // credential the caller still has to hold, and before anything is revoked.
-    const outstanding = await User.findOne({
-      _id: userId,
-      authHash: user.authHash,
-      deletionPending: { $ne: true },
-    })
-      .read('primary')
-      .select('pendingEncryptedVaultKey')
-      .lean();
-    if (outstanding === null) throw new SupersededAccountWrite();
-    const interruptedRotationOutstanding = outstanding.pendingEncryptedVaultKey !== undefined;
-    if (interruptedRotationOutstanding && rewrappedPendingVaultKey === null) {
+    if (stored === null) throw new SupersededAccountWrite();
+    if (interruptedRotationOutstanding && carriedPending === null) {
       throw new InterruptedRotationNotCarried();
     }
 
@@ -737,20 +759,14 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
       // their `iat`), so one taken earlier would let a token issued to the old
       // password in between outlive it. `resetPassword` does the same.
       const passwordChangedAt = new Date();
+      const live = wrapperWrite('live', newWrapper);
+      // Only when the account actually HAS an interrupted rotation, so the two
+      // wrappers move in the same write or not at all — and so an offered wrapper
+      // can never conjure one onto an account with none.
+      const pending = carriedPending ? wrapperWrite('pending', carriedPending) : undefined;
       return {
-        $set: {
-          authHash: newHash,
-          encryptedVaultKey: body.newEncryptedVaultKey,
-          vaultKeyIv: body.newVaultKeyIv,
-          vaultKeyTag: body.newVaultKeyTag,
-          passwordChangedAt,
-          // Spread only when the account actually HAS an interrupted rotation, so
-          // the two wrappers move in the same write or not at all — and so an
-          // offered wrapper can never conjure one onto an account with none.
-          ...(interruptedRotationOutstanding && rewrappedPendingVaultKey !== null
-            ? rewrappedPendingVaultKey
-            : {}),
-        },
+        $set: { authHash: newHash, ...live.$set, ...pending?.$set, passwordChangedAt },
+        $unset: { ...live.$unset, ...pending?.$unset },
       };
     };
 

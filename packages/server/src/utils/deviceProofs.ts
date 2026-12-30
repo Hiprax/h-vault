@@ -293,10 +293,11 @@ export async function reserveProofAttempt(proof: IDeviceProof): Promise<CountedD
 /**
  * Takes back the attempt `reserved` counted, for a password that was right. Matched
  * on the window it was counted in, and the last attempt taken back ends that window.
- * A single-use proof has nothing to take back: the right password spent it.
+ * A single-use proof the right password spent is gone and matches nothing; one it was
+ * not spent for (a client too old to open the account's vault key) is given its attempt
+ * back like any other.
  */
 export async function refundProofAttempt(reserved: CountedDeviceProof): Promise<void> {
-  if (reserved.singleUse) return;
   await DeviceProof.updateOne(
     { _id: reserved._id, failuresSince: reserved.failuresSince, failures: { $gt: 0 } },
     [

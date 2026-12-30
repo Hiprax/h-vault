@@ -249,6 +249,7 @@ export class CryptoService {
     iv: string,
     tag: string,
     mek: CryptoKey,
+    additionalData?: BufferSource,
   ): Promise<ArrayBuffer> {
     try {
       const ciphertext = new Uint8Array(this.base64ToArrayBuffer(encrypted));
@@ -261,7 +262,12 @@ export class CryptoService {
       combined.set(tagBytes, ciphertext.length);
 
       const decrypted = await this.subtle.decrypt(
-        { name: 'AES-GCM', iv: ivBytes, tagLength: TAG_BYTES * 8 },
+        {
+          name: 'AES-GCM',
+          iv: ivBytes,
+          tagLength: TAG_BYTES * 8,
+          ...(additionalData ? { additionalData } : {}),
+        },
         mek,
         combined.buffer,
       );

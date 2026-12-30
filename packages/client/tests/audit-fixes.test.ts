@@ -194,6 +194,7 @@ describe('Task 1.2: Vault store cleared on lock/logout', () => {
         encrypted: 'enc',
         iv: 'iv',
         tag: 'tag',
+        binding: undefined,
       },
       accessToken: accessTokenFor('u1'),
     });
@@ -305,6 +306,7 @@ describe('Task 2.1: MEK cleanup on error paths', () => {
         encrypted: 'enc',
         iv: 'iv',
         tag: 'tag',
+        binding: undefined,
       },
     });
   });
@@ -449,7 +451,7 @@ describe('Logout race condition fix: state cleared before key zeroing', () => {
       mek: {} as CryptoKey,
       user: { email: 'test@example.com', userId: 'u1' },
       accessToken: accessTokenFor('u1'),
-      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag' },
+      encryptedVaultKeyData: { encrypted: 'enc', iv: 'iv', tag: 'tag', binding: undefined },
     });
 
     useVaultStore.setState({
