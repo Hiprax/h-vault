@@ -67,9 +67,10 @@ import {
   isAccountLocked,
   isSessionGone,
 } from '../auth/sessionFailure.js';
-import { liveWrapperOf, openVaultKey } from '../crypto/accountVaultKey.js';
+import { liveWrapperOf } from '../crypto/accountVaultKey.js';
 import { cryptoService } from '../crypto/cryptoService.js';
 import { deriveWrapKey, wrapDek } from '../crypto/documentCryptoService.js';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor.js';
 import { logger } from '../../lib/logger.js';
 import { MAX_ERROR_MESSAGE_LENGTH, getApiErrorMessage } from '../../lib/utils.js';
 import { useAuthStore } from '../../stores/authStore.js';
@@ -559,10 +560,13 @@ export async function sendPart(
  * reason about later. The key returned here lives for one rewrap and is cleared.
  */
 async function currentVaultKey(signal: AbortSignal): Promise<CryptoKey> {
-  const { mek } = useAuthStore.getState();
-  if (!mek) throw new Error('Vault is locked. Unlock it before performing document operations.');
+  const { mek, user } = useAuthStore.getState();
+  if (!mek || !user) {
+    throw new Error('Vault is locked. Unlock it before performing document operations.');
+  }
+  const floor = await loadVaultKeyFloor();
   const profile = payloadOf(await getProfileApi(signal), 'read the profile');
-  return openVaultKey(liveWrapperOf(profile), mek);
+  return floor.openCurrentVaultKey(liveWrapperOf(profile), mek, user.email);
 }
 
 /**

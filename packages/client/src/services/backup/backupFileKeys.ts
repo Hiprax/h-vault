@@ -25,7 +25,10 @@
  * lazily loaded code in through it.
  */
 import type { ApiResponse, IUserProfile, VaultKeyBinding } from '@hvault/shared';
-import { holdsAccountVaultKey } from '../crypto/accountVaultKey.js';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor.js';
+import { getProfileApi } from '../api/userApi.js';
+import { VaultKeyRollbackError, isVaultKeyRefusal } from '../auth/unlockFailures.js';
+import { liveWrapperOf, type WrappedVaultKey } from '../crypto/accountVaultKey.js';
 import { completeBwkWrapper, sameBwkWrapper, type BwkWrapper } from '../crypto/backupKeyCopy.js';
 
 /** Why a backup is not saved: the reason as a value, and as the sentence that says it. */
@@ -34,41 +37,68 @@ export interface BackupKeyRefusal {
   message: string;
 }
 
-/** Whether the wrapped vault key in `file` opens, under `mek`, to exactly `vaultKey`. */
+/** The session a backup is made in: its keys, and the account they are of. */
+export interface BackupSession {
+  mek: CryptoKey | null;
+  vaultKey: CryptoKey | null;
+  email: string | undefined;
+}
+
+/**
+ * Whether the wrapped vault key in `file` opens, under the session's master key, to
+ * exactly its vault key.
+ *
+ * One older than this device has accepted is, first, a file built just before another tab
+ * rotated, which is `false` like any changed key. Only when the account itself, read
+ * again, presents an older one too does this throw a {@link VaultKeyRollbackError}.
+ */
 async function holdsSessionKey(
   file: Record<string, unknown>,
-  mek: CryptoKey,
-  vaultKey: CryptoKey,
+  { mek, vaultKey, email }: BackupSession,
 ): Promise<boolean> {
   const { encryptedVaultKey: encrypted, vaultKeyIv: iv, vaultKeyTag: tag } = file;
   if (typeof encrypted !== 'string' || typeof iv !== 'string' || typeof tag !== 'string') {
     return false;
   }
+  if (mek === null || vaultKey === null || email === undefined) return false;
+  const floor = await loadVaultKeyFloor();
+  const holds = async (wrapper: WrappedVaultKey): Promise<boolean> => {
+    try {
+      return await floor.holdsCurrentVaultKey(vaultKey, wrapper, mek, email);
+    } catch (error) {
+      if (isVaultKeyRefusal(error)) throw error;
+      return false;
+    }
+  };
   // Absent means unbound; anything else is judged when the wrapper is opened, and one that
   // is no binding opens nothing.
   const binding = file.vaultKeyBinding as VaultKeyBinding | undefined;
   try {
-    return await holdsAccountVaultKey(vaultKey, { encrypted, iv, tag, binding }, mek);
+    return await holds({ encrypted, iv, tag, binding });
+  } catch (error) {
+    if (!(error instanceof VaultKeyRollbackError)) throw error;
+  }
+  let account: ApiResponse<IUserProfile>;
+  try {
+    account = (await getProfileApi()).data;
   } catch {
     return false;
   }
+  if (account.success) await holds(liveWrapperOf(account.data));
+  return false;
 }
 
 /**
  * Check the keys `file` carries against the session that asked for it and against
  * `signer`, the backup-key wrapper its signature will be made under. `null` when both
- * agree.
+ * agree. THROWS what {@link isVaultKeyRefusal} knows: that is about the server, not the file.
  */
 export async function checkFileKeys(
   file: Record<string, unknown>,
-  session: { mek: CryptoKey | null; vaultKey: CryptoKey | null },
+  session: BackupSession,
   signer: BwkWrapper,
 ): Promise<BackupKeyRefusal | null> {
-  if (
-    session.mek === null ||
-    session.vaultKey === null ||
-    !(await holdsSessionKey(file, session.mek, session.vaultKey))
-  ) {
+  if (!(await holdsSessionKey(file, session))) {
     return {
       stop: 'key-changed',
       message: 'Your vault key changed. Reload the page and start again.',

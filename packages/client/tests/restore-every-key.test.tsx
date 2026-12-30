@@ -56,6 +56,7 @@ vi.mock('../src/lib/lazyZxcvbn', () => ({
 }));
 
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { FLOOR_KEY_PREFIX, rememberVaultKey } from '../src/services/crypto/vaultKeyFloor';
 import { useAuthStore } from '../src/stores/authStore';
 import { accessTokenFor } from './support/accessTokens.js';
 import { LIVE, bindKey, inAnAnswer } from './support/boundWrapper';
@@ -64,6 +65,7 @@ import { WORK_END_LIMIT_MS } from './support/settlePage';
 import { freshVaultKey, sealV2, specAad } from './support/vaultFieldSealer.js';
 
 const BACKUP_PASSWORD = 'the backup password';
+const EMAIL = 'test@example.com';
 
 type Row = Record<string, unknown>;
 
@@ -228,7 +230,7 @@ beforeEach(async () => {
   backupKey = await newBackupKey(BACKUP_PASSWORD);
   useAuthStore.setState({
     accessToken: accessTokenFor('u1'),
-    user: { userId: 'u1', email: 'test@example.com' },
+    user: { userId: 'u1', email: EMAIL },
     isAuthenticated: true,
     isLocked: false,
     vaultKey: liveKey,
@@ -319,6 +321,28 @@ describe('restoring a backup whose rows are under more than one key', () => {
     expect(await read(sent.items[0])).toEqual(['data bound', 'name bound']);
     expect(mockToast.mock.calls).toEqual(SUCCESS);
     expect(useAuthStore.getState().vaultKey).toBe(liveKey);
+  });
+
+  it('restores a backup from before a rotation this device has seen', async () => {
+    // The device accepted generation 9; the file's only key is of generation 3. A file is
+    // as old as it is: refusing it would refuse every backup made before a rotation.
+    await rememberVaultKey(await bindKey(liveKey, mek, { ...LIVE, generation: 9 }), EMAIL);
+    const remembered = { ...localStorage };
+    expect(Object.keys(remembered).filter((key) => key.startsWith(FLOOR_KEY_PREFIX))).toHaveLength(
+      1,
+    );
+    const wrapper = await bindKey(oldKey, mek, { ...LIVE, generation: 3 });
+    const file = await backupFile(
+      { items: [await itemRow(A, 'before', oldKey, true)] },
+      { wrapped: oldKey, copy: null, wrapper: inAnAnswer(wrapper) },
+    );
+
+    const sent = await restore(file);
+
+    expect(await read(sent.items[0])).toEqual(['data before', 'name before']);
+    expect(mockToast.mock.calls).toEqual(SUCCESS);
+    // And it is no key this device now takes for the account's.
+    expect({ ...localStorage }).toEqual(remembered);
   });
 
   it('restores, as it is, a backup whose wrapper no longer opens and whose copy is outdated', async () => {

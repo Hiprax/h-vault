@@ -23,6 +23,9 @@ import {
  * the vault key (a rotation removes it), so the file's own wrapper is the only key in it.
  * That a restore opens that wrapper even when the account has moved on to another key is
  * `restore-every-key.test.tsx`'s: here the live key would open the rows as well.
+ *
+ * The second test is a server that answers with an EARLIER wrapper: this browser, with its
+ * real storage, locks and lazily loaded chunk, refuses it until the person says why.
  */
 
 /** Every password step is a real 600,000-iteration derivation. */
@@ -34,8 +37,14 @@ const BINDING = { epochId: 'Ab-dEfGhIjKlMnOp_rStUv', generation: 3 };
 const KEPT = 'Kept note';
 const LOST = 'Lost note';
 
-/** Seals the account's stored vault key again, bound, and drops the backup's copy of it. */
-async function bindStoredVaultKey(email: string, password: string): Promise<void> {
+/**
+ * Seals the account's stored vault key again, bound, and drops the backup's copy of it.
+ * Answers the unbound wrapper it replaced, as an older database would still hold it.
+ */
+async function bindStoredVaultKey(
+  email: string,
+  password: string,
+): Promise<Record<'encryptedVaultKey' | 'vaultKeyIv' | 'vaultKeyTag', string>> {
   const users = (await testDb()).collection('users');
   const user = await users.findOne({ email });
   const field = (name: string): Buffer => Buffer.from(String(user?.[name]), 'base64');
@@ -69,6 +78,11 @@ async function bindStoredVaultKey(email: string, password: string): Promise<void
     },
   );
   expect(modifiedCount).toBe(1);
+  return {
+    encryptedVaultKey: String(user?.['encryptedVaultKey']),
+    vaultKeyIv: String(user?.['vaultKeyIv']),
+    vaultKeyTag: String(user?.['vaultKeyTag']),
+  };
 }
 
 const noteNamed = (page: Page, name: string) =>
@@ -164,4 +178,59 @@ test('an account with a bound vault key signs in, unlocks, and restores its own 
   } finally {
     await context.close();
   }
+});
+
+test('a browser refuses an earlier vault key until its owner says the server was restored', async ({
+  page,
+}, testInfo) => {
+  testInfo.setTimeout(TEST_TIMEOUT_MS);
+  const { email, password } = await registerAndSignInViaUI(page);
+  await createNoteViaUI(page, KEPT);
+  const earlier = await bindStoredVaultKey(email, password);
+
+  await test.step('it accepts the bound key', async () => {
+    await lockViaUi(page);
+    await unlockVault(page, password);
+    await expectVaultVisible(page);
+    await expect(noteNamed(page, KEPT)).toBeVisible({ timeout: 60_000 });
+  });
+
+  const users = (await testDb()).collection('users');
+  const { modifiedCount } = await users.updateOne(
+    { email },
+    { $set: earlier, $unset: { vaultKeyBinding: '' } },
+  );
+  expect(modifiedCount).toBe(1);
+
+  // Every list the page asks for from here on: a refused key opens none.
+  const listed: string[] = [];
+  page.on('request', (request) => {
+    if (/\/api\/v1\/(?:vault|folders|documents)/.test(request.url())) listed.push(request.url());
+  });
+  const refusal = page.getByText(/older vault key than this device has already used/);
+  const offer = page.getByRole('button', { name: 'My server was restored from a backup' });
+
+  await test.step('it refuses the one from before, and one click changes nothing', async () => {
+    await lockViaUi(page);
+    listed.length = 0;
+    await unlockVault(page, password);
+    await expect(refusal).toBeVisible({ timeout: STEP_TIMEOUT_MS });
+    await offer.click();
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+    // Asked again with nothing on the screen from the first time.
+    await page.reload();
+    await unlockVault(page, password);
+    await expect(refusal).toBeVisible({ timeout: STEP_TIMEOUT_MS });
+    expect(listed).toEqual([]);
+  });
+
+  await test.step('it opens the vault once the restore is confirmed', async () => {
+    await offer.click();
+    await page.getByRole('button', { name: 'Yes, it was restored' }).click();
+    await expect(page.getByText(/^Confirmed\. Enter your master password again/)).toBeVisible();
+    await unlockVault(page, password);
+    await expectVaultVisible(page);
+    await expect(noteNamed(page, KEPT)).toBeVisible({ timeout: 60_000 });
+  });
 });

@@ -56,13 +56,11 @@ import { noteStaleVaultKey, useUIStore } from '../stores/uiStore';
 import { beginOwnRotation, endOwnRotation } from '../stores/heldVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
 import {
-  holdsAccountVaultKey,
   isSameWrapper,
   liveWrapperOf,
   mintVaultKey,
   newPendingWrapperFields,
   newWrapperFields,
-  openVaultKey,
   pendingWrapperOf,
   wrapVaultKey,
   type WrappedVaultKey,
@@ -127,7 +125,9 @@ import {
   unwrapDekUnderAnyKey,
   type RotationLeg,
 } from '../services/vault/vaultRows';
+import { loadVaultKeyFloor, rememberRotatedKey } from '../lib/lazyVaultKeyFloor';
 import { judgeHeldKey, proveMasterPasswordForHeldKey } from '../lib/masterPasswordProof';
+import { isVaultKeyRefusal } from '../services/auth/unlockFailures';
 import {
   SESSION_ENDED_MESSAGE,
   SessionOwnershipError,
@@ -614,6 +614,7 @@ async function rewrapPendingVaultKey(
   profile: IUserProfile | null,
   oldMek: CryptoKey | null,
   newMek: CryptoKey,
+  email: string,
 ): Promise<ReturnType<typeof newPendingWrapperFields> | null> {
   if (profile?.interruptedRotation !== true) return null;
   const pending = pendingWrapperOf(profile);
@@ -629,7 +630,9 @@ async function rewrapPendingVaultKey(
     );
   }
 
-  const pendingKey = await openVaultKey(pending, oldMek);
+  const floor = await loadVaultKeyFloor();
+  const live = liveWrapperOf(profile);
+  const pendingKey = await floor.openPendingVaultKey(pending, live, oldMek, email);
   try {
     return newPendingWrapperFields(await wrapVaultKey(pendingKey, newMek));
   } finally {
@@ -1067,7 +1070,13 @@ export default function SettingsPage() {
       if (!live.success) throw new Error('The account could not be read');
       assertSameSession();
       // `unopened` is a wrong current password, which is the server's to answer.
-      const held = await judgeHeldKey(vaultKey, heldVaultKeyVersion, live.data, provenMek);
+      const held = await judgeHeldKey(
+        vaultKey,
+        heldVaultKeyVersion,
+        live.data,
+        provenMek,
+        user.email,
+      );
       if (held === 'replaced') {
         toast({ title: KEY_FROM_BEFORE_RESET_MESSAGE, type: 'error' });
         return;
@@ -1082,6 +1091,7 @@ export default function SettingsPage() {
         live.data,
         held === 'current' ? provenMek : currentMek,
         newMek,
+        user.email,
       );
 
       assertSameSession();
@@ -1126,13 +1136,18 @@ export default function SettingsPage() {
         // us, which is not something a retry fixes.
         const mek = useAuthStore.getState().mek;
         if (!mek) throw err;
-        recoveredVaultKey = await openVaultKey(liveWrapperOf(profile.data), mek);
+        const floor = await loadVaultKeyFloor();
+        recoveredVaultKey = await floor.openCurrentVaultKey(
+          liveWrapperOf(profile.data),
+          mek,
+          user.email,
+        );
         const rewrapped = await wrapVaultKey(recoveredVaultKey, newMek);
         // Re-derived from the profile just read rather than reused from the first
         // attempt: that read is the authority on whether an interrupted rotation
         // is outstanding, and a crash between the two attempts would make the
         // page's own copy wrong in the one direction that costs entries.
-        const retryPending = await rewrapPendingVaultKey(profile.data, mek, newMek);
+        const retryPending = await rewrapPendingVaultKey(profile.data, mek, newMek, user.email);
 
         assertSameSession();
         await changePasswordApi({
@@ -1195,6 +1210,7 @@ export default function SettingsPage() {
         title = CHANGE_REFUSED_SESSION_ENDED_MESSAGE;
       } else if (
         isSessionOwnershipError(err) ||
+        isVaultKeyRefusal(err) ||
         (status !== undefined && status >= 400 && status < 500)
       ) {
         title = getApiErrorMessage(err, title);
@@ -2010,6 +2026,15 @@ export default function SettingsPage() {
       return body.data;
     };
 
+    /** Whether this session's key is not `account`'s any more, which is then said. */
+    const refusesHeldKey = async (account: IUserProfile): Promise<boolean> => {
+      const { email } = user;
+      const held = await judgeHeldKey(oldVaultKey, heldVaultKeyVersion, account, mek, email);
+      if (held !== 'replaced' && held !== 'unopened') return false;
+      toast({ title: `${abortedLabel}: ${STALE_KEY_ABORT}`, type: 'error' });
+      return true;
+    };
+
     /**
      * Puts this session on the key the rotation committed — step 6 — but only if
      * it is still the unlocked session that started the rotation. A lock (or a
@@ -2025,6 +2050,8 @@ export default function SettingsPage() {
       const current = useAuthStore.getState();
       if (current.vaultKey !== oldVaultKey || current.isLocked) {
         void cryptoService.clearCryptoKey(newVaultKey);
+        // The rotation is committed all the same: the unlock must not accept the key before.
+        rememberRotatedKey(wrapper, user.email);
         return;
       }
       void cryptoService.clearCryptoKey(oldVaultKey);
@@ -2033,6 +2060,7 @@ export default function SettingsPage() {
         encryptedVaultKeyData: wrapper,
         vaultKeyVersion,
       });
+      rememberRotatedKey(wrapper, user.email);
       // A committed rotation leaves no interrupted one behind (its commit drops
       // the pending wrapper), so a notice pointing at Finish Rotation is now wrong.
       useUIStore.getState().setInterruptedRotationNotice(false);
@@ -2206,11 +2234,7 @@ export default function SettingsPage() {
       // be carried across unread. (A re-seal proves the same below, on its own read.)
       if (!resealing) {
         freshProfile = await readFreshProfile();
-        const held = await judgeHeldKey(oldVaultKey, heldVaultKeyVersion, freshProfile, mek);
-        if (held === 'replaced' || held === 'unopened') {
-          toast({ title: `${abortedLabel}: ${STALE_KEY_ABORT}`, type: 'error' });
-          return;
-        }
+        if (await refusesHeldKey(freshProfile)) return;
       }
 
       // Step 1: the key this rotation moves TO.
@@ -2243,7 +2267,9 @@ export default function SettingsPage() {
         wrapper = liveWrapperOf(stored);
         // Throws when the MEK cannot open the stored wrapper, which aborts the
         // re-seal through the `catch` below exactly as it always has.
-        const holdsStoredKey = await holdsAccountVaultKey(oldVaultKey, wrapper, mek);
+        const holdsStoredKey = await (
+          await loadVaultKeyFloor()
+        ).holdsCurrentVaultKey(oldVaultKey, wrapper, mek, user.email);
         if (!holdsStoredKey) {
           toast({
             title: `${abortedLabel}: ${STALE_KEY_ABORT}`,
@@ -2293,6 +2319,8 @@ export default function SettingsPage() {
       } else if (finishing) {
         const atFinish = await readFreshProfile();
         freshProfile = atFinish;
+        // This read, not the one above, is what the pending key is taken from.
+        if (await refusesHeldKey(atFinish)) return;
         const pending = pendingWrapperOf(atFinish);
         if (atFinish.interruptedRotation !== true || pending === null) {
           toast({ title: 'There is no interrupted rotation left to finish.', type: 'success' });
@@ -2309,8 +2337,11 @@ export default function SettingsPage() {
         }
 
         try {
-          newVaultKey = await openVaultKey(pending, mek);
-        } catch {
+          newVaultKey = await (
+            await loadVaultKeyFloor()
+          ).openPendingVaultKey(pending, liveWrapperOf(atFinish), mek, user.email);
+        } catch (error) {
+          if (isVaultKeyRefusal(error)) throw error;
           // The wrapper is sealed under the MEK the rotation ran with. A master
           // password change since the crash replaces the MEK, and no retry and no
           // reload can open it again, so the message must not suggest either.
@@ -2722,7 +2753,9 @@ export default function SettingsPage() {
         if (reply.success && reply.data.updatedCount === named) {
           try {
             const current = await readFreshProfile();
-            const stillLive = await holdsAccountVaultKey(oldVaultKey, liveWrapperOf(current), mek);
+            const stillLive = await (
+              await loadVaultKeyFloor()
+            ).holdsCurrentVaultKey(oldVaultKey, liveWrapperOf(current), mek, user.email);
             if (stillLive) {
               copyUpdated = (await rewrapBackupAfterRotation(current, oldVaultKey)) === 'updated';
             }
@@ -2783,6 +2816,13 @@ export default function SettingsPage() {
       // account this tab holds now.
       if (isSessionOwnershipError(err)) {
         if (mintedVaultKey !== null) void cryptoService.clearCryptoKey(mintedVaultKey);
+        return;
+      }
+      // The account presents an older vault key than this device has accepted, or that could
+      // not be checked. Every check comes before the request, so nothing was sent.
+      if (isVaultKeyRefusal(err)) {
+        if (mintedVaultKey !== null) void cryptoService.clearCryptoKey(mintedVaultKey);
+        toast({ title: err.message, type: 'error' });
         return;
       }
       // Re-read the profile after ANY other failure, FIRST, for two reasons.

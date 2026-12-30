@@ -23,7 +23,7 @@ import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { loadSettingsLazyModules } from './settingsLazyModules';
 import { loadBeforeTests } from './support/loadBeforeTests';
 import { accessTokenFor } from './support/accessTokens';
-import { LIVE, PENDING, bindKey, type Binding } from './support/boundWrapper';
+import { LIVE, PENDING, bindKey, inAnAnswer, type Binding } from './support/boundWrapper';
 import { settleBusyPage } from './support/settlePage';
 
 const mocks = vi.hoisted(() => ({ toast: vi.fn() }));
@@ -55,6 +55,7 @@ import { useAuthStore } from '../src/stores/authStore';
 import { useUIStore } from '../src/stores/uiStore';
 import { api, clearCsrfToken } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { rememberVaultKey } from '../src/services/crypto/vaultKeyFloor';
 import { advanceSessionEpoch } from '../src/lib/sessionEpoch';
 import { SESSION_ENDED_MESSAGE } from '../src/lib/sessionOwnership';
 import { getZxcvbn } from '../src/lib/lazyZxcvbn';
@@ -67,6 +68,7 @@ const REFRESH = '/auth/refresh';
 const ROTATE = '/vault/items/bulk-reencrypt';
 const BACKUP_SETUP = '/backup/setup';
 const BACKUP_CHANGE = '/backup/change-password';
+const BACKUP_DOWNLOAD = '/backup/download';
 const VERSION = 4;
 
 const CREDENTIAL_MOVED =
@@ -105,6 +107,9 @@ let rotations: Record<string, unknown>[];
 let backupConfigured: boolean;
 let onBackupKeys: Answer;
 let backupKeys: Record<string, unknown>[];
+/** The backup key as the account stores it, wrapped, and the file the server builds. */
+let backupWrapper: Record<string, string>;
+let onDownload: Answer;
 
 const answer = (data: unknown): Answer => {
   return (config) =>
@@ -142,6 +147,7 @@ const server: AxiosAdapter = (config) => {
     backupKeys.push(JSON.parse(config.data as string) as Record<string, unknown>);
     return onBackupKeys(config);
   }
+  if (url === BACKUP_DOWNLOAD) return onDownload(config);
   if (url === '/config') {
     return answer({
       success: true,
@@ -198,7 +204,12 @@ const profile: Answer = (config) =>
         lockOnHiddenDelay: 1,
         clipboardClearTimeout: 30,
         theme: 'system',
-        backup: { enabled: false, scheduleHour: 3, isConfigured: backupConfigured },
+        backup: {
+          enabled: false,
+          scheduleHour: 3,
+          isConfigured: backupConfigured,
+          ...backupWrapper,
+        },
       },
     },
   })(config);
@@ -241,6 +252,8 @@ beforeEach(async () => {
   backupConfigured = false;
   onBackupKeys = answer({ success: true, message: 'Stored' });
   backupKeys = [];
+  backupWrapper = {};
+  onDownload = refuse(404, 'Not found');
   useUIStore.setState({ staleVaultKeyVersion: null });
   clearCsrfToken();
   localStorage.clear();
@@ -790,6 +803,304 @@ describe('an account whose vault key is bound to its epoch and generation', () =
   });
 });
 
+describe('a page whose server presents an older vault key than this device accepted', () => {
+  const OLDER = /^This server sent an older vault key than this device has already used/;
+  const NOT_ITS_OWN = /interrupted rotation/;
+  const EPOCH = LIVE.epochId;
+  const mek = (): Promise<CryptoKey> => digestKey(`mek:${CURRENT}`);
+  const at = (generation: number, epochId = EPOCH): Binding => ({ epochId, generation });
+
+  /** The key the session holds: what the account is on when the test begins. */
+  let held: CryptoKey;
+
+  beforeEach(async () => {
+    // Accepted as any device accepts one: by an unlock.
+    held = useAuthStore.getState().vaultKey!;
+    stored.wrapper = await bindKey(held, await mek(), at(6));
+    useAuthStore.setState({ isLocked: true, vaultKey: null, mek: null });
+    await useAuthStore.getState().unlock(CURRENT, undefined, {
+      encryptedVaultKey: stored.wrapper.encrypted,
+      vaultKeyIv: stored.wrapper.iv,
+      vaultKeyTag: stored.wrapper.tag,
+      vaultKeyBinding: stored.wrapper.binding,
+      vaultKeyVersion: VERSION,
+    });
+    useAuthStore.setState({ isLocked: false });
+    held = useAuthStore.getState().vaultKey!;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** One sentence, its own, with what to do about it; and the session goes on as it was. */
+  const expectRefused = (said: string[], sentence = OLDER): void => {
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(sentence);
+    // No row was read to be sealed under anything.
+    expect(seen).not.toContain('/vault/items');
+    expect(said[0]?.length).toBeLessThanOrEqual(200);
+    expect(useAuthStore.getState()).toMatchObject({ isLocked: false, isAuthenticated: true });
+    expect(useAuthStore.getState().vaultKey).toBe(held);
+  };
+
+  const rotatedElsewhere = (config: AxiosResponse['config']): Promise<AxiosResponse> =>
+    Promise.reject(
+      new AxiosError('conflict', 'ERR_BAD_REQUEST', config, undefined, {
+        status: 409,
+        statusText: 'Conflict',
+        data: { success: false, message: 'rotated', data: { vaultKeyVersion: VERSION + 1 } },
+        headers: {},
+        config,
+      }),
+    );
+
+  it('does not seal the retired key under the new password after a refused change', async () => {
+    const retired = await newVaultKey(CURRENT);
+    onChange = async (config) => {
+      onChange = answer({ success: true, data: null });
+      stored = {
+        wrapper: await bindKey(retired.key, await mek(), at(5)),
+        vaultKeyVersion: VERSION + 1,
+      };
+      return rotatedElsewhere(config);
+    };
+
+    const said = await changePassword();
+
+    expectRefused(said);
+    expect(said[0]).toMatch(/Lock the vault and unlock it/);
+    expect(changes).toHaveLength(1);
+  });
+
+  it('sends nothing more when the key after a refused change does not open', async () => {
+    onChange = (config) => {
+      onChange = answer({ success: true, data: null });
+      return newVaultKey('nobody’s password').then(({ wrapper }) => {
+        stored = { wrapper, vaultKeyVersion: VERSION + 1 };
+        return rotatedElsewhere(config);
+      });
+    };
+
+    expect(await changePassword()).toEqual(['Failed to change password']);
+
+    expect(changes).toHaveLength(1);
+    expect(useAuthStore.getState().vaultKey).toBe(held);
+  });
+
+  it.each([
+    ['at the version this tab knows', VERSION],
+    ['at an earlier version, as after a restore', VERSION - 1],
+  ])('sends neither a password change nor a rotation, %s', async (_name, vaultKeyVersion) => {
+    stored = { wrapper: await bindKey(held, await mek(), at(5)), vaultKeyVersion };
+
+    expectRefused(await changePassword());
+    cleanup();
+    expectRefused(await rotate('Rotate Key', 'Confirm Rotation'));
+    cleanup();
+    expectRefused(await rotate('Re-seal', 'Confirm Re-seal'));
+
+    expect(changes).toEqual([]);
+    expect(rotations).toEqual([]);
+  });
+
+  it('neither finishes, abandons nor carries an interrupted rotation from an older vault', async () => {
+    stored = {
+      wrapper: await bindKey(held, await mek(), at(4)),
+      vaultKeyVersion: VERSION,
+      pending: await bindKey((await newVaultKey(CURRENT)).key, await mek(), at(5)),
+    };
+
+    expectRefused(await rotate('Finish Rotation', 'Confirm Rotation'));
+    cleanup();
+    const abandon = 'Rotate with a new key instead, abandoning the interrupted one';
+    expectRefused(await rotate(abandon, 'Confirm Rotation'));
+    cleanup();
+    expectRefused(await changePassword());
+
+    expect(rotations).toEqual([]);
+    expect(changes).toEqual([]);
+  });
+
+  it('judges the vault a Finish reads last, not only the one it read first', async () => {
+    const present = stored;
+    const pending = await bindKey((await newVaultKey(CURRENT)).key, await mek(), at(5));
+    stored = {
+      ...present,
+      pending: await bindKey((await newVaultKey(CURRENT)).key, await mek(), at(7)),
+    };
+    await openSettings();
+    let reads = 0;
+    onProfile = async (config) => {
+      reads += 1;
+      if (reads > 1) {
+        stored = {
+          wrapper: await bindKey(held, await mek(), at(4)),
+          vaultKeyVersion: VERSION,
+          pending,
+        };
+      }
+      return profile(config);
+    };
+    fireEvent.click(await screen.findByText('Finish Rotation'));
+    fireEvent.change(await screen.findByPlaceholderText('Master password'), {
+      target: { value: CURRENT },
+    });
+
+    expectRefused(await submit('Confirm Rotation'));
+
+    expect(rotations).toEqual([]);
+  });
+
+  it.each([
+    ['another epoch', at(9, 'Zz-yXwVuTsRqPoNm_lKjIh')],
+    ['the epoch of unbound keys', at(9, 'legacy')],
+    ['the generation of the live key', at(6)],
+    ['no binding at all', undefined],
+  ])('uses no interrupted rotation’s key of %s', async (_name, binding) => {
+    const { key, wrapper } = await newVaultKey(CURRENT);
+    stored.pending = binding ? await bindKey(key, await mek(), binding) : wrapper;
+
+    expectRefused(await rotate('Finish Rotation', 'Confirm Rotation'), NOT_ITS_OWN);
+    cleanup();
+    expectRefused(await changePassword(), NOT_ITS_OWN);
+
+    expect(rotations).toEqual([]);
+    expect(changes).toEqual([]);
+  });
+
+  // The epoch and generation beside a wrapper prove nothing until it has opened. A server
+  // that shows a live one nothing opens could otherwise have a retired key taken for the
+  // key of an interrupted rotation, and the whole vault sealed under it again.
+  it.each([
+    ['bound', at(0), at(3), VERSION],
+    ['bound, at another version', at(0), at(3), VERSION + 1],
+    ['unbound', undefined, undefined, VERSION],
+    ['unbound, at another version', undefined, undefined, VERSION + 1],
+  ])(
+    'uses no retired key beside a live one that does not open: %s',
+    async (_name, claimed, retired, vaultKeyVersion) => {
+      const wrapped = async (under: string, binding: Binding | undefined): Promise<Wrapper> => {
+        const { key, wrapper } = await newVaultKey(under);
+        return binding ? bindKey(key, await digestKey(`mek:${under}`), binding) : wrapper;
+      };
+      stored = {
+        wrapper: await wrapped('nobody’s password', claimed),
+        vaultKeyVersion,
+        pending: await wrapped(CURRENT, retired),
+      };
+
+      expect(await rotate('Finish Rotation', 'Confirm Rotation')).toHaveLength(1);
+      expect(rotations).toEqual([]);
+      cleanup();
+      expectRefused(await changePassword(), /^Your current vault key did not open/);
+      expect(changes).toEqual([]);
+    },
+  );
+
+  it('abandons an interrupted rotation it refused to finish, as the refusal says to', async () => {
+    const { key } = await newVaultKey(CURRENT);
+    stored.pending = await bindKey(key, await mek(), at(9, 'Zz-yXwVuTsRqPoNm_lKjIh'));
+    expectRefused(await rotate('Finish Rotation', 'Confirm Rotation'), NOT_ITS_OWN);
+    cleanup();
+
+    await rotate(
+      'Rotate with a new key instead, abandoning the interrupted one',
+      'Confirm Rotation',
+    );
+
+    expect(rotations).toHaveLength(1);
+    expect(rotations[0]).toMatchObject({ discardPendingVaultKey: true });
+  });
+
+  it('remembers the key of a rotation it finished, and not of one that failed', async () => {
+    const pending = await newVaultKey(CURRENT);
+    stored.pending = await bindKey(pending.key, await mek(), at(7));
+    const live = stored.wrapper;
+    onRotate = refuse(400, 'Not now');
+    await rotate('Finish Rotation', 'Confirm Rotation');
+    cleanup();
+    // Nothing was committed, so the live key is still the newest there is.
+    const opens = (wrapper: Wrapper): Promise<unknown> => {
+      useAuthStore.setState({ isLocked: true, vaultKey: null, mek: null });
+      return useAuthStore
+        .getState()
+        .unlock(CURRENT, undefined, {
+          encryptedVaultKey: wrapper.encrypted,
+          vaultKeyIv: wrapper.iv,
+          vaultKeyTag: wrapper.tag,
+          vaultKeyBinding: wrapper.binding,
+          vaultKeyVersion: VERSION,
+        })
+        .then(
+          () => {
+            useAuthStore.setState({ isLocked: false });
+            return 'opened';
+          },
+          (error: unknown) => error,
+        );
+    };
+    expect(await opens(live)).toBe('opened');
+
+    onRotate = answer({ success: true, data: { updatedCount: 0 } });
+    expect(await rotate('Finish Rotation', 'Confirm Rotation')).toContain(FINISHED);
+    cleanup();
+
+    stored.wrapper = live;
+    delete stored.pending;
+    expect(await opens(live)).toMatchObject({ name: 'VaultKeyRollbackError' });
+  });
+
+  it('downloads no backup, and says why', async () => {
+    const raw = crypto.getRandomValues(new Uint8Array(32)).buffer;
+    const sealed = await cryptoService.encryptBWK(raw, await digestKey(`bek:${NEXT}`));
+    backupConfigured = true;
+    backupWrapper = {
+      encryptedBWK: sealed.encrypted,
+      bwkIv: sealed.iv,
+      bwkTag: sealed.tag,
+      bwkSalt: btoa('sixteen byte slt'),
+    };
+    const older = await bindKey(held, await mek(), at(5));
+    stored.wrapper = older;
+    // Text, as the server sends it: the page signs those bytes.
+    onDownload = (config) =>
+      answer(
+        JSON.stringify({
+          ...inAnAnswer(older),
+          backupEncryption: backupWrapper,
+          items: [],
+          folders: [],
+        }),
+      )(config);
+    // jsdom has neither; what is saved goes through the first.
+    const saved = vi.fn(() => 'blob:backup');
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static override createObjectURL = saved;
+        static override revokeObjectURL = (): void => undefined;
+      },
+    );
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockReturnValue(undefined);
+    const { default: BackupSettingsPage } = await import('../src/pages/BackupSettingsPage');
+    await open(<BackupSettingsPage />);
+    fireEvent.click(await screen.findByText('Download Latest'));
+    fireEvent.change(await screen.findByPlaceholderText('Backup password'), {
+      target: { value: NEXT },
+    });
+
+    await submit('Download');
+
+    const [toast] = mocks.toast.mock.calls.at(-1) as [{ title: string; description: string }];
+    expect(toast.title).toBe('Failed to download backup');
+    expect(count(BACKUP_DOWNLOAD)).toBe(1);
+    expect(saved).not.toHaveBeenCalled();
+    expect(toast.description).toMatch(OLDER);
+    expect(toast.description).toMatch(/Lock the vault and unlock it/);
+  });
+});
+
 /** The two requests that store the backup's copy of the vault key, and how each is made. */
 const BACKUP_KEY_REQUESTS = [
   {
@@ -897,6 +1208,26 @@ describe.each(BACKUP_KEY_REQUESTS)(
       expect(useAuthStore.getState().isAuthenticated).toBe(true);
       // The form is left as it was typed.
       expect(screen.getByPlaceholderText('Current master password')).toHaveValue(password);
+    });
+
+    it('stores nothing when the account shows an older vault key than this device accepted', async () => {
+      const held = useAuthStore.getState().vaultKey!;
+      const wrapped = async (generation: number) =>
+        bindKey(held, await digestKey(`mek:${CURRENT}`), { epochId: LIVE.epochId, generation });
+      await rememberVaultKey(await wrapped(6), USER.email);
+      stored.wrapper = await wrapped(5);
+
+      const said = await store();
+
+      expect(said).toEqual([
+        {
+          title: failed,
+          description: expect.stringMatching(/^This server sent an older vault key/) as string,
+          type: 'error',
+        },
+      ]);
+      expect(count(url)).toBe(0);
+      expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, vaultKey: held });
     });
 
     it('releases the master key derived from the password, whether it stores or refuses', async () => {

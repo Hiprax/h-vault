@@ -64,6 +64,23 @@ afterEach(() => {
 });
 
 /**
+ * Forgets which vault keys this "device" has accepted.
+ *
+ * That memory outlives a sign-out on purpose, and a file's tests run in random order over
+ * one `localStorage`, so a key one test accepted would make a later test's older key a
+ * refused one. Only these entries: what else a test finds in storage is its own business.
+ * The prefix is written out, and pinned to the module's own in
+ * `vault-key-floor.test.ts`, because importing the module here would load it into every
+ * file before that file's mocks.
+ */
+beforeEach(() => {
+  if (typeof localStorage === 'undefined') return;
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('hv-vault-key-floor:')) localStorage.removeItem(key);
+  }
+});
+
+/**
  * A React state update outside `act(...)` fails the test that caused it.
  *
  * React only LOGS that warning, so a test whose component settles after its

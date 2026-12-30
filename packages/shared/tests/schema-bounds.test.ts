@@ -64,11 +64,10 @@ import {
 } from '../src/schemas/user.js';
 import {
   bulkDeleteSchema,
-  bulkReEncryptSchema,
   createVaultItemSchema,
-  purgeUnreadableSchema,
   updateVaultItemSchema,
 } from '../src/schemas/vault.js';
+import { bulkReEncryptSchema, purgeUnreadableSchema } from '../src/schemas/vaultBulk.js';
 import {
   ENCRYPTION_VERSION,
   HIBP_BATCH_MAX_PREFIXES,

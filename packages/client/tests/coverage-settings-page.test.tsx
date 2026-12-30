@@ -398,6 +398,7 @@ vi.mock('../src/services/import', async () => {
 import { useAuthStore } from '../src/stores/authStore';
 import { useUIStore } from '../src/stores/uiStore';
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { FLOOR_KEY_PREFIX } from '../src/services/crypto/vaultKeyFloor';
 import {
   listItemsApi,
   listTrashApi,
@@ -856,6 +857,9 @@ describe('SettingsPage — error paths and branches', () => {
   // Master password change
   // -------------------------------------------------------------------------
 
+  /** The wrapped vault keys that were opened, in order. */
+  const openedWrappers = (): unknown[] => cs.decryptVaultKey.mock.calls.map(([key]) => key);
+
   async function openChangePassword(current: string, next: string, confirm = next) {
     fireEvent.click(screen.getByText('Change'));
     fireEvent.change(screen.getByPlaceholderText('Current master password'), {
@@ -870,6 +874,8 @@ describe('SettingsPage — error paths and branches', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Change Password'));
     });
+    // To the end of the work: what it did NOT do can only be read then.
+    await settleBusyPage();
   }
 
   it('sends the authHash of the CURRENT password and a vault key re-wrapped with the NEW MEK', async () => {
@@ -1015,6 +1021,7 @@ describe('SettingsPage — error paths and branches', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Confirm Rotation'));
     });
+    await settleBusyPage();
 
     // The failure is still reported verbatim…
     expect(mockToast).toHaveBeenCalledWith(
@@ -1093,8 +1100,8 @@ describe('SettingsPage — error paths and branches', () => {
     expect(payload).not.toHaveProperty('newPendingEncryptedVaultKey');
     expect(payload).not.toHaveProperty('newPendingVaultKeyIv');
     expect(payload).not.toHaveProperty('newPendingVaultKeyTag');
-    // And nothing was unwrapped on the way: no pending wrapper was even read.
-    expect(cs.decryptVaultKey).not.toHaveBeenCalled();
+    // And nothing but the account's own key was opened: no pending wrapper was even read.
+    expect(openedWrappers()).toEqual([defaultProfile.encryptedVaultKey]);
   });
 
   it('sends no pending wrapper when the profile claims a rotation but withholds its key', async () => {
@@ -1121,9 +1128,9 @@ describe('SettingsPage — error paths and branches', () => {
     expect(payload).not.toHaveProperty('newPendingEncryptedVaultKey');
     expect(payload).not.toHaveProperty('newPendingVaultKeyIv');
     expect(payload).not.toHaveProperty('newPendingVaultKeyTag');
-    // Nothing was opened with the old MEK: there was nothing to open, and an
+    // Only the account's own key was opened: there was nothing else to open, and an
     // attempt would have been made with three `undefined` arguments.
-    expect(cs.decryptVaultKey).not.toHaveBeenCalled();
+    expect(openedWrappers()).toEqual([defaultProfile.encryptedVaultKey]);
     // The negative that separates this from the locked-vault refusal below: the
     // change was NOT refused on the client.
     expect(mockToast).not.toHaveBeenCalledWith(
@@ -1222,10 +1229,10 @@ describe('SettingsPage — error paths and branches', () => {
   // the first account's new password, and its re-authentication budget charged for it.
   it.each([
     ['while the account is read first', 0, 1, 0],
-    ['before the change is sent', 0, 1, 0],
-    ['with the refusal', 1, 1, 0],
-    ['while the live key is read', 1, 2, 0],
-    ['while the live key is wrapped', 1, 2, 1],
+    ['before the change is sent', 0, 1, 1],
+    ['with the refusal', 1, 1, 1],
+    ['while the live key is read', 1, 2, 1],
+    ['while the live key is wrapped', 1, 2, 2],
   ])('sends nothing more once the session ended %s', async (when, sent, reads, opened) => {
     const theirs = { userId: 'someone-else', email: 'else@example.com' };
     const switchAccount = (): void => {
@@ -1342,7 +1349,8 @@ describe('SettingsPage — error paths and branches', () => {
       );
     });
     expect(mockChangePasswordApi).toHaveBeenCalledTimes(1);
-    expect(cs.decryptVaultKey).not.toHaveBeenCalled();
+    // The account's own key, before the change was sent, and no other after it.
+    expect(openedWrappers()).toEqual([defaultProfile.encryptedVaultKey]);
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
   });
 
@@ -1384,7 +1392,8 @@ describe('SettingsPage — error paths and branches', () => {
       );
     });
     expect(mockChangePasswordApi).toHaveBeenCalledTimes(1);
-    expect(cs.decryptVaultKey).not.toHaveBeenCalled();
+    // The account's own key, before the change was sent, and no other after it.
+    expect(openedWrappers()).toEqual([defaultProfile.encryptedVaultKey]);
   });
 
   it('zeroes the raw live vault key even when importing it fails', async () => {
@@ -1479,7 +1488,8 @@ describe('SettingsPage — error paths and branches', () => {
       );
     });
     expect(mockChangePasswordApi).toHaveBeenCalledTimes(1);
-    expect(cs.decryptVaultKey).not.toHaveBeenCalled();
+    // The account's own key, before the change was sent, and no other after it.
+    expect(openedWrappers()).toEqual([defaultProfile.encryptedVaultKey]);
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
   });
 
@@ -2666,6 +2676,7 @@ describe('SettingsPage — error paths and branches', () => {
     // leg owns, so one of two documents reads 75. A leg that did no accounting
     // would still read 60 here, and one that had been folded into the commit step
     // would already read 95.
+    await waitFor(() => expect(wrapped).toBe(2));
     const midway = /Rotating\.\.\. (\d+)%/.exec(document.body.textContent ?? '');
     expect(midway?.[1]).toBe('75');
 
@@ -3265,6 +3276,11 @@ describe('SettingsPage — error paths and branches', () => {
     expect(useAuthStore.getState().isLocked).toBe(true);
     expect(useAuthStore.getState().vaultKey).toBeNull();
     expect(useAuthStore.getState().encryptedVaultKeyData).toBeNull();
+    // What that unlock is judged by: the device knows the key it rotated to.
+    await settleBusyPage();
+    expect(
+      Object.keys(localStorage).filter((key) => key.startsWith(FLOOR_KEY_PREFIX)),
+    ).toHaveLength(1);
   });
 
   it('holds the new key BEFORE the backup copy is re-wrapped', async () => {
@@ -4077,7 +4093,12 @@ describe('SettingsPage — error paths and branches', () => {
     // the wrapper is sealed under the OLD MEK and this session holds the new one.
     // Retrying cannot help, so the message must not suggest it.
     installHalfRotatedVault();
-    cs.decryptVaultKey.mockRejectedValue(new Error('Failed to decrypt vault key.'));
+    const openSuite = cs.decryptVaultKey.getMockImplementation()!;
+    cs.decryptVaultKey.mockImplementation((encrypted: string, ...rest: unknown[]) =>
+      encrypted === PENDING_WRAPPER.pendingEncryptedVaultKey
+        ? Promise.reject(new Error('Failed to decrypt vault key.'))
+        : openSuite(encrypted, ...rest),
+    );
 
     await renderSettings();
     await confirmFinishRotation();

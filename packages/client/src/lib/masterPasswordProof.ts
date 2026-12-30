@@ -1,10 +1,8 @@
 import type { IUserProfile } from '@hvault/shared';
 import { cryptoService } from '../services/crypto/cryptoService';
-import {
-  holdsAccountVaultKey,
-  liveWrapperOf,
-  type WrappedVaultKey,
-} from '../services/crypto/accountVaultKey';
+import { liveWrapperOf, type WrappedVaultKey } from '../services/crypto/accountVaultKey';
+import { isVaultKeyRefusal } from '../services/auth/unlockFailures';
+import { loadVaultKeyFloor } from './lazyVaultKeyFloor';
 
 /**
  * The proof of the master password a sensitive request carries: the auth hash,
@@ -33,6 +31,9 @@ export async function proveMasterPassword(password: string, email: string): Prom
  * re-authenticating request) and does not meet the 401 handler, which would refresh
  * the session and send the same wrong proof a second time. The derived keys are
  * released on every way out.
+ *
+ * THROWS what {@link isVaultKeyRefusal} knows when `wrapper` opens and is older than this
+ * device has accepted, or that could not be checked: neither is a wrong password.
  */
 export async function proveMasterPasswordForHeldKey(
   password: string,
@@ -40,12 +41,14 @@ export async function proveMasterPasswordForHeldKey(
   heldKey: CryptoKey,
   wrapper: WrappedVaultKey,
 ): Promise<string | null> {
+  const floor = await loadVaultKeyFloor();
   const { masterEncryptionKey, authKey } = await cryptoService.deriveKeys(password, email);
   try {
     let opens: boolean;
     try {
-      opens = await holdsAccountVaultKey(heldKey, wrapper, masterEncryptionKey);
-    } catch {
+      opens = await floor.holdsCurrentVaultKey(heldKey, wrapper, masterEncryptionKey, email);
+    } catch (error) {
+      if (isVaultKeyRefusal(error)) throw error;
       opens = false;
     }
     return opens ? cryptoService.getAuthHash(authKey) : null;
@@ -64,19 +67,25 @@ export async function proveMasterPasswordForHeldKey(
  * password reset replaces the vault key, and a password change the master key, and
  * neither moves the version the request names. `rotated` is the case the server does
  * see: a rotation moved the version, and the request is refused by number.
+ *
+ * THROWS what {@link isVaultKeyRefusal} knows when the account presents an older key than
+ * this device has accepted, whatever version it names: a restored server's differs too.
  */
 export async function judgeHeldKey(
   heldKey: CryptoKey,
   heldVersion: number,
   account: IUserProfile,
   mek: CryptoKey,
+  email: string,
 ): Promise<'current' | 'replaced' | 'unopened' | 'rotated'> {
-  if ((account.vaultKeyVersion ?? 0) !== heldVersion) return 'rotated';
+  const floor = await loadVaultKeyFloor();
+  let held: 'current' | 'replaced' | 'unopened';
   try {
-    return (await holdsAccountVaultKey(heldKey, liveWrapperOf(account), mek))
-      ? 'current'
-      : 'replaced';
-  } catch {
-    return 'unopened';
+    const holds = await floor.holdsCurrentVaultKey(heldKey, liveWrapperOf(account), mek, email);
+    held = holds ? 'current' : 'replaced';
+  } catch (error) {
+    if (isVaultKeyRefusal(error)) throw error;
+    held = 'unopened';
   }
+  return (account.vaultKeyVersion ?? 0) === heldVersion ? held : 'rotated';
 }

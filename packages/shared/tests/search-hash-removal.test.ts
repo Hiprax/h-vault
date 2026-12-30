@@ -10,12 +10,12 @@
 import { describe, expect, it } from 'vitest';
 import * as shared from '../src/index.js';
 import {
-  bulkReEncryptSchema,
   createVaultItemSchema,
   folderResponseSchema,
   updateVaultItemSchema,
   vaultItemResponseSchema,
 } from '../src/schemas/vault.js';
+import { bulkReEncryptSchema } from '../src/schemas/vaultBulk.js';
 import { createFolderSchema, updateFolderSchema } from '../src/schemas/folder.js';
 import { importInsertItemSchema, importUpdateItemSchema } from '../src/schemas/user.js';
 

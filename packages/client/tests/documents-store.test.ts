@@ -753,7 +753,7 @@ beforeEach(async () => {
   // one another case signed in would fail whichever case refreshes after it.
   useAuthStore.setState({
     accessToken: 'access-token',
-    user: null,
+    user: { userId: 'user-1', email: 'owner@example.com' },
     vaultKey,
     mek,
     vaultKeyVersion: 0,

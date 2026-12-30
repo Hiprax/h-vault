@@ -16,11 +16,9 @@ import type { IUserProfile, ItemType, PurgeUnreadableInput } from '@hvault/share
 import { useAuthStore } from '../../stores/authStore';
 import { getProfileApi } from '../api/userApi';
 import { readDocumentsConfigFresh } from '../api/configApi';
-import {
-  holdsAccountVaultKey,
-  liveWrapperOf,
-  type WrappedVaultKey,
-} from '../crypto/accountVaultKey';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor';
+import { isVaultKeyRefusal } from '../auth/unlockFailures';
+import { liveWrapperOf, type WrappedVaultKey } from '../crypto/accountVaultKey';
 import { zeroDek } from '../crypto/documentCryptoService';
 import {
   classifyFolder,
@@ -87,6 +85,9 @@ export async function scanUnreadableEntries(
   mek: CryptoKey,
   onProfile: (profile: IUserProfile) => void,
 ): Promise<UnreadableScanOutcome> {
+  // Whose memory of keys to ask: this session's account, not the one the answer names.
+  const email = useAuthStore.getState().user?.email ?? '';
+  const floor = await loadVaultKeyFloor();
   const body = (await getProfileApi()).data;
   if (!body.success) throw new Error('Failed to read the account');
   const profile = body.data;
@@ -95,8 +96,9 @@ export async function scanUnreadableEntries(
 
   let current: boolean;
   try {
-    current = await holdsAccountVaultKey(vaultKey, wrapper, mek);
-  } catch {
+    current = await floor.holdsCurrentVaultKey(vaultKey, wrapper, mek, email);
+  } catch (error) {
+    if (isVaultKeyRefusal(error)) throw error;
     // The master key this session holds no longer opens the account's wrapper.
     current = false;
   }

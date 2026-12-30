@@ -14,6 +14,7 @@ export async function loadSettingsLazyModules(): Promise<void> {
     import('../src/components/settings/SettingsHelp'),
     import('../src/components/settings/ImportLimitSummary'),
     import('../src/components/ui/InfoTipPanel'),
+    import('../src/services/crypto/vaultKeyFloor'),
     import('../src/services/export/nativeExport'),
     import('../src/services/import/customFieldsLimit'),
   ]);

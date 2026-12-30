@@ -12,7 +12,6 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 import { encryptedStorage } from './encryptedStorage.js';
 import {
   liveWrapperOf,
-  openVaultKey,
   registeredWrapperFields,
   wrapVaultKey,
   type WrappedVaultKey,
@@ -44,7 +43,11 @@ import { is2faSessionDead } from '../services/auth/sessionFailure.js';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
+  VaultKeyCheckError,
+  isVaultKeyRefusal,
 } from '../services/auth/unlockFailures.js';
+import { loadVaultKeyFloor } from '../lib/lazyVaultKeyFloor.js';
+import { isSessionOwnershipError } from '../lib/sessionOwnership.js';
 import { getDeviceFingerprint } from '../utils/deviceFingerprint.js';
 
 /**
@@ -195,17 +198,22 @@ interface AuthState {
 
 /**
  * After a successful login / 2FA response, decrypt the vault key and return
- * the pieces needed to update the store.
+ * the pieces needed to update the store. Refuses one older than this device has accepted
+ * for the account; `floor` is loaded before the request, which this is the answer to.
  */
 async function processLoginResponse(
+  floor: Awaited<ReturnType<typeof loadVaultKeyFloor>>,
   loginData: SuccessfulLoginResponse,
   mek: CryptoKey,
+  email: string,
+  step: 'signIn' | 'secondFactor',
 ): Promise<{
   vaultKey: CryptoKey;
   encryptedVaultKeyData: WrappedVaultKey;
 }> {
   const encryptedVaultKeyData = liveWrapperOf(loginData);
-  return { vaultKey: await openVaultKey(encryptedVaultKeyData, mek), encryptedVaultKeyData };
+  const vaultKey = await floor.openAtSignIn(encryptedVaultKeyData, mek, email, step);
+  return { vaultKey, encryptedVaultKeyData };
 }
 
 /**
@@ -535,6 +543,7 @@ export const useAuthStore = create<AuthState>()(
 
         let masterEncryptionKey: CryptoKey | null = null;
         try {
+          const floor = await loadVaultKeyFloor();
           const derived = await cryptoService.deriveKeys(masterPassword, email);
           masterEncryptionKey = derived.masterEncryptionKey;
           const authHash = cryptoService.getAuthHash(derived.authKey);
@@ -602,8 +611,11 @@ export const useAuthStore = create<AuthState>()(
           }
 
           const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(
+            floor,
             loginData,
             masterEncryptionKey,
+            email,
+            'signIn',
           );
 
           const userId = parseAccessTokenUserId(loginData.accessToken);
@@ -674,6 +686,9 @@ export const useAuthStore = create<AuthState>()(
             throw new Error('Master encryption key is not available');
           }
 
+          // Before the request, which spends the code.
+          const floor = await loadVaultKeyFloor();
+          const email = user?.email ?? '';
           const fingerprint = await getDeviceFingerprint();
           const response = await login2faApi({
             tempToken,
@@ -690,10 +705,15 @@ export const useAuthStore = create<AuthState>()(
           }
           const loginData = tfaResult.data;
 
-          const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(loginData, mek);
+          const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(
+            floor,
+            loginData,
+            mek,
+            email,
+            'secondFactor',
+          );
 
           const userId = parseAccessTokenUserId(loginData.accessToken);
-          const email = user?.email ?? '';
 
           // The new session begins here; see login().
           advanceSessionEpoch();
@@ -737,7 +757,8 @@ export const useAuthStore = create<AuthState>()(
           // Decide whether the same temp token can be retried:
           //   Retryable     → a wrong-but-correctable 2FA code or a transient
           //     network error (an Axios failure {@link is2faSessionDead} does
-          //     not speak for). Keep the MEK and the abandon-cleanup timer so
+          //     not speak for), or a check that did not load, before anything was
+          //     sent. Keep the MEK and the abandon-cleanup timer so
           //     the user can resubmit and the 5-minute reaper still fires if
           //     they walk away.
           //   Non-retryable → the temp token / session is dead (expired,
@@ -754,7 +775,9 @@ export const useAuthStore = create<AuthState>()(
           // always `undefined`, every Axios failure read as retryable, and this
           // teardown was dead: a dead 2FA session left the master-password-derived
           // MEK resident for the full five minutes.
-          const retryable = isAxiosError(error) && !is2faSessionDead(error);
+          const retryable =
+            error instanceof VaultKeyCheckError ||
+            (isAxiosError(error) && !is2faSessionDead(error));
           if (!retryable) {
             const { mek: currentMek, _2faTimeoutId: tid } = get();
             if (tid) clearTimeout(tid);
@@ -789,6 +812,9 @@ export const useAuthStore = create<AuthState>()(
       // session re-wraps a new key under the SAME master key and signs nothing out,
       // so the cached copy still opens — onto the superseded key, which opens none
       // of the rows the rotation rewrote, on every unlock and every reload.
+      //
+      // Either way a key older than this device has accepted is refused
+      // (`services/crypto/vaultKeyFloor.ts`).
       // -------------------------------------------------------------------
       unlock: async (
         masterPassword: string,
@@ -800,10 +826,8 @@ export const useAuthStore = create<AuthState>()(
         if (!user?.email) {
           throw new Error('Cannot unlock: user email is not available');
         }
-        const encryptedVaultKeyData = liveVaultKey
-          ? liveWrapperOf(liveVaultKey)
-          : cachedVaultKeyData;
-        if (!encryptedVaultKeyData) {
+        const source = liveVaultKey ?? cachedVaultKeyData;
+        if (!source) {
           throw new Error('Cannot unlock: encrypted vault key data is not available');
         }
 
@@ -817,13 +841,25 @@ export const useAuthStore = create<AuthState>()(
         }
 
         let vaultKey: CryptoKey;
+        // The answer the key came from, which is a later one when the first was too old.
+        let live: VerifyUnlockResult | undefined;
         try {
-          vaultKey = await openVaultKey(encryptedVaultKeyData, masterEncryptionKey);
+          const floor = await loadVaultKeyFloor();
+          if ('encryptedVaultKey' in source) {
+            ({ vaultKey, live } = await floor.openAtUnlock(
+              source,
+              masterEncryptionKey,
+              user.email,
+            ));
+          } else {
+            vaultKey = await floor.openKeptVaultKey(source, masterEncryptionKey, user.email);
+          }
         } catch (error) {
           await cryptoService.clearCryptoKey(masterEncryptionKey);
           // A live wrapper that will not open is not a wrong password (the server
           // has just accepted it), and it is never retried with the cached copy.
-          if (liveVaultKey) throw new StoredVaultKeyUnreadableError();
+          const unreadable = !isVaultKeyRefusal(error) && !isSessionOwnershipError(error);
+          if (liveVaultKey && unreadable) throw new StoredVaultKeyUnreadableError();
           throw error;
         }
 
@@ -852,8 +888,8 @@ export const useAuthStore = create<AuthState>()(
           lockReason: null,
           // The live wrapper and its generation, from the SAME answer, so the
           // number still names the blob the key came from.
-          ...(liveVaultKey
-            ? { encryptedVaultKeyData, vaultKeyVersion: liveVaultKey.vaultKeyVersion }
+          ...(live
+            ? { encryptedVaultKeyData: liveWrapperOf(live), vaultKeyVersion: live.vaultKeyVersion }
             : {}),
         });
 
@@ -863,7 +899,7 @@ export const useAuthStore = create<AuthState>()(
         // Nor does an interrupted-rotation notice raised before: the account may
         // have finished it elsewhere, and the next failing read raises it again
         // if it still applies.
-        if (liveVaultKey) {
+        if (live) {
           useUIStore.getState().setStaleVaultKeyVersion(null);
           useUIStore.getState().setInterruptedRotationNotice(false);
           useUIStore.getState().setUnreadableEntriesNotice(false);

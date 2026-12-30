@@ -143,6 +143,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
+import { settleBusyPage } from './support/settlePage';
 import { accessTokenFor } from './support/accessTokens.js';
 import { loadBeforeTests } from './support/loadBeforeTests';
 
@@ -1128,6 +1129,8 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     await waitFor(() => {
       expect(mockApiGet).toHaveBeenCalledWith('/backup/download', { responseType: 'text' });
     });
+    // To its end, or its toast lands in the next test.
+    await settleBusyPage();
 
     anchorClick.mockRestore();
     URL.createObjectURL = origCreate;
@@ -1290,7 +1293,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     const downloads = (): number =>
       mockApiGet.mock.calls.filter(([url]) => url === '/backup/download').length;
 
-    async function download(): Promise<void> {
+    async function startDownload(): Promise<void> {
       await openDownloadPrompt();
       fireEvent.change(screen.getByPlaceholderText('Backup password'), {
         target: { value: 'BackupPass!' },
@@ -1298,6 +1301,12 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: /^Download$/ }));
       });
+    }
+
+    /** Downloads, and waits for the end of it, which the toast is not. */
+    async function download(): Promise<void> {
+      await startDownload();
+      await settleBusyPage();
     }
 
     /** Refused: no file, no signature, no success, and exactly this said. */
@@ -1440,12 +1449,13 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
         release();
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      await settleBusyPage();
     }
 
     it('asks for no backup once another account signed in while the password was checked', async () => {
       const unwrap = held<ArrayBuffer>();
       vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => unwrap.resolve(ACCOUNT_BWK));
 
@@ -1458,7 +1468,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a wrong password to the account that signed in meanwhile', async () => {
       const unwrap = held<ArrayBuffer>();
       vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => unwrap.reject(new Error('GCM tag mismatch')));
 
@@ -1471,7 +1481,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       mockGetProfileApi
         .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
         .mockReturnValueOnce(read.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => read.resolve(profileWith({ isConfigured: false })));
 
@@ -1482,7 +1492,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a failure to the account that signed in meanwhile', async () => {
       const answer = held<unknown>();
       serve(() => answer.promise);
-      await download();
+      await startDownload();
       expect(downloads()).toBe(1);
       await switchAccount();
       await settleTurn(() => answer.reject(new Error('network')));
@@ -1494,7 +1504,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a file it refused to the account that signed in meanwhile', async () => {
       const answer = held<unknown>();
       serve(() => answer.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() =>
         answer.resolve({
@@ -1510,8 +1520,8 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('saves nothing, and says nothing, when the vault locked while the file was being signed', async () => {
       const signature = held<string>();
       vi.mocked(cryptoService.computeBackupHmac).mockReturnValueOnce(signature.promise);
-      await download();
-      expect(cryptoService.computeBackupHmac).toHaveBeenCalledTimes(1);
+      await startDownload();
+      await waitFor(() => expect(cryptoService.computeBackupHmac).toHaveBeenCalledTimes(1));
       await act(async () => {
         await useAuthStore.getState().lock();
       });
@@ -2381,6 +2391,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
         release();
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      await settleBusyPage();
     }
 
     it('sends nothing when another account signed in while the rows were being re-encrypted', async () => {

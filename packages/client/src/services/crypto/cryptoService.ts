@@ -18,6 +18,7 @@
  */
 
 import { KDF_ITERATIONS } from '@hvault/shared';
+import { saltEmail } from '../../lib/kdfSalt.js';
 
 /*
  * The PBKDF2 work factor for every password-based derivation here (the master
@@ -75,7 +76,7 @@ export class CryptoService {
   ): Promise<{ masterEncryptionKey: CryptoKey; authKey: ArrayBuffer }> {
     const encoder = new TextEncoder();
     const passwordBytes = encoder.encode(masterPassword);
-    const salt = encoder.encode(email.trim().toLowerCase());
+    const salt = encoder.encode(saltEmail(email));
 
     // Import password as PBKDF2 base key
     const baseKey = await this.subtle.importKey('raw', passwordBytes, 'PBKDF2', false, [

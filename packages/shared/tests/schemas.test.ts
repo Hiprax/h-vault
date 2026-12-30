@@ -18,7 +18,6 @@ import {
   listVaultItemsSchema,
   bulkDeleteSchema,
   bulkMoveSchema,
-  bulkReEncryptSchema,
   listTrashSchema,
   loginDataSchema,
   secretDataSchema,
@@ -29,6 +28,7 @@ import {
   vaultItemResponseSchema,
   folderResponseSchema,
 } from '../src/schemas/vault.js';
+import { bulkReEncryptSchema } from '../src/schemas/vaultBulk.js';
 import {
   createFolderSchema,
   updateFolderSchema,

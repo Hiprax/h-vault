@@ -13,6 +13,10 @@ import { describe, expect, it } from 'vitest';
  * `accountVaultKey.ts` is where the binding is honoured, so nothing else may reach
  * past it. The backup's own copy of the key (`...WithBWK`) is another wrapper, under
  * another key, and is not bound.
+ *
+ * Opening it is not enough either: a server can present an earlier wrapper that opens as
+ * well as the newest. The floor module is where that is judged, so a caller that opens the
+ * account's wrapper without it would use an older key and say nothing.
  */
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
@@ -38,6 +42,27 @@ describe('the account vault key', () => {
       'services/crypto/accountVaultKey.ts',
       'services/crypto/cryptoService.ts',
     ]);
+  });
+
+  it('is opened and compared only where an older one is refused', () => {
+    expect(filesCalling(/\b(?:openVaultKey|holdsAccountVaultKey)\b/)).toEqual([
+      'services/crypto/accountVaultKey.ts',
+      'services/crypto/vaultKeyFloor.ts',
+    ]);
+    // The page opens the wrapper inside a backup FILE with it, which is as old as the file.
+    expect(filesCalling(/\bopenRawVaultKey\b/)).toEqual([
+      'pages/BackupSettingsPage.tsx',
+      'services/crypto/accountVaultKey.ts',
+    ]);
+  });
+
+  it('reaches the check for an older one only through its lazy loader', () => {
+    // A static import would put the whole module into the first load.
+    expect(
+      filesCalling(
+        /from\s+'[^']*\/vaultKeyFloor(?:\.js)?'|import\('[^']*\/vaultKeyFloor(?:\.js)?'\)/,
+      ),
+    ).toEqual(['lib/lazyVaultKeyFloor.ts']);
   });
 
   it('has a scan that sees what it must catch', () => {

@@ -2248,7 +2248,7 @@ describe('sign-in, sign-out and refresh take turns', () => {
     await refresh.reached;
     if (taken) {
       // The next in line gets it the moment the renewal gives it back, and keeps it.
-      void locks.manager.request('any', {}, () => new Promise(() => {}));
+      void locks.manager.request('hv-token-refresh', {}, () => new Promise(() => {}));
     }
     await vi.advanceTimersByTimeAsync(3_500);
     refresh.answer(token(accessTokenFor(ALICE.userId, 2)));

@@ -358,7 +358,7 @@ const declaredUploadFields = {
  * by it at all.
  *
  * It lives in this module, beside `wrappedDekFields`, rather than in
- * `schemas/vault.ts` where `bulkReEncryptSchema` composes it: the three ciphertext
+ * `schemas/vaultBulk.ts` where `bulkReEncryptSchema` composes it: the three ciphertext
  * bounds are declared exactly once on the wire side, and a rotation entry that
  * restated them would be the second copy that drifts.
  */

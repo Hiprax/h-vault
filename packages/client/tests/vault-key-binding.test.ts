@@ -213,7 +213,7 @@ describe('a bound vault key opens', () => {
     // Not locked for a key that was "replaced".
     expect(useAuthStore.getState()).toMatchObject({ isLocked: false, lockReason: null });
     expect(useAuthStore.getState().vaultKey).toBe(vaultKey);
-    expect(await judgeHeldKey(vaultKey, 3, profile(), mek)).toBe('current');
+    expect(await judgeHeldKey(vaultKey, 3, profile(), mek, USER.email)).toBe('current');
   });
 
   it('when an upload finishes after a rotation made elsewhere', async () => {
@@ -277,7 +277,11 @@ it('a sign-in whose answer names a malformed binding opens nothing, and says so 
 describe('a backup file whose vault key is bound', () => {
   const signer = { encryptedBWK: 'k', bwkIv: 'i', bwkTag: 't', bwkSalt: 's' };
   const check = (wrapper: Record<string, unknown>) =>
-    checkFileKeys({ ...wrapper, backupEncryption: signer }, { mek, vaultKey }, signer);
+    checkFileKeys(
+      { ...wrapper, backupEncryption: signer },
+      { mek, vaultKey, email: USER.email },
+      signer,
+    );
 
   it('is signed when its key is the session’s', async () => {
     expect(await check(inAnAnswer(bound))).toBeNull();

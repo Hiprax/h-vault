@@ -46,6 +46,7 @@ import { cryptoService } from '../services/crypto/cryptoService';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
 import { judgeHeldKey } from '../lib/masterPasswordProof';
+import { isVaultKeyRefusal } from '../services/auth/unlockFailures';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
 import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
 import {
@@ -118,6 +119,7 @@ const KEY_FROM_BEFORE_RESET_MESSAGE =
 async function sealHeldKeyForBackup(
   bwk: ArrayBuffer,
   mek: CryptoKey,
+  email: string,
 ): Promise<{
   copy: { encrypted: string; iv: string; tag: string };
   vaultKeyVersion: number;
@@ -126,7 +128,7 @@ async function sealHeldKeyForBackup(
   if (!vaultKey) throw new Error('Vault is locked');
   const { data: account } = await getProfileApi();
   if (!account.success) throw new Error('The account could not be read');
-  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek)) === 'replaced') {
+  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek, email)) === 'replaced') {
     throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
   }
   return { copy: await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk), vaultKeyVersion };
@@ -250,6 +252,7 @@ async function restorableRows<Fields>(
 /** The session a restore or a download was started from: who it is for, and its keys. */
 interface OwnerSession {
   userId: string | undefined;
+  email: string | undefined;
   vaultKey: CryptoKey | null;
   mek: CryptoKey | null;
   vaultKeyVersion: number;
@@ -264,6 +267,7 @@ function captureOwnerSession(): OwnerSession {
   const { user, vaultKey, mek, vaultKeyVersion } = useAuthStore.getState();
   return {
     userId: user?.userId,
+    email: user?.email,
     vaultKey,
     mek,
     vaultKeyVersion,
@@ -589,7 +593,7 @@ export default function BackupSettingsPage() {
       // Encrypt BWK with BEK
       const encryptedBWK = await cryptoService.encryptBWK(bwk, bek);
 
-      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek);
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek, user.email);
 
       await api.post('/backup/setup', {
         authHash,
@@ -851,7 +855,7 @@ export default function BackupSettingsPage() {
       const status = isAxiosError(err) ? err.response?.status : undefined;
       notify({
         title: 'Failed to download backup',
-        ...(status !== undefined && status >= 400 && status < 500
+        ...(isVaultKeyRefusal(err) || (status !== undefined && status >= 400 && status < 500)
           ? { description: getApiErrorMessage(err) }
           : {}),
         type: 'error',
@@ -1447,7 +1451,7 @@ export default function BackupSettingsPage() {
       // Encrypt new BWK with new BEK
       const encryptedBWK = await cryptoService.encryptBWK(newBwk, newBek);
 
-      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek);
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek, user.email);
 
       await api.put('/backup/change-password', {
         password: authHash,

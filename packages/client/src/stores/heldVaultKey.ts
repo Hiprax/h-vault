@@ -47,7 +47,8 @@ import { isLiveTransfer, useDocumentsStore } from './documentsStore.js';
 import { useAuthStore } from './authStore.js';
 import { useUIStore } from './uiStore.js';
 import { getProfileApi } from '../services/api/userApi.js';
-import { holdsAccountVaultKey, liveWrapperOf } from '../services/crypto/accountVaultKey.js';
+import { liveWrapperOf } from '../services/crypto/accountVaultKey.js';
+import { loadVaultKeyFloor } from '../lib/lazyVaultKeyFloor.js';
 import { logger } from '../lib/logger.js';
 
 /** How long a reached answer about one held key is reused before it is asked again. */
@@ -111,11 +112,14 @@ function stillHolding(key: CryptoKey): boolean {
 }
 
 async function judge(failedKey: CryptoKey): Promise<Verdict> {
-  const { mek } = useAuthStore.getState();
-  if (ownRotations > 0 || !mek || !stillHolding(failedKey)) return { kind: 'unknown' };
+  const { mek, user } = useAuthStore.getState();
+  if (ownRotations > 0 || !mek || !user || !stillHolding(failedKey)) return { kind: 'unknown' };
 
+  let floor;
   let profile;
   try {
+    // Code that does not load says nothing about the key: it must not lock an open tab.
+    floor = await loadVaultKeyFloor();
     const body = (await getProfileApi()).data;
     if (!body.success) return { kind: 'unknown' };
     profile = body.data;
@@ -126,8 +130,10 @@ async function judge(failedKey: CryptoKey): Promise<Verdict> {
   const wrapper = liveWrapperOf(profile);
   let holds: boolean;
   try {
-    holds = await holdsAccountVaultKey(failedKey, wrapper, mek);
+    holds = await floor.holdsCurrentVaultKey(failedKey, wrapper, mek, user.email);
   } catch {
+    // The account presents an older key than this device has accepted, which the unlock
+    // screen explains and can answer. Or:
     // This session's master key no longer opens the account's key (the master
     // password changed elsewhere): nothing this session reads can be opened.
     holds = false;

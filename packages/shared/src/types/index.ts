@@ -24,14 +24,13 @@ import type {
   listTrashSchema,
   bulkDeleteSchema,
   bulkMoveSchema,
-  bulkReEncryptSchema,
-  purgeUnreadableSchema,
   loginDataSchema,
   secretDataSchema,
   noteDataSchema,
   cardDataSchema,
   identityDataSchema,
 } from '../schemas/vault.js';
+import type { bulkReEncryptSchema, purgeUnreadableSchema } from '../schemas/vaultBulk.js';
 import type {
   createFolderSchema,
   updateFolderSchema,
