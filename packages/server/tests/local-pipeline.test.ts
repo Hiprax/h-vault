@@ -26,6 +26,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1321,12 +1322,12 @@ describe('changelog extraction: the release body is the curated entry', () => {
  * The rule is not "zero scanned files is fatal": that shipped as a pre-commit
  * hook which refused every documentation-only and test-only commit, because
  * every file such a commit stages is one the scanner was deliberately told to
- * skip. The three causes of "zero scanned" have to be told apart, and the
+ * skip. The causes of "zero scanned" have to be told apart, and the
  * relaxation has to stay confined to the staged mode — over the whole tree,
  * "everything was excluded" is the over-broad-pattern failure the check exists
  * to catch.
  */
-describe('secret-scan denominator: zero scanned files has three causes, not one', () => {
+describe('secret-scan denominator: zero scanned files has several causes, not one', () => {
   it('fails a staged scan that enumerated nothing at all', () => {
     const verdict = evaluateDenominator({ staged: true, enumerated: 0, excluded: [], scanned: 0 });
 
@@ -1386,9 +1387,8 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
   });
 
   it('fails when files survived exclusion but none of them could be read', () => {
-    // `readContent` returns null on a `git show` failure or a file that vanished
-    // mid-scan, and the loop steps past it without counting it. Bytes were owed
-    // to this scan and it did not get them — in either mode.
+    // A file that vanished mid-scan is stepped past without being counted. Bytes
+    // were owed to this scan and it did not get them — in either mode.
     for (const staged of [true, false]) {
       const verdict = evaluateDenominator({
         staged,
@@ -1399,7 +1399,7 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
 
       expect(verdict.ok, `staged=${String(staged)}`).toBe(false);
       expect(verdict.reason).toBe('nothing-readable');
-      expect(verdict.message).toContain('2 file(s) survived the exclusion list');
+      expect(verdict.message).toContain('2 text file(s) survived the exclusion list');
       expect(verdict.message).not.toContain('nothing to scan');
     }
   });
@@ -1427,9 +1427,59 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
     expect(verdict.message).toBe('no secrets in 2 file(s)');
   });
 
+  it('passes a staged set that holds binaries only, without claiming a scan', () => {
+    // An icon on its own is an ordinary commit. The scanner names every file it did not
+    // read, so this message only has to say how many there were.
+    const verdict = evaluateDenominator({
+      staged: true,
+      enumerated: 3,
+      excluded: ['README.md'],
+      binary: ['public/a.png', 'public/b.png'],
+      scanned: 0,
+    });
+
+    expect(verdict).toEqual({
+      ok: true,
+      reason: 'no-text',
+      message:
+        'nothing to scan — of 3 staged file(s), 2 are binary and the others are on the exclusion list',
+    });
+  });
+
+  it('still fails a WHOLE-TREE scan that found no text at all', () => {
+    const verdict = evaluateDenominator({
+      staged: false,
+      enumerated: 2,
+      excluded: [],
+      binary: ['public/a.png', 'public/b.png'],
+      scanned: 0,
+    });
+
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reason).toBe('no-text');
+    expect(verdict.message).toContain('a scan of nothing finds nothing');
+    expect(verdict.message).not.toContain('nothing to scan');
+  });
+
+  it('does not let a binary stand in for a text file that could not be read', () => {
+    for (const staged of [true, false]) {
+      const verdict = evaluateDenominator({
+        staged,
+        enumerated: 2,
+        excluded: [],
+        binary: ['public/a.png'],
+        scanned: 0,
+      });
+
+      expect(verdict.ok, `staged=${String(staged)}`).toBe(false);
+      expect(verdict.reason).toBe('nothing-readable');
+      expect(verdict.message).toContain('1 text file(s)');
+    }
+  });
+
   it('refuses counts that cannot describe a real scan, rather than passing them', () => {
-    // The only caller derives all three from one deduped list partitioned by
-    // `isExcluded`, so none of these is reachable from it. They are refused
+    // The only caller derives every count from one deduped list that it partitions,
+    // so none of these is reachable from it. They are refused
     // anyway: this module is meant to be usable away from that caller, and the
     // wrong default for a security gate handed arithmetic it cannot explain is
     // to vouch for the scan. `staged: true` throughout, because that is the mode
@@ -1444,6 +1494,13 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
       { label: 'negative enumeration', enumerated: -1, excluded: [], scanned: 0 },
       { label: 'negative scan count', enumerated: 2, excluded: [], scanned: -1 },
       { label: 'scanned more than survived exclusion', enumerated: 2, excluded: ['a'], scanned: 2 },
+      {
+        label: 'a binary counted as scanned',
+        enumerated: 2,
+        excluded: [],
+        binary: ['a.png'],
+        scanned: 2,
+      },
       { label: 'fractional enumeration', enumerated: 1.5, excluded: [], scanned: 1 },
       { label: 'fractional scan count', enumerated: 3, excluded: [], scanned: 1.5 },
     ];
@@ -1473,6 +1530,13 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
   });
 });
 
+interface ScannerRun {
+  status: number;
+  output: string;
+  /** Every report file the run wrote, as text; empty when it wrote none. */
+  reports: Record<string, string>;
+}
+
 /**
  * A throwaway repository holding a copy of the scanner, so the program runs end
  * to end against a real git index that is not this checkout's.
@@ -1485,11 +1549,15 @@ describe('secret-scan denominator: zero scanned files has three causes, not one'
  * than the modules the scanner imports today, so a new import turns this into a
  * test of the scanner rather than a test of a module-resolution error.
  */
-
 function runScannerOn(
-  files: Record<string, string>,
-  options: { stage?: string[]; args?: string[] } = {},
-): { status: number; output: string } {
+  files: Record<string, string | Buffer>,
+  options: {
+    stage?: string[];
+    args?: string[];
+    /** Runs in the repository after the staging and before the scan. */
+    prepare?: (dir: string, git: (...args: string[]) => string) => void;
+  } = {},
+): ScannerRun {
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-secret-scan-'));
   try {
     mkdirSync(path.join(dir, 'scripts', 'ci'), { recursive: true });
@@ -1543,26 +1611,35 @@ function runScannerOn(
 
     const staged = options.stage ?? [];
     if (staged.length > 0) git('add', ...staged);
+    options.prepare?.(dir, git);
 
     const result = spawnSync(
       process.execPath,
       [path.join(dir, 'scripts', 'ci', 'secret-scan.mjs'), ...(options.args ?? ['--staged'])],
       { cwd: dir, env, encoding: 'utf-8' },
     );
-    return { status: result.status ?? -1, output: `${result.stdout}${result.stderr}` };
+    const reportDir = path.join(dir, '.testfortress', 'reports');
+    const written = existsSync(reportDir) ? readdirSync(reportDir) : [];
+    return {
+      status: result.status ?? -1,
+      output: `${result.stdout}${result.stderr}`,
+      reports: Object.fromEntries(
+        written.map((name) => [name, readFileSync(path.join(reportDir, name), 'utf-8')]),
+      ),
+    };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-describe('secret-scan --staged: the pre-commit hook, run against a real index', () => {
-  // Assembled rather than written out, so the scanner never has a reason to
-  // flag this file — the same trick `lib/selftest-defects.mjs` uses.
-  const AWS_KEY = ['AKIA', 'IOSFODNN7', 'EXAMPLE'].join('');
-  // Everything the tree-mode cases need out of the way: the copied scanner and
-  // the ignore file itself, leaving only the fixtures to enumerate.
-  const IGNORE_THE_HARNESS = 'scripts/\n.gitignore\n';
+// Assembled rather than written out, so the scanner never has a reason to
+// flag this file — the same trick `lib/selftest-defects.mjs` uses.
+const AWS_KEY = ['AKIA', 'IOSFODNN7', 'EXAMPLE'].join('');
+// Everything the tree-mode cases need out of the way: the copied scanner and
+// the ignore file itself, leaving only the fixtures to enumerate.
+const IGNORE_THE_HARNESS = 'scripts/\n.gitignore\n';
 
+describe('secret-scan --staged: the pre-commit hook, run against a real index', () => {
   it('passes a commit that stages nothing but excluded files', () => {
     const result = runScannerOn({ 'SECURITY.md': '# Security\n' }, { stage: ['SECURITY.md'] });
 
@@ -1640,6 +1717,511 @@ describe('secret-scan --staged: the pre-commit hook, run against a real index', 
     expect(result.status).toBe(0);
     expect(result.output).toContain('no secrets in 1 file(s)');
     expect(result.output).not.toContain('nothing to scan');
+  });
+});
+
+/** Commits what is staged; the identity is the fixture's own. */
+function commitFixture(git: (...args: string[]) => string): void {
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'x');
+}
+
+/** Leaves the staged files in the history only: committed, then deleted. */
+function keepInHistoryOnly(...files: string[]) {
+  return (_dir: string, git: (...args: string[]) => string): void => {
+    commitFixture(git);
+    git('rm', '-q', ...files);
+  };
+}
+
+/** The three ways a file reaches the scanner, with the report each leaves (the hook none). */
+const SCAN_MODES = [
+  { mode: 'the staged set', args: ['--staged'], report: null, historyOnly: false },
+  { mode: 'the whole tree', args: ['--report'], report: 'secrets.json', historyOnly: false },
+  {
+    mode: 'the git history',
+    args: ['--all', '--history', '--report'],
+    report: 'secrets-full.json',
+    historyOnly: true,
+  },
+] as const;
+
+type ScanMode = (typeof SCAN_MODES)[number];
+
+/** One file scanned in `mode`, beside a clean text file that is in the tree in every mode. */
+function scanOne(mode: ScanMode, file: string, contents: string | Buffer): ScannerRun {
+  return runScannerOn(
+    { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n', [file]: contents },
+    {
+      stage: ['src/clean.ts', file],
+      args: [...mode.args],
+      ...(mode.historyOnly ? { prepare: keepInHistoryOnly(file) } : {}),
+    },
+  );
+}
+
+describe.each(SCAN_MODES)('secret-scan over $mode', (mode) => {
+  const where = mode.historyOnly ? 'history' : 'working-tree';
+  /** The findings as the report holds them, or null where the mode writes no report. */
+  const findingsOf = (run: ScannerRun): unknown => {
+    expect(Object.keys(run.reports)).toEqual(mode.report === null ? [] : [mode.report]);
+    if (mode.report === null) return null;
+    return (JSON.parse(run.reports[mode.report]!) as { findings: unknown }).findings;
+  };
+  const findingAt = (file: string, line: number) => ({
+    file,
+    line,
+    rule: 'aws-access-key',
+    where,
+    ...(mode.historyOnly
+      ? {
+          object: expect.stringMatching(/^[0-9a-f]{40,64}$/) as string,
+          commits: [expect.stringMatching(/^[0-9a-f]{7,40} \d{4}-\d{2}-\d{2}$/) as string],
+        }
+      : {}),
+  });
+
+  it('says where a secret is and never what the line holds', () => {
+    // The key sits at the start of the line, where a shortened quotation would show it.
+    const run = scanOne(mode, 'src/keys.ts', `export {};\n${AWS_KEY}; // zebra-quokka\n`);
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/keys.ts:2');
+    expect(run.output).toContain('[aws-access-key]');
+    const findings = findingsOf(run);
+    // Exactly these fields: anything else would be a new place for the text to be.
+    if (findings !== null) expect(findings).toEqual([findingAt('src/keys.ts', 2)]);
+    for (const text of [run.output, ...Object.values(run.reports)]) {
+      expect(text).not.toContain(AWS_KEY);
+      expect(text).not.toContain(AWS_KEY.slice(0, 8));
+      expect(text).not.toContain('zebra-quokka');
+    }
+  });
+
+  it('reads a text file over 1 MiB to its last line', () => {
+    const filler = 'nothing to see on this line\n'.repeat(41_000);
+    expect(Buffer.byteLength(filler)).toBeGreaterThan(1.09 * 1024 * 1024);
+    const run = scanOne(mode, 'data/large.txt', `${filler}${AWS_KEY}\n`);
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('data/large.txt:41001');
+    const findings = findingsOf(run);
+    if (findings !== null) expect(findings).toEqual([findingAt('data/large.txt', 41_001)]);
+    expect(run.output).not.toContain('not scanned');
+  });
+
+  it('names a binary file it skipped, and does not count it as scanned', () => {
+    // A NUL in the head is what makes a file binary; the key after it is not looked for,
+    // which is why the reader is told.
+    const image = Buffer.from(`\u0000PNG\n${AWS_KEY}\n`);
+    const run = scanOne(mode, 'public/icon.png', image);
+
+    expect(run.status).toBe(0);
+    expect(run.output).toMatch(
+      /^\S secret-scan: 1 binary file\(s\) not scanned:\n {4}public\/icon\.png( \(history [0-9a-f]{40,64}\))?\n/,
+    );
+    expect(run.output).toContain('no secrets in 1 file(s)');
+    if (mode.report === null) return;
+    const report = JSON.parse(run.reports[mode.report]!) as Record<string, unknown>;
+    expect(report).toMatchObject({
+      findings: [],
+      filesScanned: 1,
+      bytesScanned: 'export {};\n'.length,
+      binariesSkipped: [
+        mode.historyOnly
+          ? { file: 'public/icon.png', where, object: findingAt('', 0).object }
+          : { file: 'public/icon.png', where },
+      ],
+      // The clean file is a blob of the history too; the icon is not one that was read.
+      ...(mode.historyOnly ? { blobsScanned: 1 } : {}),
+    });
+  });
+
+  it('reads a file whose name git would quote', () => {
+    const run = scanOne(mode, 'src/clé secrète.ts', `${AWS_KEY}\n`);
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/clé secrète.ts:1');
+  });
+});
+
+describe('secret-scan: a file it could not read, or did not', () => {
+  const ICON = Buffer.from('\u0000PNG');
+
+  it('names every skipped binary, however many, also beside a finding', () => {
+    const icons = Array.from({ length: 8 }, (_, index) => `public/icon-${String(index)}.png`);
+    const run = runScannerOn(
+      { 'src/keys.ts': `${AWS_KEY}\n`, ...Object.fromEntries(icons.map((name) => [name, ICON])) },
+      { stage: ['src/keys.ts', ...icons] },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('8 binary file(s) not scanned');
+    for (const icon of icons) expect(run.output).toContain(icon);
+  });
+
+  it('passes a commit that stages nothing but a binary', () => {
+    const run = runScannerOn({ 'public/icon.png': ICON }, { stage: ['public/icon.png'] });
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('public/icon.png');
+    expect(run.output).toContain('nothing to scan');
+    expect(run.output).not.toMatch(/no secrets in/);
+  });
+
+  it('fails a WHOLE-TREE scan that found binaries only', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'public/icon.png': ICON },
+      { args: [] },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('a scan of nothing finds nothing');
+    expect(run.output).toContain('    public/icon.png\n');
+  });
+
+  it('fails when one staged file cannot be read, and names it, although others were', () => {
+    const run = runScannerOn(
+      { 'src/clean.ts': 'export {};\n', 'src/lost.ts': `${AWS_KEY}\n` },
+      {
+        stage: ['src/clean.ts', 'src/lost.ts'],
+        prepare: (dir, git) => {
+          const oid = git('rev-parse', ':src/lost.ts');
+          rmSync(path.join(dir, '.git', 'objects', oid.slice(0, 2), oid.slice(2)), { force: true });
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('1 file(s) could not be read');
+    expect(run.output).toContain('src/lost.ts');
+    expect(run.output).not.toContain('src/clean.ts');
+    expect(run.output).not.toMatch(/no secrets in/);
+  });
+
+  it('fails when a file of the tree cannot be read, but not when it is deleted', () => {
+    const files = {
+      '.gitignore': IGNORE_THE_HARNESS,
+      'icon.png': ICON,
+      'src/clean.ts': 'export {};\n',
+      'src/lost.ts': 'export {};\n',
+    };
+    const stage = ['src/clean.ts', 'src/lost.ts'];
+
+    // A directory where git has a file: it is there, and it cannot be read as one.
+    const unreadable = runScannerOn(files, {
+      stage,
+      args: [],
+      prepare: (dir) => {
+        rmSync(path.join(dir, 'src/lost.ts'));
+        mkdirSync(path.join(dir, 'src/lost.ts'));
+      },
+    });
+    expect(unreadable.status).toBe(1);
+    expect(unreadable.output).toContain('1 file(s) could not be read');
+    expect(unreadable.output).toContain('src/lost.ts');
+    expect(unreadable.output).toContain('    icon.png\n');
+
+    const deleted = runScannerOn(files, {
+      stage,
+      args: [],
+      prepare: (dir) => rmSync(path.join(dir, 'src/lost.ts')),
+    });
+    expect(deleted.status).toBe(0);
+    expect(deleted.output).toContain('no secrets in 1 file(s)');
+  });
+
+  it('reads a staged file that was renamed as well as changed', () => {
+    const lines = Array.from({ length: 40 }, (_, index) => `line ${String(index)}\n`).join('');
+    const run = runScannerOn(
+      { 'src/old.ts': lines, 'src/clean.ts': 'export {};\n' },
+      {
+        stage: ['src/old.ts'],
+        prepare: (dir, git) => {
+          commitFixture(git);
+          git('mv', 'src/old.ts', 'src/new.ts');
+          writeFileSync(path.join(dir, 'src/new.ts'), `${lines}${AWS_KEY}\n`);
+          git('add', 'src/new.ts', 'src/clean.ts');
+          // What git itself calls this change, and what used to keep it out of the scan.
+          expect(git('diff', '--cached', '--name-status', 'HEAD')).toMatch(/^R\d+\t/m);
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/new.ts:41');
+  });
+
+  it('reads a staged file that takes the place of a symbolic link', () => {
+    const run = runScannerOn(
+      { 'src/clean.ts': 'export {};\n' },
+      {
+        prepare: (dir, git) => {
+          const target = path.join(dir, 'src/keys.ts');
+          symlinkSync('clean.ts', target);
+          git('add', 'src');
+          commitFixture(git);
+          rmSync(target);
+          writeFileSync(target, `${AWS_KEY}\n`);
+          git('add', 'src');
+          expect(git('diff', '--cached', '--name-status', 'HEAD')).toBe('T\tsrc/keys.ts');
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/keys.ts:1');
+  });
+
+  it('reads a link of the tree as git stores it, and never what it points to', () => {
+    // Followed, a link to a directory could not be read, and one to an ignored file would
+    // report what that file holds.
+    const scan = (target: string) =>
+      runScannerOn(
+        { '.gitignore': `${IGNORE_THE_HARNESS}local.txt\n`, 'src/clean.ts': 'export {};\n' },
+        {
+          args: [],
+          prepare: (dir) => {
+            writeFileSync(path.join(dir, 'local.txt'), `${AWS_KEY}\n`);
+            symlinkSync(target, path.join(dir, 'link'));
+          },
+        },
+      );
+
+    for (const target of ['src', 'local.txt', 'nowhere']) {
+      const run = scan(target);
+      expect(run.output, target).toContain('no secrets in 2 file(s)');
+      expect(run.status, target).toBe(0);
+    }
+    const run = scan(AWS_KEY);
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('link:1');
+  });
+
+  it('reads a blob of the history that git lists under an excluded path only', () => {
+    // git names a blob once, by the newest path it had: here one the scanner skips.
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n', 'src/keys.ts': AWS_KEY },
+      {
+        stage: ['src'],
+        args: ['--all', '--history'],
+        prepare: (dir, git) => {
+          commitFixture(git);
+          mkdirSync(path.join(dir, 'tests'));
+          git('mv', 'src/keys.ts', 'tests/keys.ts');
+          commitFixture(git);
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toMatch(/src\/keys\.ts:1 .*\(history [0-9a-f]{40,64}\)/);
+  });
+
+  it('reads what only a merge brought in, however git is set to show merges', () => {
+    // It comes from neither parent, and its newest path is one the scanner skips.
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n' },
+      {
+        stage: ['src'],
+        args: ['--all', '--history'],
+        prepare: (dir, git) => {
+          commitFixture(git);
+          git('checkout', '-q', '-b', 'side');
+          writeFileSync(path.join(dir, 'src/side.ts'), 'side\n');
+          git('add', 'src');
+          commitFixture(git);
+          git('checkout', '-q', '-');
+          git('merge', '-q', '--no-ff', '--no-commit', 'side');
+          writeFileSync(path.join(dir, 'src/keys.ts'), AWS_KEY);
+          git('add', 'src');
+          commitFixture(git);
+          expect(git('rev-list', '--count', '--merges', 'HEAD')).toBe('1');
+          mkdirSync(path.join(dir, 'tests'));
+          git('mv', 'src/keys.ts', 'tests/keys.ts');
+          commitFixture(git);
+          git('config', 'log.diffMerges', 'combined');
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toMatch(/src\/keys\.ts:1 .*\(history /);
+  });
+
+  it('reads the history of a file whose name looks like a change record of git', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, ':0 1 2 3 A': AWS_KEY, 'src/clean.ts': 'export {};\n' },
+      {
+        stage: ['src', './:0 1 2 3 A'],
+        args: ['--all', '--history'],
+        prepare: (_dir, git) => {
+          commitFixture(git);
+          git('rm', '-q', './:0 1 2 3 A');
+          commitFixture(git);
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toMatch(/:0 1 2 3 A:1 .*\(history /);
+  });
+
+  it('reads a blob that only a tag points to', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n', 'local.txt': AWS_KEY },
+      {
+        stage: ['src'],
+        args: ['--all', '--history'],
+        prepare: (dir, git) => {
+          commitFixture(git);
+          git('tag', 'loose', git('hash-object', '-w', 'local.txt'));
+          rmSync(path.join(dir, 'local.txt'));
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toMatch(/\(no path\):1 .*\(history /);
+  });
+
+  it('fails when a blob of the history cannot be read, and still names the binaries', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n', 'src/lost.ts': AWS_KEY },
+      {
+        stage: ['src'],
+        args: ['--all', '--history'],
+        prepare: (dir, git) => {
+          const oid = git('rev-parse', ':src/lost.ts');
+          commitFixture(git);
+          git('rm', '-q', 'src/lost.ts');
+          writeFileSync(path.join(dir, 'icon.png'), ICON);
+          // Emptied, not deleted: git still counts it as there when it lists the history.
+          const object = path.join(dir, '.git', 'objects', oid.slice(0, 2), oid.slice(2));
+          rmSync(object, { force: true });
+          writeFileSync(object, '');
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('history was NOT scanned');
+    expect(run.output).toContain('    icon.png\n');
+    expect(run.output).not.toMatch(/no secrets in/);
+  });
+
+  it('does not take a file for deleted because its name is not UTF-8', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n' },
+      {
+        args: [],
+        prepare: (dir) => {
+          const name = Buffer.concat([Buffer.from(`${dir}/src/cl`), Buffer.from([0xe9])]);
+          writeFileSync(name, AWS_KEY);
+        },
+      },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('1 file(s) could not be read');
+    expect(run.output).not.toMatch(/no secrets in/);
+  });
+
+  it('takes a file for deleted when a file has the place of its directory', () => {
+    const run = runScannerOn(
+      { '.gitignore': IGNORE_THE_HARNESS, 'src/clean.ts': 'export {};\n', 'old/a.ts': 'a\n' },
+      {
+        stage: ['src', 'old'],
+        args: [],
+        prepare: (dir) => {
+          rmSync(path.join(dir, 'old'), { recursive: true });
+          writeFileSync(path.join(dir, 'old'), 'a\n');
+        },
+      },
+    );
+
+    expect(run.status).toBe(0);
+    expect(run.output).toContain('no secrets in 2 file(s)');
+  });
+
+  it('reads a staged file whose name looks like git’s own syntax', () => {
+    const run = runScannerOn({ '1:keys.ts': AWS_KEY }, { stage: ['./1:keys.ts'] });
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('1:keys.ts:1');
+  });
+
+  it('prints a file name on one line, whatever it holds', () => {
+    // Printed as it is, this one would add a line that reads like a verdict.
+    const name = 'src/a\n\u001b[2K no secrets in 9 file(s).ts';
+    const printed = 'src/a\\x0a\\x1b[2K no secrets in 9 file(s).ts';
+    const found = runScannerOn({ [name]: AWS_KEY }, { stage: ['src'] });
+    expect(found.status).toBe(1);
+    expect(found.output).toContain(`${printed}:1`);
+
+    const binary = runScannerOn({ [name]: ICON }, { stage: ['src'] });
+    expect(binary.status).toBe(0);
+    expect(binary.output).toContain(`    ${printed}\n`);
+
+    const excluded = runScannerOn({ [`tests/${name}`]: 'a\n' }, { stage: ['tests'] });
+    expect(excluded.status).toBe(0);
+    expect(excluded.output).toContain(`tests/${printed}`);
+
+    const lost = runScannerOn(
+      { [name]: AWS_KEY },
+      {
+        stage: ['src'],
+        prepare: (dir, git) => {
+          const oid = git('rev-parse', `:${name}`);
+          rmSync(path.join(dir, '.git', 'objects', oid.slice(0, 2), oid.slice(2)), { force: true });
+        },
+      },
+    );
+    expect(lost.status).toBe(1);
+    expect(lost.output).toContain(`    ${printed}: `);
+    for (const run of [found, binary, excluded, lost]) expect(run.output).not.toContain(name);
+  });
+
+  it('skips a line that carries the allow marker, and only that line', () => {
+    const allowed = `${AWS_KEY} // secret-scan:allow\n`;
+    const scan = (contents: string) =>
+      runScannerOn({ 'src/keys.ts': contents }, { stage: ['src/keys.ts'] });
+
+    expect(scan(allowed).status).toBe(0);
+    const run = scan(`${allowed}${AWS_KEY}\n`);
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/keys.ts:2');
+    expect(run.output).not.toContain('src/keys.ts:1');
+  });
+
+  it('is not satisfied by a placeholder when the same line goes on to hold a credential', () => {
+    // A bundle is one line, so what follows the first match is most of the file.
+    const credential = ['Zq8m', 'V2xT', '9kLw'].join('');
+    const bundle = (value: string) => `a={password:"placeholder-1"},b={password:"${value}"};\n`;
+    const scan = (value: string) =>
+      runScannerOn({ 'src/bundle.js': bundle(value) }, { stage: ['src/bundle.js'] });
+
+    const run = scan(credential);
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('src/bundle.js:1');
+    expect(run.output).toContain('[hardcoded-credential]');
+    expect(run.output).not.toContain(credential);
+    expect(scan('placeholder-2').status).toBe(0);
+  });
+
+  it('reads a staged file larger than the 64 MiB a captured command may print', () => {
+    const line = `${'x'.repeat(1023)}\n`;
+    const run = runScannerOn(
+      {
+        'data/huge.txt': Buffer.concat([
+          Buffer.alloc(65 * 1024 * 1024, line),
+          Buffer.from(AWS_KEY),
+        ]),
+      },
+      { stage: ['data/huge.txt'] },
+    );
+
+    expect(run.status).toBe(1);
+    expect(run.output).toContain('data/huge.txt:66561');
   });
 });
 

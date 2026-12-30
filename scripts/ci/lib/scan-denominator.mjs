@@ -14,7 +14,7 @@
  * returns nothing, and the gate reports "no secrets found" having read no bytes
  * at all. That is why zero scanned files fails, and that reasoning is intact.
  *
- * But zero scanned files has THREE causes and only two of them are that
+ * But zero scanned files has several causes, and not all of them are that
  * failure:
  *
  *   1. NOTHING WAS ENUMERATED. git returned no paths whatsoever — a broken
@@ -40,9 +40,15 @@
  *          (the escape hatches are catalogued in CONTRIBUTING.md, deliberately
  *          nowhere near a file that defines a gate).
  *
- *   3. FILES SURVIVED EXCLUSION BUT NONE COULD BE READ. `git show :path`
- *      failing, a file vanishing mid-scan. Fatal in every mode: bytes were owed
- *      to the scan and the scan did not get them.
+ *   3. WHAT SURVIVED EXCLUSION IS ALL BINARY. Mode-dependent for the reasons of
+ *      the second: a commit of one icon is ordinary and PASSES, and a whole tree
+ *      without one text file is a broken scan and is FATAL. A binary is never
+ *      counted as scanned, in any mode; the scanner names each one.
+ *
+ *   4. TEXT FILES SURVIVED EXCLUSION BUT NONE WAS READ, every one having vanished
+ *      mid-scan. Fatal in every mode: bytes were owed to the scan and the scan did
+ *      not get them. (A file that is there and cannot be read never gets this far:
+ *      the scanner names it and fails, whatever else it read.)
  *
  * The relaxation is therefore MODE-AWARE rather than global, deliberately.
  * Making it global would buy the same green pre-commit hook at the price of the
@@ -71,15 +77,16 @@ function nameThem(files) {
  * @param {boolean} input.staged      true in the pre-commit (`--staged`) mode
  * @param {number} input.enumerated   paths git returned, BEFORE exclusion
  * @param {string[]} input.excluded   the paths the exclusion list removed
- * @param {number} input.scanned      files actually read and scanned
- * @returns {{ ok: boolean, reason: 'incoherent' | 'empty-enumeration' | 'all-excluded' | 'nothing-readable' | 'scanned', message: string }}
+ * @param {string[]} [input.binary]   the paths skipped because they are binary
+ * @param {number} input.scanned      text files actually read and scanned
+ * @returns {{ ok: boolean, reason: 'incoherent' | 'empty-enumeration' | 'all-excluded' | 'no-text' | 'nothing-readable' | 'scanned', message: string }}
  */
-export function evaluateDenominator({ staged, enumerated, excluded, scanned }) {
-  const scannable = enumerated - excluded.length;
+export function evaluateDenominator({ staged, enumerated, excluded, binary = [], scanned }) {
+  const scannable = enumerated - excluded.length - binary.length;
 
   // Counts that cannot describe a real scan are FATAL rather than merely
-  // impossible. Today's only caller derives all three from one deduped list
-  // partitioned by `isExcluded`, so none of this is reachable from it — but this
+  // impossible. Today's only caller derives all of them from one deduped list
+  // that it partitions, so none of this is reachable from it — but this
   // module exists precisely so the rule can be pinned away from that caller, and
   // a gate that answers "ok" to arithmetic it cannot explain is the failure the
   // denominator exists to prevent. Answering `ok: false` costs a second caller
@@ -109,7 +116,8 @@ export function evaluateDenominator({ staged, enumerated, excluded, scanned }) {
       reason: 'incoherent',
       message:
         `refusing to judge incoherent counts (enumerated ${String(enumerated)}, excluded ` +
-        `${Array.isArray(excluded) ? String(excluded.length) : 'not an array'}, scanned ` +
+        `${Array.isArray(excluded) ? String(excluded.length) : 'not an array'}, binary ` +
+        `${Array.isArray(binary) ? String(binary.length) : 'not an array'}, scanned ` +
         `${String(scanned)}) — a denominator that cannot describe a real scan cannot vouch for one`,
     };
   }
@@ -129,7 +137,7 @@ export function evaluateDenominator({ staged, enumerated, excluded, scanned }) {
 
   // `=== 0`, not `<= 0`: a negative `scannable` was already refused above, so a
   // wider comparison here would only be a second, silent way to reach the pass.
-  if (scannable === 0) {
+  if (scannable === 0 && binary.length === 0) {
     if (!staged) {
       return {
         ok: false,
@@ -148,12 +156,31 @@ export function evaluateDenominator({ staged, enumerated, excluded, scanned }) {
     };
   }
 
+  if (scannable === 0) {
+    if (!staged) {
+      return {
+        ok: false,
+        reason: 'no-text',
+        message:
+          `none of the ${String(enumerated)} enumerated file(s) is text to scan (` +
+          `${String(binary.length)} binary, the others excluded), and a scan of nothing finds nothing`,
+      };
+    }
+    return {
+      ok: true,
+      reason: 'no-text',
+      message:
+        `nothing to scan — of ${String(enumerated)} staged file(s), ${String(binary.length)} are ` +
+        'binary and the others are on the exclusion list',
+    };
+  }
+
   if (scanned === 0) {
     return {
       ok: false,
       reason: 'nothing-readable',
       message:
-        `${String(scannable)} file(s) survived the exclusion list but none could be read — ` +
+        `${String(scannable)} text file(s) survived the exclusion list but none could be read — ` +
         'a scan of nothing finds nothing',
     };
   }

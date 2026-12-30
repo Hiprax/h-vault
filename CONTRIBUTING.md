@@ -335,7 +335,9 @@ because the obvious way past each of them is the wrong one.
 - **`secrets-full`** scans the working tree and **every blob in git history**. A finding in
   history is already compromised: it is in every clone and every fork, and no later commit
   takes it back. **Rotate the credential first.** Rewriting history is optional cleanup
-  afterwards, never the fix.
+  afterwards, never the fix. The scanner says where a match is and never prints or stores the
+  text of the line. Outside its exclusion list, text files are read whatever their size; binary
+  files are not, and each one is named.
 - **`gitleaks`** reads the same history with gitleaks' own rule set, several hundred
   provider-specific patterns, so a real finding is answered the same way: rotate first. A
   finding that is genuinely a test fixture is allowlisted in exactly one way: its
