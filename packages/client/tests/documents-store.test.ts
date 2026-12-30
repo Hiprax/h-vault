@@ -2132,7 +2132,8 @@ describe('documentsStore — a vault key rotated mid-upload', () => {
       { status: 409, data: { success: false, message: 'rotated', data: { vaultKeyVersion: 3 } } },
       'ok',
     ];
-    // The profile then hands back the NEW vault key, wrapped under the same MEK.
+    // The profile then hands back the NEW vault key, wrapped under the same MEK, and by
+    // then another rotation has landed: the version sent goes with the key it was read with.
     const rotatedRaw = cryptoService.generateVaultKey();
     const rotatedKey = await cryptoService.importVaultKey(rotatedRaw);
     const wrapped = await cryptoService.encryptVaultKey(rotatedKey, mek);
@@ -2140,6 +2141,7 @@ describe('documentsStore — a vault key rotated mid-upload', () => {
       encryptedVaultKey: wrapped.encrypted,
       vaultKeyIv: wrapped.iv,
       vaultKeyTag: wrapped.tag,
+      vaultKeyVersion: 4,
     };
 
     await useDocumentsStore.getState().startUpload({
@@ -2153,7 +2155,7 @@ describe('documentsStore — a vault key rotated mid-upload', () => {
     expect(partRequests()).toHaveLength(1);
     expect(completeBodies).toHaveLength(2);
     expect(completeBodies[0]?.vaultKeyVersion).toBe(0);
-    expect(completeBodies[1]?.vaultKeyVersion).toBe(3);
+    expect(completeBodies[1]?.vaultKeyVersion).toBe(4);
     // The retry carried a DIFFERENT wrapped key — the same DEK under the new vault
     // key — which is what makes the document readable afterwards.
     expect(completeBodies[1]?.encryptedDek).not.toBe(completeBodies[0]?.encryptedDek);
@@ -2199,6 +2201,7 @@ describe('documentsStore — a vault key rotated mid-upload', () => {
       encryptedVaultKey: wrapped.encrypted,
       vaultKeyIv: wrapped.iv,
       vaultKeyTag: wrapped.tag,
+      vaultKeyVersion: 1,
     };
 
     await useDocumentsStore.getState().startUpload({
@@ -2212,7 +2215,7 @@ describe('documentsStore — a vault key rotated mid-upload', () => {
     expect(completeBodies[0]?.vaultKeyVersion).toBe(0);
     expect(advertisedVaultKeyVersion).toBe(1);
     // …so the server could refuse, and the existing recovery ran: one retry,
-    // carrying the number the refusal handed back.
+    // carrying the number the account has beside the key it was wrapped under.
     expect(completeBodies).toHaveLength(2);
     expect(completeBodies[1]?.vaultKeyVersion).toBe(1);
     // One part for two completions — the recovery costs a request, not the file.
@@ -3317,6 +3320,7 @@ describe('documentsStore — a transfer that loses its connection', () => {
       encryptedVaultKey: wrapped.encrypted,
       vaultKeyIv: wrapped.iv,
       vaultKeyTag: wrapped.tag,
+      vaultKeyVersion: 4,
     };
 
     await settleWithBackoff(
@@ -3326,8 +3330,8 @@ describe('documentsStore — a transfer that loses its connection', () => {
     );
 
     expect(completeBodies).toHaveLength(3);
-    expect(completeBodies[1]?.vaultKeyVersion).toBe(3);
-    expect(completeBodies[2]?.vaultKeyVersion).toBe(3);
+    expect(completeBodies[1]?.vaultKeyVersion).toBe(4);
+    expect(completeBodies[2]?.vaultKeyVersion).toBe(4);
     // The re-sent body is wrapped under the rotated key, never back under the old one.
     const last = completeBodies[2] as Record<string, string>;
     await expect(

@@ -371,6 +371,8 @@ const defaultProfile = {
   email: 'test@example.com',
   emailVerified: true,
   twoFactorEnabled: false,
+  // The version this session holds: the account was not rotated anywhere else.
+  vaultKeyVersion: 2,
   settings: {
     autoLockTimeout: 15,
     clipboardClearTimeout: 30,
@@ -392,6 +394,8 @@ const COMMITTED_WRAPPER = {
   encryptedVaultKey: 'newEnc',
   vaultKeyIv: 'newIv',
   vaultKeyTag: 'newTag',
+  // The first generation above an account that has stored no binding.
+  vaultKeyBinding: { epochId: 'legacy', generation: 1 },
 };
 
 function setupDefaultProfileMock(overrides: Record<string, unknown> = {}) {
@@ -474,6 +478,8 @@ loadBeforeTests(
 describe('SettingsPage', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    // What this device remembers of the account numbers the keys it seals.
+    localStorage.clear();
     resetCryptoServiceStub();
     setupDefaultProfileMock();
     // Import resolves conflicts client-side against the WHOLE vault, so it loads
@@ -690,6 +696,7 @@ describe('SettingsPage', () => {
 
   it('calls changePasswordApi with the correctly-derived payload on successful password change', async () => {
     mockChangePasswordApi.mockResolvedValue({ data: { success: true } });
+    setupDefaultProfileMock({ vaultKeyVersion: 5 });
 
     // Make key derivation password/MEK-dependent (the shared mock otherwise
     // returns identical fixed values for every call, so current vs new authHash
@@ -745,13 +752,14 @@ describe('SettingsPage', () => {
       currentAuthHash: 'hash-old',
       newAuthHash: 'hash-new',
       newEncryptedVaultKey: 'enc-mek-new',
-      newVaultKeyIv: 'new-iv',
+      newVaultKeyBinding: { epochId: 'legacy', generation: 1, iv: 'new-iv' },
       newVaultKeyTag: 'new-tag',
       // And it MUST say which vault key that wrapper was built from. Without it
       // the server cannot tell a wrapper for the live key from one for a key a
       // rotation elsewhere has already replaced, and storing the latter destroys
-      // the only copy of the live one.
-      vaultKeyVersion: 2,
+      // the only copy of the live one. The account's number, from the same answer as the
+      // wrapper that was just checked, and not this session's (2).
+      vaultKeyVersion: 5,
     });
   });
 

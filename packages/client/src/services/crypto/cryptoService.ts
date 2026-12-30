@@ -206,10 +206,13 @@ export class CryptoService {
    *
    * Accepts a CryptoKey vault key — exports its raw bytes internally for
    * encryption, then zeroes the exported buffer.
+   *
+   * What `additionalData` names has to be given again to open it.
    */
   async encryptVaultKey(
     vaultKey: CryptoKey,
     mek: CryptoKey,
+    additionalData?: BufferSource,
   ): Promise<{ encrypted: string; iv: string; tag: string }> {
     let rawBytes: ArrayBuffer | undefined;
     try {
@@ -217,7 +220,12 @@ export class CryptoService {
       const iv = globalThis.crypto.getRandomValues(new Uint8Array(IV_BYTES));
 
       const ciphertextWithTag = await this.subtle.encrypt(
-        { name: 'AES-GCM', iv, tagLength: TAG_BYTES * 8 },
+        {
+          name: 'AES-GCM',
+          iv,
+          tagLength: TAG_BYTES * 8,
+          ...(additionalData ? { additionalData } : {}),
+        },
         mek,
         rawBytes,
       );
@@ -290,7 +298,10 @@ export class CryptoService {
    * Returns the new VK as a CryptoKey and the encrypted form for server storage.
    * The intermediate raw ArrayBuffer is zeroed immediately after import.
    */
-  async rotateVaultKey(mek: CryptoKey): Promise<{
+  async rotateVaultKey(
+    mek: CryptoKey,
+    additionalData?: BufferSource,
+  ): Promise<{
     newVaultKey: CryptoKey;
     encrypted: string;
     iv: string;
@@ -299,7 +310,7 @@ export class CryptoService {
     const rawVaultKey = this.generateVaultKey();
     const newVaultKey = await this.importVaultKey(rawVaultKey);
     this.clearKey(rawVaultKey);
-    const enc = await this.encryptVaultKey(newVaultKey, mek);
+    const enc = await this.encryptVaultKey(newVaultKey, mek, additionalData);
     return {
       newVaultKey,
       encrypted: enc.encrypted,

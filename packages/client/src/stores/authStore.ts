@@ -13,6 +13,7 @@ import { encryptedStorage } from './encryptedStorage.js';
 import {
   liveWrapperOf,
   registeredWrapperFields,
+  newEpoch,
   wrapVaultKey,
   type WrappedVaultKey,
 } from '../services/crypto/accountVaultKey.js';
@@ -509,7 +510,7 @@ export const useAuthStore = create<AuthState>()(
         const rawVaultKey = cryptoService.generateVaultKey();
         const vaultKeyCK = await cryptoService.importVaultKey(rawVaultKey);
         cryptoService.clearKey(rawVaultKey);
-        const wrapper = await wrapVaultKey(vaultKeyCK, masterEncryptionKey);
+        const wrapper = await wrapVaultKey(vaultKeyCK, masterEncryptionKey, newEpoch());
 
         const response = await registerApi({
           email,

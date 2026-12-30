@@ -46,6 +46,8 @@ export interface Account {
   unlockCarriesWrapper: boolean;
   /** What a profile read presents: `vault` unless a test says otherwise, or `null` to fail. */
   onProfile: () => Vault | null;
+  /** Asked first, by a test with a server of its own (`accountServer.ts`). */
+  answer?: ((config: AxiosResponse['config']) => Promise<AxiosResponse> | undefined) | undefined;
 }
 
 export const account = {} as Account;
@@ -61,7 +63,35 @@ const digestKey = async (text: string): Promise<CryptoKey> =>
     ['encrypt', 'decrypt'],
   );
 
-export const masterKey = (): Promise<CryptoKey> => digestKey(`mek:${PASSWORD}`);
+export const masterKey = (password = PASSWORD): Promise<CryptoKey> => digestKey(`mek:${password}`);
+
+/** A stored note called `name`, sealed under `vaultKey`. */
+export async function makeNote(
+  name: string,
+  vaultKey: CryptoKey,
+  rowId = ITEM_ID,
+): Promise<Record<string, unknown>> {
+  const sealedName = await encryptVaultField(name, { role: 'item.name', rowId }, vaultKey);
+  const sealedData = await encryptVaultField(
+    JSON.stringify({ content: 'x', format: 'text' }),
+    { role: 'item.data', rowId, itemType: 'note' },
+    vaultKey,
+  );
+  return {
+    _id: rowId,
+    itemType: 'note',
+    tags: [],
+    favorite: false,
+    encryptedName: sealedName.encrypted,
+    nameIv: sealedName.iv,
+    nameTag: sealedName.tag,
+    encryptedData: sealedData.encrypted,
+    dataIv: sealedData.iv,
+    dataTag: sealedData.tag,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
 
 /**
  * A vault with a key of its own (or `key`) and one entry called `name`, wrapped under
@@ -73,30 +103,11 @@ export async function makeVault(name: string, binding?: Binding, key?: CryptoKey
   const wrapper = binding
     ? await bindKey(vaultKey, mek, binding)
     : { ...(await cryptoService.encryptVaultKey(vaultKey, mek)), binding: undefined };
-  const sealedName = await encryptVaultField(name, { role: 'item.name', rowId: ITEM_ID }, vaultKey);
-  const sealedData = await encryptVaultField(
-    JSON.stringify({ content: 'x', format: 'text' }),
-    { role: 'item.data', rowId: ITEM_ID, itemType: 'note' },
-    vaultKey,
-  );
   return {
     key: vaultKey,
     wrapper,
     version: binding?.generation ?? 0,
-    item: {
-      _id: ITEM_ID,
-      itemType: 'note',
-      tags: [],
-      favorite: false,
-      encryptedName: sealedName.encrypted,
-      nameIv: sealedName.iv,
-      nameTag: sealedName.tag,
-      encryptedData: sealedData.encrypted,
-      dataIv: sealedData.iv,
-      dataTag: sealedData.tag,
-      createdAt: '2026-01-01T00:00:00.000Z',
-      updatedAt: '2026-01-01T00:00:00.000Z',
-    },
+    item: await makeNote(name, vaultKey),
   };
 }
 
@@ -145,6 +156,8 @@ function dataFor(url: string): unknown {
 const server: AxiosAdapter = (config) => {
   const url = config.url ?? '';
   requests.push(url);
+  const own = account.answer?.(config);
+  if (own) return own;
   const data = dataFor(url);
   if (data === undefined) {
     return Promise.reject(new AxiosError('Network Error', 'ERR_NETWORK', config));
@@ -171,6 +184,7 @@ export function installVaultKeyApp(): void {
     twoFactor: false,
     unlockCarriesWrapper: true,
     onProfile: () => account.vault,
+    answer: undefined,
   });
   requests.length = 0;
   resetHeldVaultKeyChecks();
@@ -263,9 +277,9 @@ async function settle(): Promise<void> {
 }
 
 /** Types the address and the password and signs in, through the second factor if asked. */
-export async function signIn(email = USER.email): Promise<Outcome> {
+export async function signIn(email = USER.email, password = PASSWORD): Promise<Outcome> {
   fireEvent.change(await screen.findByLabelText('Email'), { target: { value: email } });
-  fireEvent.change(screen.getByLabelText('Master Password'), { target: { value: PASSWORD } });
+  fireEvent.change(screen.getByLabelText('Master Password'), { target: { value: password } });
   const outcome = await press('Sign In');
   if (outcome !== 'second-factor') return outcome;
   // The page remembers the choice from an earlier attempt.

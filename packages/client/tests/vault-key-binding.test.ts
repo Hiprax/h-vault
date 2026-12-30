@@ -5,8 +5,8 @@
  * Bound means sealed with additional data: opened without exactly that binding, the
  * wrapper does not open at all, and the person sees a wrong password, a "replaced"
  * key or a refused backup. So each reader has to carry the binding from the answer it
- * came in to the one place that opens it. Nothing in the client seals that form yet:
- * the wrappers here are sealed by `support/boundWrapper.ts`.
+ * came in to the one place that opens it. The wrappers here are sealed by
+ * `support/boundWrapper.ts`, from the specification and not by the client.
  *
  * The `api` instance, the stores and the crypto are real; an adapter is the server,
  * and only the password stretch is a plain digest.
@@ -40,7 +40,6 @@ import {
   newWrapperFields,
   pendingWrapperOf,
   registeredWrapperFields,
-  wrapVaultKey,
 } from '../src/services/crypto/accountVaultKey';
 import { resumeSession } from '../src/services/auth/sessionResume';
 import { checkFileKeys } from '../src/services/backup/backupFileKeys';
@@ -219,7 +218,11 @@ describe('a bound vault key opens', () => {
   it('when an upload finishes after a rotation made elsewhere', async () => {
     useAuthStore.setState(unlockedState());
     const theirs = await cryptoService.importVaultKey(cryptoService.generateVaultKey());
-    answers['/user/profile'] = { ...profile(), ...inAnAnswer(await bindKey(theirs, mek, PENDING)) };
+    answers['/user/profile'] = {
+      ...profile(),
+      ...inAnAnswer(await bindKey(theirs, mek, PENDING)),
+      vaultKeyVersion: 4,
+    };
     const id = '66c0f1a2b3c4d5e6f7a8b9c0';
     const complete = `/documents/uploads/${id}/complete`;
     api.defaults.adapter = async (config) => {
@@ -338,7 +341,7 @@ describe('a wrapper on its way to the server', () => {
   });
 
   it('carries the plain IV of an unbound key and says nothing of a binding', async () => {
-    const plain = await wrapVaultKey(vaultKey, mek);
+    const plain = { ...(await cryptoService.encryptVaultKey(vaultKey, mek)), binding: undefined };
 
     expect(newWrapperFields(plain)).toEqual({
       newEncryptedVaultKey: plain.encrypted,
@@ -358,7 +361,8 @@ describe('a wrapper on its way to the server', () => {
   });
 
   it('is a form the server’s own schema accepts, bound or not', async () => {
-    for (const wrapper of [bound, await wrapVaultKey(vaultKey, mek)]) {
+    const plain = { ...(await cryptoService.encryptVaultKey(vaultKey, mek)), binding: undefined };
+    for (const wrapper of [bound, plain]) {
       const body = { ...change, ...newWrapperFields(wrapper), ...newPendingWrapperFields(wrapper) };
       expect(changePasswordSchema.parse(body)).toEqual(body);
       const account = {

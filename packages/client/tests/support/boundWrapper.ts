@@ -1,7 +1,7 @@
 /**
  * A vault key sealed with its epoch and generation, as a client that binds wrappers
  * seals it. Written from the specification with plain Web Crypto rather than through
- * the module under test, which only reads this form.
+ * the module under test.
  */
 const TAG_BYTES = 16;
 
@@ -39,6 +39,30 @@ export async function bindKey(
     tag: base64(sealed.slice(-TAG_BYTES)),
     binding,
   };
+}
+
+/** The vault key inside `wrapper`, bound or not, opened from the specification as well. */
+export async function openKey(
+  wrapper: { encrypted: string; iv: string; tag: string; binding?: Binding | undefined },
+  mek: CryptoKey,
+): Promise<CryptoKey> {
+  const bytes = (text: string): number[] => Array.from(atob(text), (char) => char.charCodeAt(0));
+  const { binding } = wrapper;
+  const raw = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: new Uint8Array(bytes(wrapper.iv)),
+      tagLength: TAG_BYTES * 8,
+      ...(binding && {
+        additionalData: new TextEncoder().encode(
+          `hvault/vault-key/v2|${binding.epochId}|${String(binding.generation)}`,
+        ),
+      }),
+    },
+    mek,
+    new Uint8Array([...bytes(wrapper.encrypted), ...bytes(wrapper.tag)]),
+  );
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt', 'decrypt']);
 }
 
 /** The wrapper as an answer, a profile or a backup file names its fields. */

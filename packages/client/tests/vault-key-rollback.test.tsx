@@ -7,7 +7,7 @@
  * before a single list is read, in its own words, without counting against the password;
  * and only the person at the device can say that the older vault is the right one.
  *
- * Nothing in the app seals a bound vault key yet, so every one here is planted.
+ * Every key here is planted; the ones the app seals itself are `vault-key-minting.test.tsx`'s.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';

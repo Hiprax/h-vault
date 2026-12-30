@@ -1,7 +1,7 @@
 /**
- * Bound vault-key wrappers for tests: written straight into the database, because
- * no client creates one yet, and sealed and opened here from the specification
- * rather than through application code.
+ * Bound vault-key wrappers for tests: written straight into the database, in the state a
+ * test needs, and sealed and opened here from the specification rather than through the
+ * browser's code.
  *
  * A bound wrapper is AES-256-GCM of the vault key under the master encryption key
  * with the additional data `hvault/vault-key/v2|<epochId>|<generation>`. The account

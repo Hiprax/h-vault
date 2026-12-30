@@ -88,21 +88,25 @@ export async function scanUnreadableEntries(
   // Whose memory of keys to ask: this session's account, not the one the answer names.
   const email = useAuthStore.getState().user?.email ?? '';
   const floor = await loadVaultKeyFloor();
-  const body = (await getProfileApi()).data;
-  if (!body.success) throw new Error('Failed to read the account');
-  const profile = body.data;
-  onProfile(profile);
-  const wrapper = liveWrapperOf(profile);
-
-  let current: boolean;
-  try {
-    current = await floor.holdsCurrentVaultKey(vaultKey, wrapper, mek, email);
-  } catch (error) {
-    if (isVaultKeyRefusal(error)) throw error;
-    // The master key this session holds no longer opens the account's wrapper.
-    current = false;
-  }
+  const { account: profile, verdict: current } = await floor.lookTwice(
+    async () => {
+      const body = (await getProfileApi()).data;
+      if (!body.success) throw new Error('Failed to read the account');
+      onProfile(body.data);
+      return body.data;
+    },
+    async (account) => {
+      try {
+        return await floor.holdsCurrentVaultKey(vaultKey, liveWrapperOf(account), mek, email);
+      } catch (error) {
+        if (isVaultKeyRefusal(error)) throw error;
+        // The master key this session holds no longer opens the account's wrapper.
+        return false;
+      }
+    },
+  );
   if (!current) return { kind: 'key-not-current' };
+  const wrapper = liveWrapperOf(profile);
   // Rows an interrupted rotation re-sealed open under ITS key, which Finish
   // Rotation uses; judging them under the live key alone would call them lost.
   if (profile.interruptedRotation === true) return { kind: 'interrupted-rotation' };

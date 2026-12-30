@@ -4,6 +4,7 @@ import {
   expectVaultVisible,
   lockViaUi,
   registerAndSignInViaUI,
+  rotateVaultKeyViaUI,
   signInViaUI,
   unlockVault,
   unlockedLayoutMarker,
@@ -87,13 +88,7 @@ async function expectEveryNoteListed(page: Page): Promise<void> {
 /** Rotates the vault key through Settings and waits for this page's own success toast. */
 async function rotateViaSettings(page: Page, password: string): Promise<void> {
   await goTo(page, 'Settings');
-  await page.getByRole('button', { name: 'Rotate Key' }).click();
-  await expect(page.getByRole('dialog', { name: 'Rotate Vault Key' })).toBeVisible();
-  await page.locator('#rotation-password').fill(password);
-  await page.getByRole('button', { name: 'Confirm Rotation' }).click();
-  await expect(page.getByText('Vault key rotated successfully')).toBeVisible({
-    timeout: ROTATION_TIMEOUT_MS,
-  });
+  await rotateVaultKeyViaUI(page, password);
   // Gone again before the next rotation, so the next wait is about the next one.
   await expect(page.getByText('Vault key rotated successfully')).toHaveCount(0, {
     timeout: 30_000,

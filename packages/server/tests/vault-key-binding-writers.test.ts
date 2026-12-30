@@ -337,6 +337,76 @@ function defineWriterCases(transactional: boolean): void {
     });
   });
 
+  describe('a password change that carries an interrupted rotation', () => {
+    const OTHER_EPOCH = 'Zz-yXwVuTsRqPoNm_lKjIh';
+
+    // Finish goes on only from a pending key that follows the live one, so any other pair
+    // would leave the entries that rotation had already re-encrypted without a way back.
+    it.each<[string, typeof NEXT | undefined, typeof NEXT | undefined]>([
+      ['a bound live key and an unbound pending one', NEXT, undefined],
+      ['an unbound live key and a bound pending one', undefined, NEXT_PENDING],
+      ['the generation of the live key', NEXT, NEXT],
+      ['a generation below the live key', NEXT, PENDING],
+      ['another epoch', NEXT, { ...NEXT_PENDING, epochId: OTHER_EPOCH }],
+    ])('is refused with %s, and changes nothing', async (_name, forLive, forPending) => {
+      // Unbound as stored: what an outdated page is told does not come first here.
+      await plant(user.id, 'live', live);
+      await plant(user.id, 'pending', pending);
+      const before = await account();
+
+      const res = await changePassword({
+        ...onTheWire('live', next, forLive),
+        ...onTheWire('pending', nextPending, forPending),
+      });
+
+      expectRefused(res, /^Reload the page and try again\./);
+      expect(await account()).toEqual(before);
+      // The lock is free again: the pair that does belong together is stored at once.
+      const again = await changePassword({
+        ...onTheWire('live', next, NEXT),
+        ...onTheWire('pending', nextPending, NEXT_PENDING),
+      });
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+    });
+
+    it('is told to reload the app, not of the pair, when it is too old for the account', async () => {
+      await plant(user.id, 'live', live, LIVE);
+      await plant(user.id, 'pending', pending, PENDING);
+
+      expectRefused(
+        await changePassword({
+          ...onTheWire('live', next, NEXT),
+          ...onTheWire('pending', nextPending),
+        }),
+      );
+    });
+
+    it('stores two unbound keys, the pair an older page sends', async () => {
+      await plant(user.id, 'pending', pending);
+
+      const res = await changePassword({
+        ...onTheWire('live', next),
+        ...onTheWire('pending', nextPending),
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await storedKeys(user.id)).toEqual({
+        ...asStored('live', next),
+        ...asStored('pending', nextPending),
+      });
+    });
+
+    it('is not judged by a pending key offered for no interrupted rotation', async () => {
+      const res = await changePassword({
+        ...onTheWire('live', next, NEXT),
+        ...onTheWire('pending', nextPending, PENDING),
+      });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(await storedKeys(user.id)).toEqual(asStored('live', next, NEXT));
+    });
+  });
+
   it('a Finish that sends the bound pending wrapper back verbatim commits it, binding and all', async () => {
     const owner = await createCryptoAccount({ items: 1, folders: 1 });
     user = owner.user;

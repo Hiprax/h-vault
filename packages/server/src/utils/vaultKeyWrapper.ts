@@ -231,6 +231,30 @@ export function assertBindingKept(
   }
 }
 
+/** Why a password change was refused for its two wrappers; under 200 characters. */
+const PENDING_NOT_AFTER_LIVE_MESSAGE =
+  'Reload the page and try again. The interrupted key rotation sent with this change does not ' +
+  'follow the new vault key, so nothing was changed.';
+
+/**
+ * Refuses a password change whose interrupted rotation nobody could finish afterwards. A
+ * browser finishes one only when its key follows the live one: both unbound, or in one
+ * epoch with the higher generation. Stored any other way it would be refused for ever, and
+ * abandoning it loses the entries already sealed under it.
+ *
+ * For a password change only, which seals both wrappers anew. A rotation that starts from
+ * an unbound key leaves a bound pending wrapper beside it, and that one can be finished.
+ */
+export function assertPendingFollowsLive(live: VaultKeyWrapper, pending: VaultKeyWrapper): void {
+  const from = live.binding;
+  const to = pending.binding;
+  const follows =
+    from && to
+      ? to.epochId === from.epochId && to.generation > from.generation
+      : from === undefined && to === undefined;
+  if (!follows) throw httpErrors.conflict(PENDING_NOT_AFTER_LIVE_MESSAGE);
+}
+
 /**
  * {@link honouredBinding} as an aggregation expression. Two MISSING fields are equal to
  * `$eq`, so the IV has to be there as well: an account with no pending wrapper would

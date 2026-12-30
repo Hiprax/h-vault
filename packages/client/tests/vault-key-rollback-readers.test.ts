@@ -5,7 +5,7 @@
  * has the screens; the Settings page is in `stale-tab-credentials.test.tsx`.)
  *
  * The `api` instance, the stores and the crypto are real; an adapter is the server.
- * Nothing in the app seals a bound vault key yet, so every one here is planted.
+ * The bound vault keys here are planted; `vault-key-minting.test.tsx` has the app's own.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import axios, { AxiosError, type AxiosAdapter, type AxiosResponse } from 'axios';
@@ -31,9 +31,11 @@ import { api, clearCsrfToken } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { checkFileKeys } from '../src/services/backup/backupFileKeys';
 import { completeTransfer, type TransferContext } from '../src/services/documents/uploadRecovery';
+import { deriveWrapKey, unwrapDek } from '../src/services/crypto/documentCryptoService';
 import type { UploadSession } from '../src/stores/documentsStore';
 import { scanUnreadableEntries } from '../src/services/vault/unreadableEntries';
 import { judgeHeldKey, proveMasterPasswordForHeldKey } from '../src/lib/masterPasswordProof';
+import { rememberVaultKey } from '../src/services/crypto/vaultKeyFloor';
 import { resetHeldVaultKeyChecks } from '../src/stores/heldVaultKey';
 import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { accessTokenFor } from './support/accessTokens';
@@ -223,6 +225,37 @@ describe('the store', () => {
   });
 });
 
+/**
+ * The account answers with the key this session is on just before another tab rotates it
+ * to generation 8, which this device accepts at once; what is asked next shows that, or
+ * fails.
+ */
+function overtake({ thenFail = false, from = current } = {}): { key: CryptoKey | null } {
+  const theirs: { key: CryptoKey | null } = { key: null };
+  const answer = (config: Parameters<AxiosAdapter>[0]): AxiosResponse =>
+    ({
+      data: { success: true, data: profile() },
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      config,
+    }) as AxiosResponse;
+  answers['/user/profile'] = async (config) => {
+    presented = from;
+    const first = answer(config);
+    theirs.key = await newKey();
+    presented = await bindKey(theirs.key, mek, at(8));
+    version = 8;
+    await rememberVaultKey(presented, USER.email);
+    answers['/user/profile'] = (next) =>
+      thenFail
+        ? Promise.reject(new AxiosError('Network Error', 'ERR_NETWORK', next))
+        : Promise.resolve(answer(next));
+    return first;
+  };
+  return theirs;
+}
+
 describe('a session that asks whether its key is still the account’s', () => {
   it.each([
     ['at the version it knows', 6],
@@ -289,16 +322,64 @@ describe('the check for entries nothing opens', () => {
     const outcome = await refusal(scanUnreadableEntries(vaultKey, mek, () => undefined));
 
     expect(outcome).toMatchObject(ROLLED_BACK);
-    expect(seen).toEqual(['/user/profile']);
+    // Asked twice before the server is accused of anything.
+    expect(seen).toEqual(['/user/profile', '/user/profile']);
+  });
+
+  it('looks again first, because another tab may have rotated since the account answered', async () => {
+    overtake();
+    const shown: IUserProfile[] = [];
+
+    const outcome = await scanUnreadableEntries(vaultKey, mek, (profile) => shown.push(profile));
+
+    expect(outcome).toEqual({ kind: 'key-not-current' });
+    expect(seen).toEqual(['/user/profile', '/user/profile']);
+    // The page goes on with the answer that was judged last.
+    expect(shown.at(-1)).toMatchObject({ vaultKeyVersion: 8 });
+  });
+
+  it('says to try again when the account cannot be read a second time', async () => {
+    overtake({ thenFail: true });
+
+    expect(await refusal(scanUnreadableEntries(vaultKey, mek, () => undefined))).toMatchObject({
+      name: 'VaultKeyCheckError',
+      message: expect.stringMatching(/nothing was changed\. .*try again\.$/) as string,
+    });
   });
 });
 
 describe('an upload that finishes after the account changed its key', () => {
+  /** The bodies of the completions sent. */
+  let completions: Record<string, unknown>[];
+  /** The key of the document, and whether completion `index` has it sealed under `key`. */
+  let dek: Uint8Array<ArrayBuffer>;
+  const opensWith = async (index: number, key: CryptoKey | null): Promise<boolean> => {
+    const sealed = completions[index] as unknown as Parameters<typeof unwrapDek>[0];
+    return unwrapDek(sealed, await deriveWrapKey(key!, UPLOAD)).then(
+      (opened) => {
+        expect(opened).toEqual(dek);
+        return true;
+      },
+      () => false,
+    );
+  };
   const finish = async (shown: Wrapper): Promise<unknown> => {
     presented = shown;
+    completions = [];
+    dek = crypto.getRandomValues(new Uint8Array(32));
     answers[COMPLETE] = (config) => {
+      completions.push(JSON.parse(config.data as string) as Record<string, unknown>);
       // Once: what is asked next is answered as usual.
-      answers = {};
+      answers[COMPLETE] = (again) => {
+        completions.push(JSON.parse(again.data as string) as Record<string, unknown>);
+        return Promise.resolve({
+          data: { success: true, data: {} },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config: again,
+        } as AxiosResponse);
+      };
       return Promise.reject(
         new AxiosError('stale', 'ERR_BAD_REQUEST', config, undefined, {
           data: { success: false, message: 'rotated', data: { vaultKeyVersion: 7 } },
@@ -312,7 +393,7 @@ describe('an upload that finishes after the account changed its key', () => {
     const ctx: TransferContext = {
       uploadId: UPLOAD,
       session: {
-        dek: crypto.getRandomValues(new Uint8Array(32)),
+        dek: dek.slice(),
         wake: null,
       } as unknown as UploadSession,
       signal: new AbortController().signal,
@@ -328,7 +409,7 @@ describe('an upload that finishes after the account changed its key', () => {
 
     // One attempt, and no second one under the retired key.
     expect(count(COMPLETE)).toBe(1);
-    expect(count('/user/profile')).toBe(1);
+    expect(count('/user/profile')).toBe(2);
     expect(outcome).toBeInstanceOf(Error);
     expect((outcome as Error).message).toMatch(/older vault key than this device has already used/);
     expect((outcome as Error).message).toMatch(/[Ll]ock the vault/);
@@ -337,6 +418,47 @@ describe('an upload that finishes after the account changed its key', () => {
   it('still finishes under the key of a rotation made elsewhere', async () => {
     expect(await finish(await bindKey(await newKey(), mek, at(7)))).toBe('nothing was refused');
     expect(count(COMPLETE)).toBe(2);
+  });
+
+  it('names the version of the key it wraps under, not the one of the refusal', async () => {
+    // A second rotation, between the refusal (which said 7) and the read of the account.
+    version = 9;
+
+    const theirs = await newKey();
+    expect(await finish(await bindKey(theirs, mek, at(9)))).toBe('nothing was refused');
+
+    expect(completions.map((body) => body.vaultKeyVersion)).toEqual([6, 9]);
+    expect(await opensWith(1, theirs)).toBe(true);
+    expect(await opensWith(1, vaultKey)).toBe(false);
+  });
+
+  it('looks at the account again before it calls the key an older one', async () => {
+    const theirs = overtake();
+
+    expect(await finish(current)).toBe('nothing was refused');
+
+    expect(count('/user/profile')).toBe(2);
+    expect(completions.map((body) => body.vaultKeyVersion)).toEqual([6, 8]);
+    expect(await opensWith(1, theirs.key)).toBe(true);
+    expect(await opensWith(1, vaultKey)).toBe(false);
+  });
+
+  it('rides out a connection that drops between the two looks, like any other', async () => {
+    overtake({ thenFail: true });
+    const first = answers['/user/profile']!;
+    answers['/user/profile'] = async (config) => {
+      const answered = await first(config);
+      const failing = answers['/user/profile']!;
+      answers['/user/profile'] = (next) => {
+        delete answers['/user/profile'];
+        return failing(next);
+      };
+      return answered;
+    };
+
+    expect(await finish(current)).toBe('nothing was refused');
+
+    expect(completions.at(-1)).toMatchObject({ vaultKeyVersion: 8 });
   });
 });
 

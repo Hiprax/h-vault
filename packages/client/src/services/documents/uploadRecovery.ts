@@ -552,21 +552,31 @@ export async function sendPart(
 }
 
 /**
- * Re-derive the account's CURRENT vault key from the server's copy and the MEK.
+ * Re-derive the account's CURRENT vault key from the server's copy and the MEK, with the
+ * version of the answer it came from.
  *
  * Deliberately does NOT write it into `authStore`: adopting a rotated vault key
  * mid-session is a decision about the whole session, and making it as a side
  * effect of finishing one upload would be a hidden state change nobody could
  * reason about later. The key returned here lives for one rewrap and is cleared.
  */
-async function currentVaultKey(signal: AbortSignal): Promise<CryptoKey> {
+async function currentVaultKey(
+  signal: AbortSignal,
+): Promise<{ vaultKey: CryptoKey; vaultKeyVersion: number }> {
   const { mek, user } = useAuthStore.getState();
   if (!mek || !user) {
     throw new Error('Vault is locked. Unlock it before performing document operations.');
   }
+  const { email } = user;
   const floor = await loadVaultKeyFloor();
-  const profile = payloadOf(await getProfileApi(signal), 'read the profile');
-  return floor.openCurrentVaultKey(liveWrapperOf(profile), mek, user.email);
+  const { account, verdict } = await floor.lookTwice(
+    async () => payloadOf(await getProfileApi(signal), 'read the profile'),
+    (profile) => floor.openCurrentVaultKey(liveWrapperOf(profile), mek, email),
+    // As it is: `retryStep` rides out a dropped connection, and asks for both again.
+    (error) => error,
+  );
+  // An account with no stored version has never rotated, so `0`.
+  return { vaultKey: verdict, vaultKeyVersion: account.vaultKeyVersion ?? 0 };
 }
 
 /**
@@ -625,12 +635,14 @@ export async function completeTransfer(
     // lost between them is recovered like any other, and every rotated key the
     // unit builds is cleared on its way out.
     return retryStep(ctx, 'complete', async (signal) => {
-      const rotatedKey = await currentVaultKey(signal);
+      const rotated = await currentVaultKey(signal);
       try {
         if (isAborted(ctx.signal)) throw new UploadCancelledError();
-        return await send(rotatedKey, version, signal);
+        // The version read WITH the key, not the refusal's: another rotation can have
+        // come between the two, and the number has to name the key this wraps under.
+        return await send(rotated.vaultKey, rotated.vaultKeyVersion, signal);
       } finally {
-        await cryptoService.clearCryptoKey(rotatedKey);
+        await cryptoService.clearCryptoKey(rotated.vaultKey);
       }
     });
   }

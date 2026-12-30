@@ -62,7 +62,6 @@ import {
   newPendingWrapperFields,
   newWrapperFields,
   pendingWrapperOf,
-  wrapVaultKey,
   type WrappedVaultKey,
 } from '../services/crypto/accountVaultKey';
 import { api } from '../services/api/client';
@@ -87,6 +86,7 @@ import {
   LOCK_ON_HIDDEN_DEFAULT,
   LOCK_ON_HIDDEN_DELAY_MINUTES,
   ITEM_TYPES,
+  MASTER_PASSWORD_PROOF_REFUSED_MESSAGE,
   MAX_IMPORT_FILE_SIZE_BYTES,
   MAX_ITEMS_PER_USER,
   MAX_ENCRYPTED_PASSWORD_HISTORY_LENGTH,
@@ -589,57 +589,6 @@ type BackupCopyOutcome = 'updated' | 'cleared' | 'failed' | 'none';
 const storesWrapper = (account: IUserProfile, wrapper: WrappedVaultKey): boolean =>
   isSameWrapper(liveWrapperOf(account), wrapper);
 
-/**
- * The interrupted rotation's vault key, re-wrapped from the OLD master-encryption
- * key to the new one — or nothing at all when there is no such key to carry.
- *
- * ## Why a master-password change has to do this
- *
- * A crashed sequential rotation leaves a SECOND key on the account:
- * `pendingEncryptedVaultKey`, the key it was moving to, wrapped under the MEK in
- * force at the time. Every entry it had already re-sealed is readable only with
- * that key, and nothing else anywhere stores it. Changing the master password
- * re-wraps the LIVE vault key under the new MEK; left alone, the pending wrapper
- * stays sealed under a MEK nobody can derive any more, so "Finish Rotation" can
- * never open it again and those entries are lost for good — silently, at the
- * moment the password changes.
- *
- * The server refuses a change that does not carry it, so a failure here is a
- * refusal rather than a silent loss. It throws rather than returning `null` for
- * the one case that is genuinely ambiguous — a wrapper that will not open — so the
- * user is told, rather than being handed a 409 whose remedy (reload and retry)
- * would not work.
- */
-async function rewrapPendingVaultKey(
-  profile: IUserProfile | null,
-  oldMek: CryptoKey | null,
-  newMek: CryptoKey,
-  email: string,
-): Promise<ReturnType<typeof newPendingWrapperFields> | null> {
-  if (profile?.interruptedRotation !== true) return null;
-  const pending = pendingWrapperOf(profile);
-  if (pending === null) {
-    // The profile says one is outstanding but did not send it. Nothing can be
-    // carried, so let the server refuse rather than guess: it reads the account
-    // rather than this response and is the authority on whether one exists.
-    return null;
-  }
-  if (!oldMek) {
-    throw new Error(
-      'Cannot change the master password while an interrupted vault key rotation is outstanding: unlock the vault first.',
-    );
-  }
-
-  const floor = await loadVaultKeyFloor();
-  const live = liveWrapperOf(profile);
-  const pendingKey = await floor.openPendingVaultKey(pending, live, oldMek, email);
-  try {
-    return newPendingWrapperFields(await wrapVaultKey(pendingKey, newMek));
-  } finally {
-    await cryptoService.clearCryptoKey(pendingKey);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Password strength helpers
 // ---------------------------------------------------------------------------
@@ -1021,7 +970,6 @@ export default function SettingsPage() {
     setChangingPassword(true);
     let provenMek: CryptoKey | undefined;
     let newMek: CryptoKey | undefined;
-    let recoveredVaultKey: CryptoKey | undefined;
     // Asked before every request, and before the store is read again after one: whoever
     // is signed in by then has a vault key of their own there.
     const assertSameSession = (): void => {
@@ -1045,69 +993,77 @@ export default function SettingsPage() {
       cryptoService.clearKey(newAuthKey);
 
       assertSameSession();
-      // Key, generation and MEK from ONE read. The generation names the key the
-      // wrapper below is built from, and a pair taken from two snapshots could
-      // name a combination that never existed at the same instant — which on THIS
-      // endpoint is the one combination that destroys the vault, because a
-      // wrapper built from the superseded key carrying the CURRENT generation is
-      // exactly what the guard is unable to refuse. Every other send site in the
-      // tree already takes one snapshot for this reason; this was the exception.
-      const {
-        vaultKey,
-        vaultKeyVersion: heldVaultKeyVersion,
-        mek: currentMek,
-      } = useAuthStore.getState();
+      // Key and generation from ONE read. The generation names the key the wrapper below is
+      // built from, and a pair taken from two snapshots could name a combination that
+      // never existed at the same instant — which on THIS endpoint is the one combination
+      // that destroys the vault, because a wrapper built from the superseded key carrying
+      // the CURRENT generation is exactly what the guard is unable to refuse.
+      const { vaultKey, vaultKeyVersion: heldVaultKeyVersion } = useAuthStore.getState();
       if (!vaultKey) {
         toast({ title: 'Vault is locked', type: 'error' });
         return;
       }
 
-      // The one superseded key the generation cannot name: a password reset gives the
-      // account a new vault key and leaves its version alone. Unreadable, the account
-      // is not changed, because a wrapper of the old key would lock everything saved
-      // since the reset.
-      const { data: live } = await getProfileApi();
-      if (!live.success) throw new Error('The account could not be read');
-      assertSameSession();
-      // `unopened` is a wrong current password, which is the server's to answer.
-      const held = await judgeHeldKey(
-        vaultKey,
-        heldVaultKeyVersion,
-        live.data,
-        provenMek,
-        user.email,
-      );
-      if (held === 'replaced') {
-        toast({ title: KEY_FROM_BEFORE_RESET_MESSAGE, type: 'error' });
-        return;
-      }
-
-      const newWrapper = await wrapVaultKey(vaultKey, newMek);
-
-      // The OTHER key a password change can destroy. See `rewrapPendingVaultKey`.
-      // Opened with the typed password's key once that has opened the account's own
-      // wrapper: this session's is older when the password was changed elsewhere.
-      const rewrappedPending = await rewrapPendingVaultKey(
-        live.data,
-        held === 'current' ? provenMek : currentMek,
-        newMek,
-        user.email,
-      );
-
-      assertSameSession();
-      try {
+      // The account as it is now, read before anything is sealed; unreadable, it is not
+      // changed. Two keys can be destroyed by the write that follows, and the generation
+      // guards only one of the ways: a password reset gives the account a new vault key
+      // and leaves its version alone, and an interrupted rotation keeps a SECOND key,
+      // wrapped under the master key this change replaces, that is the only thing able to
+      // open the entries it had already re-sealed. `sealForNewPassword` has both.
+      const floor = await loadVaultKeyFloor();
+      const keys = { current: provenMek, next: newMek };
+      // `refusal` is the one a retry answers: it is what is shown when a second look at the
+      // account fails (unless the session has ended), or when the vault has been locked
+      // meanwhile.
+      const sealAccountKeys = async (refusal?: Error) => {
+        const { verdict } = await floor.lookTwice(
+          async () => {
+            const { data: account } = await getProfileApi();
+            assertSameSession();
+            if (refusal && !useAuthStore.getState().mek) throw refusal;
+            if (!account.success) throw refusal ?? new Error('The account could not be read');
+            return account.data;
+          },
+          (account) =>
+            floor.sealForNewPassword(
+              account,
+              { vaultKey, vaultKeyVersion: heldVaultKeyVersion },
+              keys,
+              user.email,
+            ),
+          (error) => (isRefusedRefresh(error) ? error : refusal),
+        );
+        return verdict;
+      };
+      type Sealed = Extract<Awaited<ReturnType<typeof sealAccountKeys>>, { kind: 'sealed' }>;
+      const send = async (sealed: Sealed): Promise<void> => {
+        assertSameSession();
         await changePasswordApi({
           currentAuthHash,
           newAuthHash,
-          ...newWrapperFields(newWrapper),
-          // WHICH vault key the wrapper above was built from. This request
-          // REPLACES the stored wrapper, so a wrapper built from a key a
-          // rotation elsewhere has already superseded would destroy the only
-          // copy of the live one and cost the whole vault. Sending the
-          // generation is what lets the server refuse instead.
-          vaultKeyVersion: heldVaultKeyVersion,
-          ...(rewrappedPending ?? {}),
+          ...newWrapperFields(sealed.live),
+          ...(sealed.pending ? newPendingWrapperFields(sealed.pending) : {}),
+          // WHICH vault key the wrapper above was built from. This request REPLACES the
+          // stored wrapper, so one built from a key a rotation elsewhere has already
+          // superseded would destroy the only copy of the live one and cost the whole
+          // vault. Sending the generation is what lets the server refuse instead.
+          vaultKeyVersion: sealed.vaultKeyVersion,
         });
+      };
+
+      const sealed = await sealAccountKeys();
+      if (sealed.kind !== 'sealed') {
+        toast({
+          title:
+            sealed.kind === 'replaced'
+              ? KEY_FROM_BEFORE_RESET_MESSAGE
+              : MASTER_PASSWORD_PROOF_REFUSED_MESSAGE,
+          type: 'error',
+        });
+        return;
+      }
+      try {
+        await send(sealed);
       } catch (err) {
         // ONE retry, and only for the refusal that carried a NUMBER.
         //
@@ -1117,50 +1073,15 @@ export default function SettingsPage() {
         // here, and a rotation still in progress, which carries nothing and
         // whose only remedy is to wait. Retrying the second would spend this
         // one retry on a request that cannot yet succeed.
-        const refusedVersion = staleVaultKeyVersion(err);
-        if (refusedVersion === null) throw err;
+        if (staleVaultKeyVersion(err) === null) throw err;
         assertSameSession();
-
-        // The live wrapper, from the server rather than from this session's own
-        // record: `encryptedVaultKeyData` in the store moves WITH the key this
-        // session holds, so on a session holding a superseded key it is exactly
-        // as stale as the wrapper that was just refused.
-        const profileRes = await getProfileApi();
-        const profile = profileRes.data;
-        if (!profile.success) throw err;
-        assertSameSession();
-
-        // The SAME MEK opens it: a rotation re-wraps the new vault key under the
-        // account's existing MEK, and the master password has not changed (this
-        // request was refused). A missing MEK means the vault locked underneath
-        // us, which is not something a retry fixes.
-        const mek = useAuthStore.getState().mek;
-        if (!mek) throw err;
-        const floor = await loadVaultKeyFloor();
-        recoveredVaultKey = await floor.openCurrentVaultKey(
-          liveWrapperOf(profile.data),
-          mek,
-          user.email,
-        );
-        const rewrapped = await wrapVaultKey(recoveredVaultKey, newMek);
-        // Re-derived from the profile just read rather than reused from the first
-        // attempt: that read is the authority on whether an interrupted rotation
-        // is outstanding, and a crash between the two attempts would make the
-        // page's own copy wrong in the one direction that costs entries.
-        const retryPending = await rewrapPendingVaultKey(profile.data, mek, newMek, user.email);
-
-        assertSameSession();
-        await changePasswordApi({
-          currentAuthHash,
-          newAuthHash,
-          ...newWrapperFields(rewrapped),
-          ...(retryPending ?? {}),
-          // The generation the profile itself reports, which is the one that
-          // names the wrapper just unwrapped — not the number the refusal
-          // carried, which is older by however long the profile read took. An
-          // account with no stored generation has never rotated, so `0`.
-          vaultKeyVersion: profile.data.vaultKeyVersion ?? 0,
-        });
+        // Everything again from the account as it is now: its key, whether a rotation is
+        // outstanding, the generation, and the numbers both new wrappers are bound to.
+        const again = await sealAccountKeys(err as Error);
+        // The server has just accepted this very password and named another version, so
+        // neither sentence above would be true.
+        if (again.kind !== 'sealed') throw new Error('The account’s vault key did not open');
+        await send(again);
       }
 
       // Clean up the new MEK before logout clears everything
@@ -1219,11 +1140,6 @@ export default function SettingsPage() {
     } finally {
       if (provenMek) await cryptoService.clearCryptoKey(provenMek);
       if (newMek) await cryptoService.clearCryptoKey(newMek);
-      // The live vault key recovered for the retry is plaintext-capable material
-      // this handler minted, so it is zeroed on every path — including the
-      // success path, where `logout()` clears the STORE's copy but has never
-      // heard of this one.
-      if (recoveredVaultKey) await cryptoService.clearCryptoKey(recoveredVaultKey);
       setChangingPassword(false);
     }
   }, [currentPassword, newPassword, confirmPassword, user?.email, toast, logout, navigate]);
@@ -1939,6 +1855,7 @@ export default function SettingsPage() {
       user,
       vaultKeyVersion: heldVaultKeyVersion,
     } = useAuthStore.getState();
+    const epoch = sessionEpoch();
     if (!oldVaultKey || !mek) {
       toast({ title: 'Vault is locked', type: 'error' });
       return;
@@ -2021,18 +1938,29 @@ export default function SettingsPage() {
     let freshProfile: IUserProfile | null = null;
     const readFreshProfile = async (): Promise<IUserProfile> => {
       const body = (await getProfileApi()).data;
+      // What came back can be the next account's.
+      if (sessionEpoch() !== epoch) throw new SessionOwnershipError('stale');
       if (!body.success) throw new Error('Failed to read the account');
       setProfile(body.data);
       return body.data;
     };
 
-    /** Whether this session's key is not `account`'s any more, which is then said. */
-    const refusesHeldKey = async (account: IUserProfile): Promise<boolean> => {
-      const { email } = user;
-      const held = await judgeHeldKey(oldVaultKey, heldVaultKeyVersion, account, mek, email);
-      if (held !== 'replaced' && held !== 'unopened') return false;
+    /** Whether this session is still on `account`'s key, at the version it knows. */
+    const isOnKeyOf = async (account: IUserProfile): Promise<boolean> =>
+      (await judgeHeldKey(oldVaultKey, heldVaultKeyVersion, account, mek, user.email)) ===
+      'current';
+
+    /**
+     * Says that this session's key is not `account`'s any more. After a rotation made
+     * elsewhere, which moves the version, every write of this tab would be refused, so
+     * the app-wide notice is raised as well.
+     */
+    const reportStaleKey = (account: IUserProfile): void => {
       toast({ title: `${abortedLabel}: ${STALE_KEY_ABORT}`, type: 'error' });
-      return true;
+      const version = account.vaultKeyVersion ?? 0;
+      if (version !== heldVaultKeyVersion) {
+        useUIStore.getState().setStaleVaultKeyVersion(version);
+      }
     };
 
     /**
@@ -2231,11 +2159,11 @@ export default function SettingsPage() {
 
       // Neither key this session holds may be one the account has replaced: the new
       // vault key is sealed under `mek`, and rows only the account's own key opens would
-      // be carried across unread. (A re-seal proves the same below, on its own read.)
-      if (!resealing) {
-        freshProfile = await readFreshProfile();
-        if (await refusesHeldKey(freshProfile)) return;
-      }
+      // be carried across unread. A rotation made elsewhere is not left to the server
+      // either, although it refuses the version: one that lied could take the request, and
+      // rows read with a superseded key would be sealed under the newest one. So each of
+      // the three ways below proves both keys first, on the read it then goes by.
+      const floor = await loadVaultKeyFloor();
 
       // Step 1: the key this rotation moves TO.
       //
@@ -2258,32 +2186,34 @@ export default function SettingsPage() {
         // is sealed: the server refuses a re-seal naming any other wrapper, and
         // re-sealing under a key that is not the account's would be a vault
         // nothing can open.
-        const currentRes = await getProfileApi();
-        const currentBody = currentRes.data;
-        if (!currentBody.success) throw new Error('Failed to read the vault key');
-        setProfile(currentBody.data);
-        const stored = currentBody.data;
+        const { account: stored, verdict } = await floor.lookTwice(
+          readFreshProfile,
+          async (account) => {
+            const live = liveWrapperOf(account);
+            // Throws when the MEK cannot open the stored wrapper, which aborts the
+            // re-seal through the `catch` below exactly as it always has.
+            const holds = await floor.holdsCurrentVaultKey(oldVaultKey, live, mek, user.email);
+            // On the same answer: `null` can then only mean a wrong password.
+            const proof =
+              holds && recovering
+                ? await proveMasterPasswordForHeldKey(
+                    rotationPassword,
+                    user.email,
+                    oldVaultKey,
+                    live,
+                  )
+                : null;
+            return { holds, proof };
+          },
+        );
         freshProfile = stored;
         wrapper = liveWrapperOf(stored);
-        // Throws when the MEK cannot open the stored wrapper, which aborts the
-        // re-seal through the `catch` below exactly as it always has.
-        const holdsStoredKey = await (
-          await loadVaultKeyFloor()
-        ).holdsCurrentVaultKey(oldVaultKey, wrapper, mek, user.email);
-        if (!holdsStoredKey) {
-          toast({
-            title: `${abortedLabel}: ${STALE_KEY_ABORT}`,
-            type: 'error',
-          });
+        if (!verdict.holds) {
+          reportStaleKey(stored);
           return;
         }
         if (recovering) {
-          const proof = await proveMasterPasswordForHeldKey(
-            rotationPassword,
-            user.email,
-            oldVaultKey,
-            wrapper,
-          );
+          const { proof } = verdict;
           if (proof === null) {
             toast({
               title: 'Recovery aborted: the master password is incorrect. Nothing was changed.',
@@ -2317,12 +2247,30 @@ export default function SettingsPage() {
         // An account with no stored generation has never rotated, so `0`.
         resealVaultKeyVersion = stored.vaultKeyVersion ?? 0;
       } else if (finishing) {
-        const atFinish = await readFreshProfile();
+        const { account: atFinish, verdict } = await floor.lookTwice(
+          readFreshProfile,
+          async (account) => {
+            const outstanding =
+              account.interruptedRotation === true ? pendingWrapperOf(account) : null;
+            if (!(await isOnKeyOf(account))) return { isOnKey: false, outstanding };
+            if (outstanding === null) return { isOnKey: true, outstanding };
+            const live = liveWrapperOf(account);
+            try {
+              const key = await floor.openPendingVaultKey(outstanding, live, mek, user.email);
+              return { isOnKey: true, outstanding, key };
+            } catch (error) {
+              if (isVaultKeyRefusal(error)) throw error;
+              return { isOnKey: true, outstanding };
+            }
+          },
+        );
         freshProfile = atFinish;
-        // This read, not the one above, is what the pending key is taken from.
-        if (await refusesHeldKey(atFinish)) return;
-        const pending = pendingWrapperOf(atFinish);
-        if (atFinish.interruptedRotation !== true || pending === null) {
+        if (!verdict.isOnKey) {
+          reportStaleKey(atFinish);
+          return;
+        }
+        const { outstanding: pending, key: pendingKey } = verdict;
+        if (pending === null) {
           toast({ title: 'There is no interrupted rotation left to finish.', type: 'success' });
           // The dialog is dismissed and the typed password cleared before the
           // return, and both matter. Left open it still reads "Finish Interrupted
@@ -2336,12 +2284,7 @@ export default function SettingsPage() {
           return;
         }
 
-        try {
-          newVaultKey = await (
-            await loadVaultKeyFloor()
-          ).openPendingVaultKey(pending, liveWrapperOf(atFinish), mek, user.email);
-        } catch (error) {
-          if (isVaultKeyRefusal(error)) throw error;
+        if (pendingKey === undefined) {
           // The wrapper is sealed under the MEK the rotation ran with. A master
           // password change since the crash replaces the MEK, and no retry and no
           // reload can open it again, so the message must not suggest either.
@@ -2354,13 +2297,21 @@ export default function SettingsPage() {
           });
           return;
         }
+        newVaultKey = pendingKey;
         mintedVaultKey = newVaultKey;
         // The wrapper is committed VERBATIM, its binding included, so the key the
         // server stores is exactly the key the crashed rotation had already sealed
         // rows under.
         wrapper = pending;
       } else {
-        ({ vaultKey: newVaultKey, wrapper } = await mintVaultKey(mek));
+        const { account, verdict: isOnKey } = await floor.lookTwice(readFreshProfile, isOnKeyOf);
+        freshProfile = account;
+        if (!isOnKey) {
+          reportStaleKey(account);
+          return;
+        }
+        const binding = await floor.bindingForRotation(account, mek, user.email);
+        ({ vaultKey: newVaultKey, wrapper } = await mintVaultKey(mek, binding));
         mintedVaultKey = newVaultKey;
       }
 
@@ -2370,7 +2321,6 @@ export default function SettingsPage() {
       // key, rather than lost with it; and a wrong backup password stops here,
       // with nothing read, instead of silently failing the re-wrap afterwards.
       if (!resealing && rotationBackupPassword) {
-        freshProfile ??= await readFreshProfile();
         const copy = await openBackupKeyCopy(
           freshProfile.settings.backup,
           rotationBackupPassword,
@@ -2753,9 +2703,12 @@ export default function SettingsPage() {
         if (reply.success && reply.data.updatedCount === named) {
           try {
             const current = await readFreshProfile();
-            const stillLive = await (
-              await loadVaultKeyFloor()
-            ).holdsCurrentVaultKey(oldVaultKey, liveWrapperOf(current), mek, user.email);
+            const stillLive = await floor.holdsCurrentVaultKey(
+              oldVaultKey,
+              liveWrapperOf(current),
+              mek,
+              user.email,
+            );
             if (stillLive) {
               copyUpdated = (await rewrapBackupAfterRotation(current, oldVaultKey)) === 'updated';
             }

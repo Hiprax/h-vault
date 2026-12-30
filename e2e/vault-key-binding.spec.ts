@@ -1,10 +1,10 @@
-import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import {
   createNoteViaUI,
   expectVaultVisible,
   lockViaUi,
   registerAndSignInViaUI,
+  rotateVaultKeyViaUI,
   signInViaUI,
   testDb,
   unlockVault,
@@ -14,9 +14,9 @@ import {
  * An account whose vault key is BOUND to an epoch and a generation, in a real browser.
  *
  * A bound wrapper is sealed with additional data and opens only with exactly that data,
- * so a reader that lost it would tell the owner their password is wrong. No client
- * creates one yet, so the wrapper is sealed again here, from the specification and not
- * through the app's code, and put into the database.
+ * so a reader that lost it would tell the owner their password is wrong. The app seals
+ * every key it stores that way; that what it sends is the specified form is
+ * `zero-knowledge.spec.ts`'s.
  *
  * What only this layer shows is the whole way round: the server's real answers, the real
  * derivation and the real file. The account has a backup password and NO backup copy of
@@ -24,7 +24,7 @@ import {
  * That a restore opens that wrapper even when the account has moved on to another key is
  * `restore-every-key.test.tsx`'s: here the live key would open the rows as well.
  *
- * The second test is a server that answers with an EARLIER wrapper: this browser, with its
+ * The second test is a server put back to a day before a rotation: this browser, with its
  * real storage, locks and lazily loaded chunk, refuses it until the person says why.
  */
 
@@ -33,56 +33,19 @@ const TEST_TIMEOUT_MS = 600_000;
 const STEP_TIMEOUT_MS = 120_000;
 /** zxcvbn score >= 3 is required by the backup-encryption setup gate. */
 const BACKUP_PASSWORD = 'correct horse battery staple';
-const BINDING = { epochId: 'Ab-dEfGhIjKlMnOp_rStUv', generation: 3 };
 const KEPT = 'Kept note';
 const LOST = 'Lost note';
 
-/**
- * Seals the account's stored vault key again, bound, and drops the backup's copy of it.
- * Answers the unbound wrapper it replaced, as an older database would still hold it.
- */
-async function bindStoredVaultKey(
-  email: string,
-  password: string,
-): Promise<Record<'encryptedVaultKey' | 'vaultKeyIv' | 'vaultKeyTag', string>> {
-  const users = (await testDb()).collection('users');
-  const user = await users.findOne({ email });
-  const field = (name: string): Buffer => Buffer.from(String(user?.[name]), 'base64');
-
-  const mek = pbkdf2Sync(password, email, 600_000, 64, 'sha256').subarray(0, 32);
-  const opened = createDecipheriv('aes-256-gcm', mek, field('vaultKeyIv'));
-  opened.setAuthTag(field('vaultKeyTag'));
-  const vaultKey = Buffer.concat([opened.update(field('encryptedVaultKey')), opened.final()]);
-
-  const iv = randomBytes(12);
-  const sealed = createCipheriv('aes-256-gcm', mek, iv);
-  sealed.setAAD(
-    Buffer.from(`hvault/vault-key/v2|${BINDING.epochId}|${String(BINDING.generation)}`),
-  );
-  const encrypted = Buffer.concat([sealed.update(vaultKey), sealed.final()]);
-
-  const { modifiedCount } = await users.updateOne(
-    { email },
-    {
-      $set: {
-        encryptedVaultKey: encrypted.toString('base64'),
-        vaultKeyIv: iv.toString('base64'),
-        vaultKeyTag: sealed.getAuthTag().toString('base64'),
-        vaultKeyBinding: { ...BINDING, iv: iv.toString('base64') },
-      },
-      $unset: {
-        'settings.backup.bwkEncryptedVaultKey': '',
-        'settings.backup.bwkVaultKeyIv': '',
-        'settings.backup.bwkVaultKeyTag': '',
-      },
-    },
-  );
-  expect(modifiedCount).toBe(1);
-  return {
-    encryptedVaultKey: String(user?.['encryptedVaultKey']),
-    vaultKeyIv: String(user?.['vaultKeyIv']),
-    vaultKeyTag: String(user?.['vaultKeyTag']),
-  };
+/** Rotates the vault key from the vault page, which leaves the backup without a copy of it. */
+async function rotate(page: Page, email: string, password: string): Promise<void> {
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await rotateVaultKeyViaUI(page, password);
+  const user = await (await testDb()).collection('users').findOne({ email });
+  // The second key of the epoch the registration began.
+  const binding = user?.['vaultKeyBinding'] as { epochId: string; generation: number; iv: string };
+  expect(binding.epochId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(binding).toMatchObject({ generation: 1, iv: String(user?.['vaultKeyIv']) });
+  expect(user?.['settings']).not.toHaveProperty('backup.bwkEncryptedVaultKey');
 }
 
 const noteNamed = (page: Page, name: string) =>
@@ -121,9 +84,9 @@ test('an account with a bound vault key signs in, unlocks, and restores its own 
     timeout: STEP_TIMEOUT_MS,
   });
 
-  await bindStoredVaultKey(email, password);
+  await rotate(page, email, password);
 
-  await test.step('the browser that was already signed in locks and unlocks', async () => {
+  await test.step('the browser that rotated it locks and unlocks', async () => {
     await page.getByRole('link', { name: 'Vault', exact: true }).click();
     await expect(page).toHaveURL(/\/vault$/);
     await lockViaUi(page);
@@ -186,21 +149,27 @@ test('a browser refuses an earlier vault key until its owner says the server was
   testInfo.setTimeout(TEST_TIMEOUT_MS);
   const { email, password } = await registerAndSignInViaUI(page);
   await createNoteViaUI(page, KEPT);
-  const earlier = await bindStoredVaultKey(email, password);
+  const users = (await testDb()).collection('users');
+  const items = (await testDb()).collection('vault_items');
+  const earlier = (await users.findOne({ email }))!;
+  const earlierItems = await items.find({ userId: earlier._id }).toArray();
+  expect(earlierItems).toHaveLength(1);
+  await rotate(page, email, password);
 
-  await test.step('it accepts the bound key', async () => {
+  await test.step('it accepts the new key', async () => {
+    await page.getByRole('link', { name: 'Vault', exact: true }).click();
     await lockViaUi(page);
     await unlockVault(page, password);
     await expectVaultVisible(page);
     await expect(noteNamed(page, KEPT)).toBeVisible({ timeout: 60_000 });
   });
 
-  const users = (await testDb()).collection('users');
-  const { modifiedCount } = await users.updateOne(
-    { email },
-    { $set: earlier, $unset: { vaultKeyBinding: '' } },
-  );
+  // The account as it was before the rotation, key and entries, as a database backup holds
+  // it. The same master password opens all of it.
+  const { modifiedCount } = await users.replaceOne({ _id: earlier._id }, earlier);
   expect(modifiedCount).toBe(1);
+  await items.deleteMany({ userId: earlier._id });
+  await items.insertMany(earlierItems);
 
   // Every list the page asks for from here on: a refused key opens none.
   const listed: string[] = [];

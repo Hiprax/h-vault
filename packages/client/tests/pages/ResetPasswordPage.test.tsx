@@ -247,8 +247,7 @@ describe('ResetPasswordPage - zxcvbn strength enforcement', () => {
     await waitFor(() => {
       expect(resetPasswordApi).toHaveBeenCalled();
     });
-    // The new wrapper goes out in the plain form, with no binding named: this client
-    // opens bound wrappers and does not seal one yet.
+    // The new wrapper starts an epoch of its own, and its IV travels inside the binding.
     expect(vi.mocked(resetPasswordApi).mock.calls).toEqual([
       [
         {
@@ -256,7 +255,11 @@ describe('ResetPasswordPage - zxcvbn strength enforcement', () => {
           email: 'user@example.com',
           newAuthHash: 'hash',
           newEncryptedVaultKey: 'enc',
-          newVaultKeyIv: 'iv',
+          newVaultKeyBinding: {
+            epochId: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/) as string,
+            generation: 0,
+            iv: 'iv',
+          },
           newVaultKeyTag: 'tag',
         },
       ],

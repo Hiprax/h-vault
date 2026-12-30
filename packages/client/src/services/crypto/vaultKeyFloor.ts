@@ -16,12 +16,17 @@
  * Only the account's LIVE wrapper raises it, once it has opened: at sign-in, at the second
  * factor, at unlock, and after this device's own rotation. Everything else only asks.
  *
+ * It also numbers the keys this device seals ({@link nextBindings}): each comes after every
+ * generation known here, so that the key it replaces is an older one everywhere.
+ *
  * Reached only through `lib/lazyVaultKeyFloor.ts`; the offer to accept a restored server
  * travels in the same chunk.
  */
 import {
   vaultKeyBindingSchema,
   verifyUnlockResultSchema,
+  type IUserProfile,
+  type VaultKeyBinding,
   type VerifyUnlockResult,
 } from '@hvault/shared';
 import { z } from '@hvault/shared/zod';
@@ -35,6 +40,8 @@ import {
   holdsAccountVaultKey,
   liveWrapperOf,
   openVaultKey,
+  pendingWrapperOf,
+  wrapVaultKey,
   type WrappedVaultKey,
 } from './accountVaultKey.js';
 import { cryptoService } from './cryptoService.js';
@@ -55,6 +62,8 @@ export const VAULT_KEY_REFUSALS = {
     'Your current vault key did not open, so the interrupted rotation was not used and nothing was changed. Sign out and sign in again, then try once more.',
   notChecked:
     'Your vault key could not be checked with the server, so the vault stays locked. Check your connection and try again.',
+  notCheckedOpen:
+    'Your vault key could not be checked with the server, so nothing was changed. Check your connection and try again.',
   keptIsOlder:
     'Your current vault key could not be read from the server, so the vault stays locked. Try again in a moment.',
 } as const;
@@ -337,4 +346,171 @@ export async function openPendingVaultKey(
 /** Remembers a wrapper that this device has made the account's live one. */
 export async function rememberVaultKey(wrapper: WrappedVaultKey, email: string): Promise<void> {
   await admit(await describe(wrapper), email);
+}
+
+/**
+ * Reads the account and judges it, and, before a server is accused of going back, does
+ * both once more: another tab can have rotated between the answer and the judgement, and
+ * an honest server would be reported as showing an older key. Everything the caller takes
+ * from the account has to come from the answer returned here, never from the first one.
+ *
+ * `unread` may name another error for a second read that failed.
+ */
+export async function lookTwice<Account, Verdict>(
+  read: () => Promise<Account>,
+  judge: (account: Account) => Promise<Verdict>,
+  unread?: (error: unknown) => unknown,
+): Promise<{ account: Account; verdict: Verdict }> {
+  const first = await read();
+  try {
+    return { account: first, verdict: await judge(first) };
+  } catch (error) {
+    if (!(error instanceof VaultKeyRollbackError)) throw error;
+  }
+  let second: Account;
+  try {
+    second = await read();
+  } catch (error) {
+    if (isSessionOwnershipError(error)) throw error;
+    const thrown: unknown =
+      unread?.(error) ??
+      new VaultKeyCheckError(VAULT_KEY_REFUSALS.notCheckedOpen, { cause: error });
+    throw thrown;
+  }
+  return { account: second, verdict: await judge(second) };
+}
+
+/**
+ * What the next key sealed for this account is bound to: the epoch of `live`, the
+ * account's own wrapper, and the generation after every one known here. That is `live`'s,
+ * that of `pending` (an interrupted rotation's wrapper that has OPENED: what one says of
+ * itself is only a claim until then), the newest accepted and the highest ever sealed on
+ * this device, in whatever epoch. `pending` in the answer is one above that: where a
+ * password change puts the interrupted rotation it carries, which must follow the new key
+ * to be finished later.
+ *
+ * The highest number handed out is remembered BEFORE the caller sends anything, under the
+ * same lock as every other change of the floor: a request whose answer is lost may have
+ * been stored, and the next key must not repeat its number. Nothing else of the floor
+ * moves, because only a key the account is on raises it. On a device that remembers
+ * nothing, `live`, which the caller has opened and judged, is its first sight of the
+ * account.
+ */
+async function nextBindings(
+  live: WrappedVaultKey,
+  pending: WrappedVaultKey | null,
+  email: string,
+  carriesPending: boolean,
+): Promise<{ live: VaultKeyBinding; pending: VaultKeyBinding }> {
+  const [shown, key] = await Promise.all([describe(live), storageKeyFor(email)]);
+  return withBrowserLock(FLOOR_LOCK, () => {
+    const floor = readFloor(key) ?? floorAt(null, shown);
+    const next =
+      Math.max(
+        shown.generation,
+        pending?.binding?.generation ?? 0,
+        floor.generation,
+        floor.highestMinted,
+      ) + 1;
+    // Past this no number is higher than another, and a floor that held one would not parse.
+    if (!Number.isSafeInteger(next + 1)) throw new Error('No further vault key can be numbered');
+    writeFloor(key, { ...floor, highestMinted: carriesPending ? next + 1 : next });
+    const { epochId } = shown;
+    return Promise.resolve({
+      live: { epochId, generation: next },
+      pending: { epochId, generation: next + 1 },
+    });
+  });
+}
+
+/**
+ * What the new key of a rotation is bound to. `account` has been judged: its live wrapper
+ * opened with `mek` and is not an older one. An interrupted rotation it still shows is
+ * being abandoned; its number counts only if it opens, so that one that does not, for
+ * which abandoning is the way out, neither decides the next number nor stops the rotation.
+ */
+export async function bindingForRotation(
+  account: IUserProfile,
+  mek: CryptoKey,
+  email: string,
+): Promise<VaultKeyBinding> {
+  let pending = pendingWrapperOf(account);
+  if (pending !== null) {
+    try {
+      await cryptoService.clearCryptoKey(await openVaultKey(pending, mek));
+    } catch {
+      pending = null;
+    }
+  }
+  return (await nextBindings(liveWrapperOf(account), pending, email, false)).live;
+}
+
+/** What a password change found of the account's keys, and sealed under the new password. */
+export type NewPasswordWrappers =
+  | {
+      kind: 'sealed';
+      live: WrappedVaultKey;
+      /** An interrupted rotation's, carried across; `null` when the account shows none. */
+      pending: WrappedVaultKey | null;
+      /** The account's version of the vault key in `live`. */
+      vaultKeyVersion: number;
+    }
+  /** The account is on another key at the version this session knows: a password reset. */
+  | { kind: 'replaced' }
+  /** `current` does not open the account's wrapper. */
+  | { kind: 'unopened' };
+
+/**
+ * Seals the vault key of `account`, as just read, under a new password's key `next`, and
+ * the key of an interrupted rotation with it.
+ *
+ * It must be the account's OWN key: this session holds a superseded one after a rotation
+ * made elsewhere, and sealed as the newest generation that would be trusted from then on.
+ * So the held key is used only while the account is on it, and otherwise the account's is
+ * opened, with the key `current` of the password just typed: a password changed elsewhere
+ * leaves the session's own behind. For the same reason nothing is sealed when `current`
+ * opens nothing.
+ *
+ * THROWS a {@link VaultKeyRollbackError} when the account shows an older key, and what the
+ * interrupted rotation's wrapper throws when it does not open: carrying nothing would
+ * lose the entries already sealed under it.
+ */
+export async function sealForNewPassword(
+  account: IUserProfile,
+  held: { vaultKey: CryptoKey; vaultKeyVersion: number },
+  { current, next }: { current: CryptoKey; next: CryptoKey },
+  email: string,
+): Promise<NewPasswordWrappers> {
+  const live = liveWrapperOf(account);
+  // An account with no stored version has never rotated, so `0`.
+  const vaultKeyVersion = account.vaultKeyVersion ?? 0;
+  const pending = account.interruptedRotation === true ? pendingWrapperOf(account) : null;
+  const opened: CryptoKey[] = [];
+  try {
+    let vaultKey = held.vaultKey;
+    try {
+      if (!(await holdsCurrentVaultKey(vaultKey, live, current, email))) {
+        if (vaultKeyVersion === held.vaultKeyVersion) return { kind: 'replaced' };
+        vaultKey = await openCurrentVaultKey(live, current, email);
+        opened.push(vaultKey);
+      }
+    } catch (error) {
+      if (error instanceof VaultKeyRollbackError) throw error;
+      return { kind: 'unopened' };
+    }
+    let pendingKey: CryptoKey | null = null;
+    if (pending !== null) {
+      pendingKey = await openPendingVaultKey(pending, live, current, email);
+      opened.push(pendingKey);
+    }
+    const bindings = await nextBindings(live, pending, email, pendingKey !== null);
+    return {
+      kind: 'sealed',
+      live: await wrapVaultKey(vaultKey, next, bindings.live),
+      pending: pendingKey && (await wrapVaultKey(pendingKey, next, bindings.pending)),
+      vaultKeyVersion,
+    };
+  } finally {
+    for (const key of opened) await cryptoService.clearCryptoKey(key);
+  }
 }

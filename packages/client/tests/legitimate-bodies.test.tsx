@@ -79,7 +79,11 @@ vi.mock('../src/hooks/useUserSettings', () => ({
 
 import { useAuthStore } from '../src/stores/authStore';
 import { useVaultStore } from '../src/stores/vaultStore';
-import { wrapVaultKey, type WrappedVaultKey } from '../src/services/crypto/accountVaultKey';
+import {
+  newEpoch,
+  wrapVaultKey,
+  type WrappedVaultKey,
+} from '../src/services/crypto/accountVaultKey';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { encryptVaultField } from '../src/services/crypto/vaultField';
 import { deriveWrapKey, wrapDek } from '../src/services/crypto/documentCryptoService';
@@ -238,6 +242,7 @@ const profile = () => ({
   encryptedVaultKey: wrapper.encrypted,
   vaultKeyIv: wrapper.iv,
   vaultKeyTag: wrapper.tag,
+  vaultKeyBinding: wrapper.binding,
   vaultKeyVersion: 4,
   interruptedRotation: false,
   kdfIterations: 600_000,
@@ -297,7 +302,7 @@ beforeEach(async () => {
   );
   mek = await digestKey('mek:MasterPassword1!');
   vaultKey = await cryptoService.importVaultKey(cryptoService.generateVaultKey());
-  wrapper = await wrapVaultKey(vaultKey, mek);
+  wrapper = await wrapVaultKey(vaultKey, mek, newEpoch());
   mocks.get.mockImplementation(answerGet);
   mocks.post.mockResolvedValue({ data: { success: true, data: {} } });
   mocks.put.mockResolvedValue({ data: { success: false } });
@@ -358,13 +363,14 @@ describe('a full account fits the limits of the two 30 MB routes', () => {
     const body = sentTo(mocks.post, '/vault/items/bulk-reencrypt');
     expect(findJsonStructureProblem(body, LARGE_JSON_LIMITS)).toBeNull();
     // The whole account is in it, every item with its full history: an object per row,
-    // an array and ten objects per history, three arrays and the body itself.
+    // an array and ten objects per history, three arrays, what the new key is bound to
+    // and the body itself.
     const { containers, commas } = measure(body);
     expect(containers).toBe(
       MAX_ITEMS_PER_USER * (2 + PASSWORD_HISTORY_MAX) +
         MAX_FOLDERS_PER_USER +
         MAX_DOCUMENTS_PER_ROTATION +
-        4,
+        5,
     );
     expect(commas).toBeGreaterThan(500_000);
   }, 240_000);

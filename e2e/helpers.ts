@@ -763,6 +763,15 @@ export async function readSampleExport(page: Page): Promise<void> {
   await expect(page.getByText(/Nothing here is saved yet/i)).toBeVisible();
 }
 
+/** Rotates the vault key from the open Settings page, and waits for its own success toast. */
+export async function rotateVaultKeyViaUI(page: Page, password: string): Promise<void> {
+  await page.getByRole('button', { name: 'Rotate Key' }).click();
+  await expect(page.getByRole('dialog', { name: 'Rotate Vault Key' })).toBeVisible();
+  await page.locator('#rotation-password').fill(password);
+  await page.getByRole('button', { name: 'Confirm Rotation' }).click();
+  await expect(page.getByText('Vault key rotated successfully')).toBeVisible({ timeout: 180_000 });
+}
+
 /**
  * Unlocks the vault via the unlock screen.
  *

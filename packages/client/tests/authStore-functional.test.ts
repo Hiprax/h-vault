@@ -271,15 +271,22 @@ describe('authStore.register', () => {
     expect(cryptoService.importVaultKey).toHaveBeenCalledWith(mockVaultKeyBuffer);
     // Raw vault key cleared after import
     expect(cryptoService.clearKey).toHaveBeenCalledWith(mockVaultKeyBuffer);
-    // encryptVaultKey called with imported CryptoKey and MEK
-    expect(cryptoService.encryptVaultKey).toHaveBeenCalledWith(mockVaultKeyCK, mockMek);
+    // encryptVaultKey called with imported CryptoKey, MEK and the epoch the account starts in
+    expect(cryptoService.encryptVaultKey).toHaveBeenCalledTimes(1);
+    const [key, mek, additionalData] = vi.mocked(cryptoService.encryptVaultKey).mock.calls[0]!;
+    expect([key, mek]).toEqual([mockVaultKeyCK, mockMek]);
+    const { vaultKeyBinding } = vi.mocked(registerApi).mock.calls[0]![0];
+    expect(vaultKeyBinding?.epochId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(new TextDecoder().decode(additionalData)).toBe(
+      `hvault/vault-key/v2|${String(vaultKeyBinding?.epochId)}|0`,
+    );
 
     // registerApi called with full payload
     expect(registerApi).toHaveBeenCalledWith({
       email: 'user@example.com',
       authHash: 'mock-auth-hash',
       encryptedVaultKey: 'encrypted-vk',
-      vaultKeyIv: 'vk-iv',
+      vaultKeyBinding: { epochId: vaultKeyBinding?.epochId, generation: 0, iv: 'vk-iv' },
       vaultKeyTag: 'vk-tag',
       kdfIterations: 600_000,
       kdfAlgorithm: 'PBKDF2',

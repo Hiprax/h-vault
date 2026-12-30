@@ -9,7 +9,9 @@
  * module calls `cryptoService`'s vault-key functions (`vault-key-wrapper-calls.test.ts`):
  * one that did would work on every unbound account and lose a bound one its vault.
  *
- * This client READS both forms and still seals only the unbound one.
+ * Every wrapper sealed here is bound. An unbound one, from an older version, still opens.
+ * Registration and a password reset start an epoch of their own ({@link newEpoch}); which
+ * generation a rotation or a password change takes is decided in `vaultKeyFloor.ts`.
  *
  * {@link holdsAccountVaultKey} answers whether the key a session holds is the account's
  * current one, and its callers ask for different reasons. A re-seal must prove it before
@@ -26,6 +28,9 @@ import {
   type VaultKeyBinding,
 } from '@hvault/shared';
 import { cryptoService } from './cryptoService';
+
+/** An epoch's random bytes: 22 characters of unpadded base64url. */
+const EPOCH_BYTES = 16;
 
 /** The account's stored wrapper: the vault key sealed under the master key. */
 export interface WrappedVaultKey {
@@ -69,6 +74,30 @@ export function pendingWrapperOf(profile: {
   return { encrypted, iv, tag, binding };
 }
 
+/** The start of an epoch: a registration, or a password reset, which replaces the key. */
+export function newEpoch(): VaultKeyBinding {
+  const random = crypto.getRandomValues(new Uint8Array(EPOCH_BYTES));
+  const epochId = btoa(String.fromCharCode(...random))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replaceAll('=', '');
+  return { epochId, generation: 0 };
+}
+
+/**
+ * The bytes a wrapper is sealed with, and has to be opened with again, for `binding`:
+ * one definition for both. THROWS on a malformed one, so that none is ever sealed under
+ * a binding no reader would accept, nor read as "unbound".
+ */
+function bindingBytes(binding: VaultKeyBinding): BufferSource {
+  const parsed = vaultKeyBindingSchema.safeParse(binding);
+  if (!parsed.success) {
+    throw new Error('Failed to decrypt vault key. The vault key data is corrupted.');
+  }
+  const { epochId, generation } = parsed.data;
+  return new TextEncoder().encode(`hvault/vault-key/v2|${epochId}|${String(generation)}`);
+}
+
 /**
  * The raw vault key inside `wrapper`, for the caller to clear; {@link openVaultKey} hands
  * out a key instead. THROWS when it does not open under `mek`.
@@ -81,15 +110,7 @@ export async function openRawVaultKey(
   mek: CryptoKey,
 ): Promise<ArrayBuffer> {
   if (binding === undefined) return cryptoService.decryptVaultKey(encrypted, iv, tag, mek);
-  const parsed = vaultKeyBindingSchema.safeParse(binding);
-  if (!parsed.success) {
-    throw new Error('Failed to decrypt vault key. The vault key data is corrupted.');
-  }
-  const { epochId, generation } = parsed.data;
-  const additionalData = new TextEncoder().encode(
-    `hvault/vault-key/v2|${epochId}|${String(generation)}`,
-  );
-  return cryptoService.decryptVaultKey(encrypted, iv, tag, mek, additionalData);
+  return cryptoService.decryptVaultKey(encrypted, iv, tag, mek, bindingBytes(binding));
 }
 
 /** The vault key inside `wrapper`. Its raw bytes are cleared on every path. */
@@ -102,18 +123,25 @@ export async function openVaultKey(wrapper: WrappedVaultKey, mek: CryptoKey): Pr
   }
 }
 
-/** Seals `vaultKey` under `mek`. */
-export async function wrapVaultKey(vaultKey: CryptoKey, mek: CryptoKey): Promise<WrappedVaultKey> {
-  const { encrypted, iv, tag } = await cryptoService.encryptVaultKey(vaultKey, mek);
-  return { encrypted, iv, tag, binding: undefined };
+/** Seals `vaultKey` under `mek`, bound to `binding`. */
+export async function wrapVaultKey(
+  vaultKey: CryptoKey,
+  mek: CryptoKey,
+  binding: VaultKeyBinding,
+): Promise<WrappedVaultKey> {
+  const sealed = await cryptoService.encryptVaultKey(vaultKey, mek, bindingBytes(binding));
+  const { encrypted, iv, tag } = sealed;
+  return { encrypted, iv, tag, binding };
 }
 
-/** A fresh vault key, and its wrapper under `mek`. */
+/** A fresh vault key, and its wrapper under `mek`, bound to `binding`. */
 export async function mintVaultKey(
   mek: CryptoKey,
+  binding: VaultKeyBinding,
 ): Promise<{ vaultKey: CryptoKey; wrapper: WrappedVaultKey }> {
-  const { newVaultKey, encrypted, iv, tag } = await cryptoService.rotateVaultKey(mek);
-  return { vaultKey: newVaultKey, wrapper: { encrypted, iv, tag, binding: undefined } };
+  const minted = await cryptoService.rotateVaultKey(mek, bindingBytes(binding));
+  const { newVaultKey, encrypted, iv, tag } = minted;
+  return { vaultKey: newVaultKey, wrapper: { encrypted, iv, tag, binding } };
 }
 
 /** Whether two wrappers are the same one: every byte, and what it is bound to. */

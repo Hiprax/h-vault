@@ -14,8 +14,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { Mock } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
+import type { BulkReEncryptInput, VaultKeyBinding } from '@hvault/shared';
 import { loadSettingsLazyModules } from './settingsLazyModules';
 import { loadBeforeTests } from './support/loadBeforeTests';
+import { settleBusyPage, WORK_END_LIMIT_MS } from './support/settlePage';
 
 const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
@@ -84,6 +86,7 @@ interface Wrapper {
   encrypted: string;
   iv: string;
   tag: string;
+  binding?: VaultKeyBinding;
 }
 interface Toast {
   title: string;
@@ -119,6 +122,7 @@ const profile = () => ({
       encryptedVaultKey: stored.wrapper.encrypted,
       vaultKeyIv: stored.wrapper.iv,
       vaultKeyTag: stored.wrapper.tag,
+      vaultKeyBinding: stored.wrapper.binding,
       vaultKeyVersion: stored.vaultKeyVersion,
       interruptedRotation: false,
       kdfIterations: 600_000,
@@ -135,11 +139,13 @@ const profile = () => ({
 });
 
 /** Commits the rotation a request names; the copy goes with the key it was made of. */
-function commit(body: Record<string, string>): void {
+function commit(body: BulkReEncryptInput): void {
+  const { iv, ...binding } = body.newVaultKeyBinding!;
   stored.wrapper = {
-    encrypted: body.newEncryptedVaultKey!,
-    iv: body.newVaultKeyIv!,
-    tag: body.newVaultKeyTag!,
+    encrypted: body.newEncryptedVaultKey,
+    iv,
+    tag: body.newVaultKeyTag,
+    binding,
   };
   stored.vaultKeyVersion += 1;
   const {
@@ -155,6 +161,8 @@ beforeAll(loadSettingsLazyModules);
 loadBeforeTests(() => import('../src/pages/SettingsPage'));
 
 beforeEach(async () => {
+  // Every test starts on an account of its own; this device must not remember the last one.
+  localStorage.clear();
   vi.spyOn(cryptoService, 'deriveKeys').mockImplementation(async (password) => ({
     masterEncryptionKey: await digestKey(`mek:${password}`),
     authKey: new TextEncoder().encode(password).buffer as ArrayBuffer,
@@ -186,7 +194,7 @@ beforeEach(async () => {
     },
   };
   mocks.getProfile.mockImplementation(() => Promise.resolve(profile()));
-  mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+  mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
     commit(body);
     return Promise.resolve({ data: { success: true, data: { updatedCount: 0 } } });
   });
@@ -229,13 +237,20 @@ async function rotate(options: { backupPassword?: string } = {}): Promise<Toast[
     });
   }
   // Real Web Crypto settles outside React's view, so the whole rotation runs inside one
-  // `act`. Its own report is the last thing it says.
+  // `act`. Its own report is the last thing it says; how long that takes depends on the
+  // machine, so the limit only guards against a hang.
   await act(async () => {
     fireEvent.click(screen.getByText('Confirm Rotation'));
-    await vi.waitFor(() => {
-      expect(toasts().map(({ title }) => title)).toContain(ROTATED);
-    });
+    await vi.waitFor(
+      () => {
+        expect(toasts().map(({ title }) => title)).toContain(ROTATED);
+      },
+      { timeout: WORK_END_LIMIT_MS },
+    );
   });
+  // A committed rotation remembers its key in the background. Left running, that would land
+  // in the next test, whose account has the same address, and make its key an older one.
+  await settleBusyPage();
   return toasts();
 }
 const toasts = (): Toast[] => mocks.toast.mock.calls.map(([toast]) => toast as Toast);
@@ -270,7 +285,7 @@ describe('a rotation whose backup copy could not be written again', () => {
   });
 
   it('warns when the backup password was replaced elsewhere during the rotation', async () => {
-    mocks.bulkReEncrypt.mockImplementation(async (body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation(async (body: BulkReEncryptInput) => {
       commit(body);
       const other = await cryptoService.encryptBWK(
         cryptoService.generateBWK(),
@@ -292,7 +307,7 @@ describe('a rotation whose backup copy could not be written again', () => {
     ['fails', () => Promise.reject(new Error('offline'))],
     ['is not a success', () => Promise.resolve({ data: { success: false } })],
   ])('warns when the account read after the commit %s', async (_case, answer) => {
-    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
       commit(body);
       mocks.getProfile.mockImplementation(answer);
       return Promise.resolve({ data: { success: true } });
@@ -303,7 +318,7 @@ describe('a rotation whose backup copy could not be written again', () => {
   });
 
   it('warns after a rotation whose reply was lost, too', async () => {
-    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
       commit(body);
       return Promise.reject(
         Object.assign(new Error('Network Error'), { isAxiosError: true, code: 'ERR_NETWORK' }),
@@ -334,7 +349,7 @@ describe('a rotation that another browser follows with its own before the accoun
 
   /** The other browser's rotation, committed right after this page's own. */
   function followWith(part: Partial<Wrapper>): void {
-    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
       commit(body);
       stored.wrapper = { ...stored.wrapper, ...part };
       stored.vaultKeyVersion += 1;
@@ -386,7 +401,7 @@ describe('a rotation without the backup password', () => {
   });
 
   it('asks for it when the account read after the commit fails', async () => {
-    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
       commit(body);
       mocks.getProfile.mockRejectedValue(new Error('offline'));
       return Promise.resolve({ data: { success: true } });
@@ -416,7 +431,7 @@ describe('a rotation with nothing to warn about', () => {
     ['that cannot be read after the commit', true],
   ])('says nothing about backups to an account without them, %s', async (_case, unreadable) => {
     stored.backup = { enabled: false, scheduleHour: 3, backupEmails: [], isConfigured: false };
-    mocks.bulkReEncrypt.mockImplementation((body: Record<string, string>) => {
+    mocks.bulkReEncrypt.mockImplementation((body: BulkReEncryptInput) => {
       commit(body);
       if (unreadable) mocks.getProfile.mockRejectedValue(new Error('offline'));
       return Promise.resolve({ data: { success: true } });

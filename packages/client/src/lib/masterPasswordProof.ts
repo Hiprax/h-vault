@@ -65,8 +65,10 @@ export async function proveMasterPasswordForHeldKey(
  *
  * Asked before a request that stores a wrapper, for what the server cannot see: a
  * password reset replaces the vault key, and a password change the master key, and
- * neither moves the version the request names. `rotated` is the case the server does
- * see: a rotation moved the version, and the request is refused by number.
+ * neither moves the version the request names. `rotated` is the case an honest server does
+ * see: a rotation moved the version, and it refuses the request by number. Only the
+ * backup's copy of the key is left to that; a rotation stops at every answer but
+ * `current`, because its key would be trusted from then on.
  *
  * THROWS what {@link isVaultKeyRefusal} knows when the account presents an older key than
  * this device has accepted, whatever version it names: a restored server's differs too.

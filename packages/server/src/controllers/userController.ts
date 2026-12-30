@@ -39,6 +39,7 @@ import {
 import {
   WRAPPER_BINDING_FIELDS,
   assertBindingKept,
+  assertPendingFollowsLive,
   honouredBinding,
   newLiveWrapper,
   sentWrapper,
@@ -697,6 +698,7 @@ export const changePassword = catchAsync(async (req: Request, res: Response): Pr
     // wrap again and send the same form once more, where only a reload helps.
     if (stored) {
       assertBindingKept(stored, carriedPending ? [newWrapper, carriedPending] : [newWrapper]);
+      if (carriedPending) assertPendingFollowsLive(newWrapper, carriedPending);
     }
 
     // `assertVaultKeyVersion` and NOT `resolveVaultKeyVersion`, for the reason

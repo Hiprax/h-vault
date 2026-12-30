@@ -1447,8 +1447,12 @@ Taking the wrapped key from the server at unlock adds no trust that signing in d
 give it. The wrapper opens only under a key derived from the master password, so a server can at
 most hand back a wrapper this account's own browsers once sent it, an older one or one from a
 rotation that never finished, bringing that vault key back into use for new writes. It could
-already do exactly that at every sign-in and every cold-start resume, which have always taken the
-wrapper from the server.
+already try exactly that at every sign-in and every cold-start resume, which have always taken the
+wrapper from the server. Once version 0.24.0 or newer has stored the account's vault key (at
+registration, or at the next new rotation, password change or reset), a device that has accepted that
+key refuses an earlier one in all of these places. Before that, and on a device that has nothing to
+compare with, an earlier one is not noticed; nor is one from before a reset to the same password, on a
+device that first saw the account after it.
 
 An older session matters when it writes, too. Each sign-in and each unlock is therefore told which
 generation of the vault key it received, and a write that seals anything under that key says
@@ -1493,16 +1497,16 @@ five minutes the lock lasts, usually because the storage service is that slow to
 and an entry the database saves late, after its answer was lost (see **An upload whose answer is lost**
 below).
 
-**Changing your master password is the second, and it is the one that could cost the whole
-vault.** That operation does not create a wrapper beside the existing one; it replaces it. It
-re-wraps the vault key the browser is holding under a key derived from the new password, and the
-result becomes the account's only stored copy. A wrapper is opaque to the server, so a wrapper
-built from a superseded vault key is indistinguishable from a correct one by inspection: stored,
-it destroys the only copy of the live key and every item, folder, note and document in the
-account becomes permanently undecryptable, with no recovery anywhere. The generation check is
-what makes that refusable. A change attempted while a rotation is still being processed is
-refused as well, and the two controls in the interface hold each other back so neither can be
-started while the other runs.
+**Changing your master password is the second, and it is the one that could cost the whole vault.**
+That operation does not create a wrapper beside the existing one; it replaces it. It re-wraps the
+account's vault key (the one the browser holds, or, after a rotation made elsewhere, the current one
+read from the account) under a key derived from the new password, and the result becomes the
+account's only stored copy. A wrapper is opaque to the server, so a wrapper built from a superseded
+vault key is indistinguishable from a correct one by inspection: stored, it destroys the only copy
+of the live key and every item, folder, note and document in the account becomes permanently
+undecryptable, with no recovery anywhere. The generation check is what makes that refusable. A
+change attempted while a rotation is still being processed is refused as well, and the two controls
+in the interface hold each other back so neither can be started while the other runs.
 
 The two also replace the same stored value from opposite directions — one re-wraps the existing
 vault key under a new password, the other stores a new vault key wrapped under the current one —

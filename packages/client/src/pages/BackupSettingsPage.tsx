@@ -45,6 +45,7 @@ import { liveWrapperOf, openRawVaultKey } from '../services/crypto/accountVaultK
 import { cryptoService } from '../services/crypto/cryptoService';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
+import { loadVaultKeyFloor } from '../lib/lazyVaultKeyFloor';
 import { judgeHeldKey } from '../lib/masterPasswordProof';
 import { isVaultKeyRefusal } from '../services/auth/unlockFailures';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
@@ -126,11 +127,16 @@ async function sealHeldKeyForBackup(
 }> {
   const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
   if (!vaultKey) throw new Error('Vault is locked');
-  const { data: account } = await getProfileApi();
-  if (!account.success) throw new Error('The account could not be read');
-  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek, email)) === 'replaced') {
-    throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
-  }
+  const floor = await loadVaultKeyFloor();
+  const { verdict } = await floor.lookTwice(
+    async () => {
+      const { data: account } = await getProfileApi();
+      if (!account.success) throw new Error('The account could not be read');
+      return account.data;
+    },
+    (account) => judgeHeldKey(vaultKey, vaultKeyVersion, account, mek, email),
+  );
+  if (verdict === 'replaced') throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
   return { copy: await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk), vaultKeyVersion };
 }
 

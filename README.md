@@ -1022,6 +1022,9 @@ then `docker compose up -d --wait` on the server, which builds only the database
 
 #### Update
 
+Save the database and the document storage first (see below). An update cannot always be undone
+without them: see [Roll back](#roll-back).
+
 ```bash
 git fetch --tags
 git checkout v<new version>
@@ -1050,6 +1053,25 @@ downtime window** while the containers are recreated.
 
 #### Roll back
 
+> **Read this before you go back to a version before 0.24.0: it cannot open every vault.** Since 0.24.0
+> a vault key is stored in a form that older versions do not know: for every account created since
+> then, and for every account whose vault key was rotated, or whose master password was changed or
+> reset, since then. On an older version such a vault does not open, even with the right master
+> password. Nothing is lost by that alone. There are two ways out:
+>
+> - **Update to 0.24.0 or newer again.** Every vault opens as before.
+> - **Go back to the database and the document storage, both saved before the update.** Everything saved
+>   since is left out. Do this **before** you switch to the older version, because older versions lack the
+>   command that ends the restored sessions: with 0.24.0 or newer checked out and named in
+>   `HVAULT_VERSION` (switch back to it first if you have already left it), run the block under
+>   [Restore](#restore) without the `docker compose up -d --wait` line of its step 4 (under PM2, without
+>   the `pm2 start` line). Then switch to the older version, as described below.
+>
+> Until then, on the older version, **nobody should reset their master password**: a reset gives the
+> account a new vault key, and the entries under the old one are lost. And **nobody should abandon an
+> interrupted vault key rotation there**, even if that version says that it cannot be finished:
+> update again and finish it then. Abandoning it can lose the entries it had already re-encrypted.
+
 ```bash
 git checkout v0.20.0           # the release you want back
 # set HVAULT_VERSION=0.20.0 in .env, then:
@@ -1061,6 +1083,13 @@ registry, and usually still on the host, under their own tag, and `docker compos
 version actually serving. Releases before 0.20.0 published no images: to go back to one of them,
 use `docker compose up -d --build --wait` instead. A rollback does **not** roll the database
 back.
+
+**Under PM2** there are no images, and `HVAULT_VERSION` means nothing: switching to another version, in
+either direction, is `pm2 stop ecosystem.config.cjs`, `git checkout v<version>`, `npm ci`, and then the
+block under [PM2](#pm2-production-clustering) from `npm run build` on, which builds that version, copies
+the web app and the viewer, creates the indexes and starts it. A checkout alone changes nothing: PM2 goes
+on running what was built before. If you are switching back to 0.24.0 or newer only to run the restore
+above, stop before the `pm2 start` line.
 
 #### Back up the database AND the document storage
 
@@ -1236,7 +1265,9 @@ If `Restore finished.` is not the last line, a step failed. What to do depends o
 - **`Everything is in place, starting.` is missing:** put the cause right and run exactly what you ran
   before again, leaving out what you had left out. Do not start the application before that. If step 3
   cannot find `endSessions.js`, `HVAULT_VERSION` in `.env` names a release older than that command:
-  set it to the release of this checkout.
+  check out 0.24.0 or newer and set it to that release. (Under PM2, a missing `end-sessions` script
+  means the same: switch to 0.24.0 or newer.) If you are on your way back to an older version, switch
+  to it afterwards, as [Roll back](#roll-back) describes.
 - **`Everything is in place, starting.` is there:** do **not** run the block again. The application may
   already be in use, and a second run would throw away what was saved and uploaded since. Put the cause
   right and run only `docker compose up -d --wait`.
@@ -1248,6 +1279,16 @@ has changed a password since because it was no longer a secret. Tell your users 
 and that whatever they changed after it has to be changed again. A storage archive from before a
 change of the storage key brings the old key back in the same way: delete it again (see "Rotating
 secrets").
+
+**A device that has used a newer vault key refuses the restored one, once.** This concerns accounts
+whose vault key was rotated, or whose master password was changed or reset, after the date of the dump
+and with version 0.24.0 or newer. A browser that has opened such a vault since, and still has its site
+data, normally says that the server sent an older vault key than the device has already used. (One that
+first saw the account after a password reset may not: it does not know the earlier key.) Its user then
+chooses **My server was restored from a backup** on the sign-in or unlock screen and confirms it, once
+in each browser. Tell your users to do that **only because you really restored the server**. If nobody
+did, the message means that the server shows an old copy of the vault: nobody should confirm it before
+you have found out why.
 
 Four cases differ:
 
