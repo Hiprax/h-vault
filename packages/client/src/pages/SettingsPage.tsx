@@ -2164,6 +2164,8 @@ export default function SettingsPage() {
       // rows read with a superseded key would be sealed under the newest one. So each of
       // the three ways below proves both keys first, on the read it then goes by.
       const floor = await loadVaultKeyFloor();
+      // Loaded here, before there is a key or a request that a failed load would strand.
+      const { describeOversizedRequest } = await import('../services/vault/rotationRequest');
 
       // Step 1: the key this rotation moves TO.
       //
@@ -2661,12 +2663,9 @@ export default function SettingsPage() {
 
       // Phase 2: All re-encryptions succeeded — commit atomically to the server
       setRotationProgress(95);
-      const idempotencyKey = crypto.randomUUID();
-      if (!resealing) sentForCommit = { newVaultKey, wrapper };
-      requestSent = true;
-      const committed = await bulkReEncryptApi({
+      const request: BulkReEncryptInput = {
         authHash,
-        idempotencyKey,
+        idempotencyKey: crypto.randomUUID(),
         items: reEncryptedItems,
         folders: reEncryptedFolders,
         // Every leg is sent explicitly. A rotation must name every row the
@@ -2687,7 +2686,22 @@ export default function SettingsPage() {
         // refuses a rotation that carries one from a client that does not, since
         // only such a client would pass one through unopened.
         vaultFieldFormat: 2,
-      });
+      };
+      // The server refuses a body over its limit, so one is not sent at all. The key
+      // minted for it opens nothing; a re-seal's is the live one and stays.
+      const oversized = describeOversizedRequest(request);
+      if (oversized !== null) {
+        if (!resealing) await cryptoService.clearCryptoKey(newVaultKey);
+        toast({
+          title: `${abortedLabel}: ${oversized.reason}`,
+          description: oversized.remedy,
+          type: 'error',
+        });
+        return;
+      }
+      if (!resealing) sentForCommit = { newVaultKey, wrapper };
+      requestSent = true;
+      const committed = await bulkReEncryptApi(request);
       setRotationProgress(100);
 
       if (recovering) {

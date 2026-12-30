@@ -786,8 +786,9 @@ in front of it (step 3).
   IP is reachable from the whole internet **even behind an active `ufw deny`** — Docker's iptables
   rules are evaluated before `INPUT`.
 - A **64-bit CPU that MongoDB 8 supports** (x86 with AVX, or ARMv8.2-A: a Raspberry Pi 5 works, a
-  Pi 4 does not), **1 GB of RAM** and about **3 GB of disk** for the images. Nothing is compiled
-  on the server: every release publishes ready-built images for 64-bit x86 and 64-bit ARM.
+  Pi 4 does not), **4 GB of RAM** for everything the stack may use at its limits (**1 GB** is
+  enough for a personal or family vault) and about **3 GB of disk** for the images. Nothing is
+  compiled on the server: every release publishes ready-built images for 64-bit x86 and 64-bit ARM.
   Building them yourself instead (`--build`) needs about **1 GB of free memory**, RAM plus swap.
   [Running on a small server](#running-on-a-small-server) has the details.
 
@@ -959,16 +960,32 @@ after a quiet minute, the running stack uses about **230 MiB** of memory:
 
 | Service                      | Memory in use | Its limit |
 | ---------------------------- | ------------- | --------- |
-| `hvault-db` (MongoDB)        | about 120 MiB | 1 GiB     |
+| `hvault-db` (MongoDB)        | about 120 MiB | 2 GiB     |
 | `hvault-app`                 | about 100 MiB | 1 GiB     |
 | `hvault-s3` (object storage) | about 5 MiB   | 512 MiB   |
 | `hvault-nginx`               | about 5 MiB   | 256 MiB   |
 
-The limits are ceilings, not reservations. The heaviest things the app does, restoring a large
-backup or rotating the vault key of a full vault, use more for as long as they run, so a server
-with **1 GB of RAM and a little swap** suits a personal or family vault. The images take about
-3 GB of disk, most of it MongoDB's own image (1.3 GB) and the index bootstrap (1 GB), which carries
-the build toolchain its index script runs with; then add your data.
+The limits are ceilings, not reservations. All four together are **3.75 GiB**: 2 for the database, 1
+for the app, and 0.75 for the storage engine and Nginx. A host with 4 GB of RAM covers that whatever
+the stack is doing.
+
+**A smaller server keeps working**, and one with **1 GB of RAM and a little swap** suits a personal
+or family vault. What it cannot do is rotate the vault key of a very large vault. A rotation rewrites
+every entry in one database transaction, which MongoDB has to hold in its cache, and MongoDB takes
+that cache from the memory it finds: 256 MB with 1 GB of memory, 512 MB with 2 GB. Measured with an
+account at its limits (10,000 entries, 500 folders, 5,000 documents, a request of just under 30 MB):
+with 2 GB the rotation goes through, with 1 GB the database gives it up (a request of 20 MB still went
+through there). The app then says so after three attempts, and the vault stays as it was, under the
+key it had. Two more limits hold on any server:
+
+- **30 MB for one rotation.** A vault that would need a larger request is refused in the browser,
+  before anything is sent, with its size in the message.
+- **A vault whose entries carry very many long tags** takes far more room in the database than in the
+  request, and can be too much for 2 GB as well. Raise `mem_limit` of `hvault-db` to `3g` in a
+  `docker-compose.override.yml`, start the stack again and repeat the rotation.
+
+The images take about 3 GB of disk, most of it MongoDB's own image (1.3 GB) and the index bootstrap
+(1 GB), which carries the build toolchain its index script runs with; then add your data.
 
 **The CPU has to suit MongoDB 8**, or the database exits as it starts. From MongoDB's
 [production notes for 8.0](https://www.mongodb.com/docs/v8.0/administration/production-notes/):
@@ -983,9 +1000,10 @@ the build toolchain its index script runs with; then add your data.
   not.**
 - **32-bit systems are not supported**: there are no images for them, and no MongoDB.
 
-**Keep a little swap** (a 1 to 2 GB swap file) on a 1 GB server, as a cushion for the moments
-above. `swapon --show` lists it; a `/dev/zram…` entry is compressed RAM rather than disk, which
-helps, but shrinks exactly when memory runs out.
+**Keep a little swap** (a 1 to 2 GB swap file) on a 1 GB server, as a cushion for the heaviest
+things the app does: restoring a large backup and rotating the key of a large vault.
+`swapon --show` lists it; a `/dev/zram…` entry is compressed RAM rather than disk, which helps, but
+shrinks exactly when memory runs out.
 
 **Building from source on a small server.** If you build anyway (`--build`, or a platform with no
 published image), a cold build of all three images needs about **1 GB of free memory** at its
@@ -1490,6 +1508,12 @@ runs PM2, which is the only one that has to read the file.
 The build compiles on the host, so it needs about 1 GB of free memory, RAM plus swap (every compile
 runs one type checker, which keeps the peak there); a small server is better served by the Docker
 deployment's published images, which compile nothing.
+
+**Give MongoDB a cache of at least 512 MB** (`storage.wiredTiger.engineConfig.cacheSizeGB: 0.5`, or
+a machine with 2 GB of memory or more, where that is what it takes by itself). A vault key rotation
+is one transaction that has to fit in that cache: with less, everything works except the rotation of
+a large vault, which is refused and changes nothing. It also has to be a replica set (one member is
+enough) for the rotation to be one transaction at all.
 
 Two workers in cluster mode, each restarted past 768 MB (the limit is per worker, sized for one
 worker's full 64 MB breach-range cache plus its ordinary heap), structured logs in `logs/`. Background jobs take

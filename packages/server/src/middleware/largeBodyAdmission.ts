@@ -1,5 +1,6 @@
 import type { RequestHandler } from 'express';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER,
 } from '@hvault/shared';
@@ -40,24 +41,6 @@ const logger = createModuleLogger('large-body-admission');
  * limiter's budget, and a rate-limit store outage now answers 500 before the body
  * is read rather than after.
  */
-
-/**
- * The parser ceiling on both routes.
- *
- * NOT `MAX_RESTORE_DATA_LENGTH` (25 MiB) rounded up. A restore posts
- * `{ conflictStrategy, data: JSON.stringify(backupData) }`, so the backup document
- * travels as a JSON STRING value and every `"` inside it is escaped to `\"` on the
- * wire. A quote-dense backup (thousands of small items, each carrying a full
- * password history) is ~6-7% quotes, which inflates a body whose inner `data` is
- * still within the 25 MiB schema cap to well over 26 MB — a 413 from the parser
- * before Zod ever sees it, i.e. a backup the app produced but could not restore.
- * 30 MB keeps ~20% headroom over the inner cap and still sits below nginx's
- * `client_max_body_size 32m`, so a genuinely oversized payload is refused by the app
- * with a structured JSON error rather than by the proxy with an opaque one. A full
- * key rotation re-encrypts every item and folder in one request and is comparable
- * in size to a full backup, so it shares the number.
- */
-export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
 
 /**
  * Buffers and parses a large JSON body. ONE instance, mounted on both routes, so

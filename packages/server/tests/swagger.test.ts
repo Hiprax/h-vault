@@ -6,6 +6,7 @@ import request from 'supertest';
 import { z } from 'zod';
 import * as sharedSchemas from '@hvault/shared';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   bulkReEncryptSchema,
   APP_VERSION,
   backupChangePasswordSchema,
@@ -29,7 +30,6 @@ import app from '../src/app.js';
 import { swaggerSpec } from '../src/config/swagger.js';
 import { MAX_JSON_DEPTH } from '../src/utils/jsonStructure.js';
 import { ACCOUNT_JSON_BODY_LIMIT_BYTES } from '../src/middleware/accountBodyAdmission.js';
-import { LARGE_JSON_BODY_LIMIT_BYTES } from '../src/middleware/largeBodyAdmission.js';
 import { warnIfSwaggerEnabledInProduction } from '../src/utils/swaggerWarning.js';
 import { rowLimitMessage } from '../src/utils/vaultQuota.js';
 import { User } from '../src/models/User.js';

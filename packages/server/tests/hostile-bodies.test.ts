@@ -6,7 +6,7 @@
  * leave the gate probing a boundary that is no longer the boundary.
  */
 import { describe, it, expect } from 'vitest';
-import { MAX_RESTORE_DATA_LENGTH } from '@hvault/shared';
+import { LARGE_JSON_BODY_LIMIT_BYTES, MAX_RESTORE_DATA_LENGTH } from '@hvault/shared';
 import {
   BODY_LIMITS,
   REFUSALS,
@@ -20,7 +20,6 @@ import {
   ACCOUNT_JSON_BODY_LIMIT_BYTES,
 } from '../src/middleware/accountBodyAdmission.js';
 import { NUMBERED_FIELD_MESSAGE, TOO_DENSE_MESSAGE } from '../src/middleware/jsonStructureGuard.js';
-import { LARGE_JSON_BODY_LIMIT_BYTES } from '../src/middleware/largeBodyAdmission.js';
 import { NUMBERED_PARAMETER_MESSAGE } from '../src/middleware/parameterLimits.js';
 import { TOO_DEEP_MESSAGE } from '../src/middleware/sanitizeBody.js';
 import {

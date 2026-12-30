@@ -38,6 +38,7 @@ import {
 import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { carriesBoundField } from '../utils/vaultFieldFormat.js';
 import { supportsTransactions } from '../utils/transactionSupport.js';
+import { runRotationTransaction } from '../utils/rotationTransaction.js';
 import { sendListPage } from '../utils/listPages.js';
 import { createdRowId, isDuplicateIdError, ROW_ID_TAKEN_MESSAGE } from '../utils/rowIds.js';
 import {
@@ -155,18 +156,6 @@ const ITEM_CONTENT_FIELDS = [
 const RESEAL_KEY_MOVED_MESSAGE =
   'Reload the app, then re-seal again: the vault key this page holds is no longer the ' +
   "account's current one.";
-
-/**
- * The rotation's transaction reads at `snapshot`, so the two account totals it
- * takes (before its first write and after its last) see ONE snapshot plus its own
- * writes, and their difference is exactly the rotation's own change (F-24); at
- * `local` a transaction only "might" read from one snapshot. The write concern is
- * the deployment's default, deliberately: forcing `majority` without a time limit
- * could hold a degraded replica set's commit (and the raised fence) indefinitely.
- */
-const ROTATION_TRANSACTION_OPTIONS = {
-  readConcern: { level: 'snapshot' },
-} as const;
 
 /**
  * What a rotation (or re-seal, finish, discard) is told when a row it names was
@@ -1183,11 +1172,12 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
       try {
         const txnSession = await mongoose.startSession();
         session = txnSession;
-        await txnSession.withTransaction(async () => {
+        await runRotationTransaction(txnSession, userId, async () => {
           // The account's counted bytes as this transaction's snapshot sees them,
           // before its first write: the difference to the total after its last
           // one is exactly this rotation's own change (F-24). Snapshot read
-          // concern (below) is what makes the two totals one snapshot apart.
+          // concern (`runRotationTransaction`) is what makes the two totals one
+          // snapshot apart.
           const quotaBefore = await storedVaultBytes(userId, { session: txnSession });
 
           // Update all vault items with new encrypted data. Each write bumps the
@@ -1333,10 +1323,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             });
             throw httpErrors.conflict(credentialMovedMessage);
           }
-        }, ROTATION_TRANSACTION_OPTIONS);
+        });
       } finally {
         // Lower the fence on BOTH outcomes — a committed rotation and an aborted
-        // one (e.g. a missing item id). `withTransaction` has already committed
+        // one (e.g. a missing item id). The transaction has already committed
         // or rolled back by the time we get here, so this write is safe outside
         // the session. Clearing before `endSession` guarantees it runs even if
         // ending the session throws; a failure to clear is logged rather than

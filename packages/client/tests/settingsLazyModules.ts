@@ -17,5 +17,6 @@ export async function loadSettingsLazyModules(): Promise<void> {
     import('../src/services/crypto/vaultKeyFloor'),
     import('../src/services/export/nativeExport'),
     import('../src/services/import/customFieldsLimit'),
+    import('../src/services/vault/rotationRequest'),
   ]);
 }

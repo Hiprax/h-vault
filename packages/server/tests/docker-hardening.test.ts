@@ -1257,6 +1257,16 @@ describe('Docker deployment', () => {
       expect(db?.cpus).toBeDefined();
     });
 
+    it('gives the database room to hold the largest ordinary key rotation in one transaction', () => {
+      // A rotation rewrites every row of an account in ONE transaction, which has to
+      // fit in the storage engine's cache, and mongod takes that cache from the
+      // container's limit: 256 MB at 1 GB, 512 MB at 2 GB. Measured with a request at
+      // the 30 MB limit: at 1 GB it is rolled back every time, at 2 GB it commits.
+      expect(db?.mem_limit).toBe('2g');
+      // A cache pinned by hand would not follow the limit.
+      expect(JSON.stringify(db?.command)).not.toMatch(/cacheSize/i);
+    });
+
     it('probes health silently, authenticating inside the script from its own environment', () => {
       const probe = probeOf(db);
       // F-18. The probe used to pass the root credential as `-u "$$…" -p "$$…"`.

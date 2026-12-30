@@ -45,6 +45,7 @@ import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { createErrorMiddleware } from '@hiprax/errors';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER,
   PASSWORD_VERIFY_RATE_LIMIT_MAX,
@@ -66,7 +67,6 @@ import vaultRoutes from '../src/routes/vault.js';
 import { RATE_LIMIT_COLLECTION } from '../src/middleware/rateLimitStore.js';
 import {
   LARGE_BODY_BUSY_MESSAGE,
-  LARGE_JSON_BODY_LIMIT_BYTES,
   holdingLargeBodySlot,
   largeBodySemaphore,
   largeBodyUserQuota,

@@ -10,7 +10,6 @@ import {
   vaultListLimiter,
 } from '../middleware/rateLimiter.js';
 import {
-  LARGE_JSON_BODY_LIMIT_BYTES,
   holdLargeBodySlot,
   holdingLargeBodySlot,
   parseLargeJsonBody,
@@ -23,6 +22,7 @@ import {
 import { holdListReadSlot, holdingListReadSlot } from '../middleware/listReadAdmission.js';
 import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   listVaultItemsSchema,
   listTrashSchema,
   createVaultItemSchema,

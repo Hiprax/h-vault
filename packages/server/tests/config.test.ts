@@ -1861,10 +1861,11 @@ describe('Server Config Validation', () => {
       const { config, DEFAULT_DOCUMENT_PART_BODY_TIMEOUT_MS } = await loadConfigWithEnv({
         ...DEADLINE_KEYS,
       });
-      const { LARGE_JSON_BODY_LIMIT_BYTES } =
-        await import('../src/middleware/largeBodyAdmission.js');
-      const { DOCUMENT_CIPHERTEXT_CHUNK_BYTES, MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND } =
-        await import('@hvault/shared');
+      const {
+        DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
+        LARGE_JSON_BODY_LIMIT_BYTES,
+        MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
+      } = await import('@hvault/shared');
       // The largest body any route accepts, and one sealed document segment, each
       // at the one divisor both deadlines share. A literal default that drifted
       // from either would still pass a test that only read the number back.

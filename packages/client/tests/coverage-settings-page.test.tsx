@@ -4144,6 +4144,111 @@ describe('SettingsPage — error paths and branches', () => {
     );
   });
 
+  describe('a vault too large for one request', () => {
+    /** Makes sealing any field return `characters` of ciphertext. */
+    function sealTo(characters: number) {
+      const encrypted = 'x'.repeat(characters);
+      cs.encryptDataWithAad.mockImplementation(() =>
+        Promise.resolve({ encrypted, iv: 'sealed-iv', tag: 'sealed-tag' }),
+      );
+    }
+
+    beforeEach(() => {
+      mockListItems.mockResolvedValue({
+        data: { success: true, data: [vaultItem('i1')], pagination: { totalPages: 1 } },
+      });
+      // Two fields are sealed for each item, so this row alone is over 30 MB.
+      sealTo(16 * 1024 * 1024);
+    });
+
+    const REMEDY =
+      'Delete entries you no longer need and empty the trash, or shorten long notes, then try again. Entries in the trash and earlier passwords count too.';
+
+    it('refuses a rotation before anything is sent, names the size and the limit, and keeps the key', async () => {
+      await renderSettings();
+      await confirmRotation();
+
+      await waitFor(() => {
+        expect(mockToast).toHaveBeenCalledWith({
+          title:
+            'Rotation aborted: your vault takes 32.1 MB to send and the server accepts at most 30 MB, so nothing was changed.',
+          description: REMEDY,
+          type: 'error',
+        });
+      });
+      expect(mockBulkReEncrypt).not.toHaveBeenCalled();
+      expect(useAuthStore.getState()).toMatchObject({
+        vaultKey: OLD_VAULT_KEY,
+        vaultKeyVersion: 4,
+      });
+      // The key minted for it opens nothing anywhere; the live one stays usable.
+      expect(cs.clearCryptoKey).toHaveBeenCalledTimes(1);
+      expect(cs.clearCryptoKey).not.toHaveBeenCalledWith(OLD_VAULT_KEY);
+      expect(mockApiPost).not.toHaveBeenCalled();
+      expect(mockToast).toHaveBeenCalledTimes(1);
+      expect(mockEndOwnRotation).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a re-seal the same way, without clearing the live key it uses', async () => {
+      await renderSettings();
+      mockGetProfileApi.mockResolvedValue(heldKeyProfile());
+      await confirmReseal();
+
+      await waitFor(() => {
+        expect(mockToast).toHaveBeenCalledWith({
+          title:
+            'Re-seal aborted: your vault takes 32.1 MB to send and the server accepts at most 30 MB, so nothing was changed.',
+          description: REMEDY,
+          type: 'error',
+        });
+      });
+      expect(mockBulkReEncrypt).not.toHaveBeenCalled();
+      expect(cs.clearCryptoKey).not.toHaveBeenCalled();
+      expect(useAuthStore.getState()).toMatchObject({
+        vaultKey: OLD_VAULT_KEY,
+        vaultKeyVersion: 4,
+      });
+    });
+
+    it('refuses to finish an interrupted rotation the same way, clearing the two handles it opened and no other', async () => {
+      installHalfRotatedVault();
+      sealTo(8 * 1024 * 1024);
+      await renderSettings();
+      await confirmFinishRotation();
+
+      await waitFor(() => {
+        expect(mockToast).toHaveBeenCalledWith({
+          title: expect.stringMatching(
+            /: your vault takes 32\.1 MB to send and the server accepts at most 30 MB, so nothing was changed\.$/,
+          ),
+          description: REMEDY,
+          type: 'error',
+        });
+      });
+      expect(mockBulkReEncrypt).not.toHaveBeenCalled();
+      // The first is the copy opened from the live wrapper to judge it (the fake hands
+      // out one object for both); one more would be the key this session works with.
+      expect(cs.clearCryptoKey.mock.calls).toEqual([[OLD_VAULT_KEY], [PENDING_VAULT_KEY]]);
+      expect(useAuthStore.getState()).toMatchObject({
+        vaultKey: OLD_VAULT_KEY,
+        vaultKeyVersion: 4,
+      });
+    });
+
+    it('sends a large vault that still fits', async () => {
+      sealTo(14 * 1024 * 1024);
+      await renderSettings();
+      await confirmRotation();
+
+      await waitFor(() => {
+        expect(mockBulkReEncrypt).toHaveBeenCalledTimes(1);
+      });
+      expect(mockToast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ title: expect.stringMatching(/^Rotation aborted/) }),
+      );
+    });
+  });
+
   it('offers no Re-seal control while an interrupted rotation is outstanding', async () => {
     // A re-seal keeps the current key, so it cannot carry the entries that
     // rotation already moved; the server refuses it, and the page does not offer it.

@@ -308,13 +308,16 @@ export async function createStandaloneMongo(): Promise<MongoMemoryServer> {
  * by hand. The `withEgressAllowed` wrapper covers the case where THIS is the first
  * mongod of the run (a lazier `setup.ts`, or a file that only uses the helper), so
  * the binary can still be provisioned on a machine that has not cached it.
+ *
+ * `args` are extra mongod arguments, for a block that needs a server parameter only
+ * settable at start (`enableTestCommands`, without which there are no failpoints).
  */
-async function createReplicaSet(): Promise<MongoMemoryReplSet> {
+async function createReplicaSet(args: readonly string[] = []): Promise<MongoMemoryReplSet> {
   return withEgressAllowed(() =>
     withPortRetry((port) =>
       MongoMemoryReplSet.create({
         replSet: { count: 1, storageEngine: 'wiredTiger' },
-        instanceOpts: [{ port, args: [...TEST_JOURNAL_ARGS] }],
+        instanceOpts: [{ port, args: [...TEST_JOURNAL_ARGS, ...args] }],
       }),
     ),
   );
@@ -427,9 +430,14 @@ export async function buildModelIndexes(): Promise<void> {
  *
  * `connectOptions` reach the borrowed connection only (`monitorCommands`, say, for a
  * suite that listens to the driver); the restored one is always the plain default.
+ * `args` are extra arguments for the borrowed mongod.
  */
 export function useReplicaSetConnection(
-  options: { timeoutMs?: number; connectOptions?: mongoose.ConnectOptions } = {},
+  options: {
+    timeoutMs?: number;
+    connectOptions?: mongoose.ConnectOptions;
+    args?: readonly string[];
+  } = {},
 ): void {
   // Each call site passes the budget it carried before this helper existed
   // (120 s / 90 s / 60 s), so no block silently got a looser one. The default is
@@ -445,7 +453,7 @@ export function useReplicaSetConnection(
     if (mongoose.connection.readyState !== 0) {
       await mongoose.disconnect();
     }
-    replSet = await createReplicaSet();
+    replSet = await createReplicaSet(options.args);
     const uri = replSet.getUri();
     await mongoose.connect(uri, options.connectOptions);
     activeUri = uri;

@@ -687,6 +687,26 @@ export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS = 2;
 // share must.
 export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER = 1;
 
+// The largest JSON body the server parses, on the two routes above, in bytes. The
+// browser reads it too: a rotation's request holds every entry of the vault, so the
+// page measures it and refuses one the server would, before anything is sent.
+//
+// NOT MAX_RESTORE_DATA_LENGTH (25 MiB) rounded up. A restore posts
+// `{ conflictStrategy, data: JSON.stringify(backupData) }`, so the backup document
+// travels as a JSON STRING value and every `"` inside it is escaped to `\"` on the
+// wire. A quote-dense backup (thousands of small items, each carrying a full password
+// history) is ~6-7% quotes, which inflates a body whose inner `data` is still within
+// the 25 MiB schema cap to well over 26 MB: a 413 from the parser before Zod ever sees
+// it, i.e. a backup the app produced but could not restore. 30 MB keeps ~20% headroom
+// over the inner cap and still sits below nginx's `client_max_body_size 32m`, so a
+// genuinely oversized payload is refused by the app with a structured JSON error rather
+// than by the proxy with an opaque one. A full key rotation re-encrypts every item and
+// folder in one request and is comparable in size to a full backup, so it shares the
+// number. Raising it reopens the memory product above, and the rotation it would admit
+// also has to fit in the database's cache as one transaction (docker-compose.yml,
+// `hvault-db`).
+export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
+
 // Requests carrying between 64 KB and 2 MB, PER WORKER PROCESS, across all users: an
 // import batch, a large entry created or updated, a purge of unreadable entries. The
 // slot is taken after sign-in, before the body is read, and only by a request whose
