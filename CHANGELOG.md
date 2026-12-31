@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- **Scheduled jobs no longer skip an hour on the night the clocks go back (server).** This concerned a server whose process runs in a local time zone, for example under PM2: the hourly maintenance was left out once. The Docker images run in UTC and were not affected.
 - **A stored web page with a `<template>` inside an SVG drawing or a formula is previewed again (client).** The preview failed on such a page and showed nothing of it.
 
 ### Security

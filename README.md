@@ -1082,7 +1082,8 @@ downtime window** while the containers are recreated.
 > reset, since then. On an older version such a vault does not open, even with the right master
 > password. Nothing is lost by that alone. There are two ways out:
 >
-> - **Update to 0.24.0 or newer again.** Every vault opens as before.
+> - **Update to 0.24.0 or newer again.** Every vault opens as before. If you kept the newer storage engine
+>   as described below, 0.24.0 needs it too.
 > - **Go back to the database and the document storage, both saved before the update.** Everything saved
 >   since is left out. Do this **before** you switch to the older version, because older versions lack the
 >   command that ends the restored sessions: with 0.24.0 or newer checked out and named in
@@ -1103,8 +1104,8 @@ downtime window** while the containers are recreated.
 
 To keep the newer storage engine, do this **before** you check out the older version: copy the
 `image:` line of `hvault-s3` from `docker-compose.yml` into a file named `docker-compose.override.yml`
-beside it, which Compose loads by itself (add it to that file if you already have one). Delete it once
-you have updated again.
+beside it, which Compose loads by itself (add it to that file if you already have one). Delete it only
+when you run a release **newer than 0.24.0** again: 0.24.0 itself still brings the old engine.
 
 ```yaml
 services:
@@ -1112,10 +1113,14 @@ services:
     image: dxflrs/garage:<the version and digest you copied>
 ```
 
-If you run the engine as a non-root user, copy the `FROM` line of `docker/garage.Dockerfile` instead.
-After the checkout and the change to `.env` below, put it back into that file and run
-`docker compose build hvault-s3` **before** the last line: without the build, Compose starts the old
-engine from an image that is still on the host. Undo the change to that file before you update again.
+If you run the engine as a non-root user (possible since 0.16.0), copy the `FROM` line of
+`docker/garage.Dockerfile` instead. After the checkout and the change to `.env` below, replace the
+`FROM` line in that file with it and run `docker compose build hvault-s3` **before** the last line:
+without the build, Compose starts the old engine from an image that is still on the host. Before you
+check out another version, undo the change with `git checkout -- docker/garage.Dockerfile`; if that
+version is 0.24.0 or older, make the change and the build again there.
+
+Releases before 0.10.0 have no document storage and need none of this.
 
 Then switch to the older version:
 
