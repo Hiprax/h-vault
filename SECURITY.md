@@ -125,10 +125,8 @@ security posture, not a disclaimer.
   `Referer`. The page reads it, removes it from the address bar (so the session-history entry
   and a later bookmark no longer hold it; a browser's own record of visited URLs may still hold
   the link as first opened, on that device only) and sends it in the body of one POST, where the
-  request logger masks it. **For this release only**, a link mailed before it, with the token in the query
-  string, is still accepted and stripped the same way; a request for such a link has already
-  put that token in the logs, and it stays usable there until it expires (a day for a verification link, an hour for a
-  reset or unlock link) or is used.
+  request logger masks it. A link in the older form, with the token in the query string, is no longer
+  accepted: the page removes the token from the address bar and sends nothing.
 - **Going round the proxy, and deployments that silently run with their brakes off.** Outside
   Docker the server listens on `127.0.0.1` unless `HOST` says otherwise, so on the PM2 path only
   processes on the same machine (the local Nginx among them) can reach it, and the documented
@@ -147,7 +145,8 @@ security posture, not a disclaimer.
   PM2's cluster mode each worker keeps its own gauge.
 - **Credential stuffing and online guessing.** Rate limiting, account lockout with progressive
   delays, and 2FA — with the lockout and 2FA paths deliberately built so they do not leak
-  whether an account exists. **An attempt is counted before it is checked.** The count goes up
+  whether an account exists (registering an address can still tell; see _What it cannot protect
+  against_). **An attempt is counted before it is checked.** The count goes up
   first, in one database write, and is taken back if the password or code turns out right, so
   guesses sent at the same moment share one budget like guesses sent one after another. Two
   costs are accepted: when the wrong passwords already counted and the sign-ins being checked at the
@@ -394,7 +393,10 @@ security posture, not a disclaimer.
   a day), imports (60 per 15 minutes, 5,760 a day), backup downloads (10 per 15 minutes, shared
   with the other heavy operations, 960 a day), backup restores and failed password checks (one
   budget of 10 per 15 minutes, 960 a day) and failed unlocks (5 per 5 minutes, 1,440 a day): about
-  95,500 entries a day at most. Anyone who knows the master password can also write sign-in
+  95,500 entries a day at most. Their details hold only short fixed words, setting names, counts or an id, and the
+  browser's user agent is cut at 512 characters, so such an entry takes about half a kilobyte with an
+  ordinary browser and about 2 KB at most: about 50 MB a day, 200 MB at worst, before the database's
+  compression and its indexes. Anyone who knows the master password can also write sign-in
   entries, and those are limited per client address (20 per 15 minutes), not per account, so an
   attacker who holds the password and many addresses can grow an account's log further. Both are
   stated here rather than closed: capping them would mean trimming records of how the account was
@@ -545,8 +547,11 @@ security posture, not a disclaimer.
   attempts, now ten, one budget with every request that re-checks the master password), but the
   limit ran **after** the body had been read, so it bounded how many were
   answered rather than how many were buffered. The limit now runs first, and the process
-  admits only **two** of these requests at a time, sized against the container's measured
-  memory, with the rest waiting before their body is read. **One account may hold one** of
+  admits only **two** of these requests at a time, with the rest waiting before their body is
+  read. What one of them can cost is bounded as well, before it is parsed (next point), because the
+  memory a body takes depends more on how many values it holds than on its length. Two of them at
+  those limits, beside many smaller requests at theirs, fit the memory the Docker stack gives the
+  application; a gate that runs before every push sends such a mix to the built server. **One account may hold one** of
   those two, so one account's request that declares a length and sends nothing cannot keep
   every other account from restoring or rotating. **Two accounts acting together can**: each
   holding one slot with a body it never finishes sending, they keep everyone else waiting for
@@ -591,8 +596,10 @@ security posture, not a disclaimer.
   derived from your master password is held by the browser as non-extractable, so such
   script can use it while the vault is unlocked but cannot read it out. That matters because
   a vault-key rotation seals the new vault key under that same key, so a copy of it would
-  open every later vault key until the master password changed; a copy of the vault key
-  itself is retired by a rotation. Script still present when you next unlock can capture the
+  open every later vault key until the master password changed. A copy of the vault key itself
+  opens nothing that is written after a rotation (unless a device is brought to use that key again,
+  see [below](#an-earlier-vault-key-put-back-by-the-server)), but it still opens whatever was sealed before it,
+  wherever a copy of that was kept. Script still present when you next unlock can capture the
   master password as you type it and derive the key again.
 - **A hostile server rearranging your vault items, beyond what the binding refuses.** A vault
   item's name, its contents, each of its previous passwords and a folder's name are each sealed
@@ -617,14 +624,31 @@ security posture, not a disclaimer.
     entry bound, under the key you already have; but a server that kept copies of the unbound
     versions (an earlier database snapshot, a downloaded backup) can still present them, because
     they are genuine ciphertext under that same key. **Rotating the vault key** also writes every
-    entry bound, and in addition makes every copy from before it useless, since none of them
-    opens under the new key. Rotate when it matters to you that no older copy can be substituted.
+    entry bound, under a new key that opens no copy made before it. A server that put back the
+    earlier vault key as well could still present such copies; a device that has accepted the new
+    key refuses that (see
+    [An earlier vault key put back by the server](#an-earlier-vault-key-put-back-by-the-server),
+    which also says where that protection ends). When it matters to you that no older copy can be
+    substituted, rotate, and unlock once on each of your devices afterwards.
   - **Plain metadata.** Which folder an entry is in, its tags, whether it is a favorite and when
     each previous password was replaced are stored in the clear (see _Metadata_ below), so a server
     can change them.
 
+  **Documents have limits of the same kind.** The server can put back an earlier version of a
+  document's sealed details (its name, tags and note), and it can leave a document out of the list
+  altogether. It cannot change the file. Nor can it show another document's
+  file under this name, as long as it gave each document an id of its own when it was uploaded.
+
   An entry you did not change but that now reads differently, or says it cannot be read, is
   something to check against a backup rather than something to trust.
+
+- **A server that chooses the salt when a session is resumed.** Your e-mail address is the salt of
+  the key derived from your master password. At a sign-in you type it. When the app is opened again
+  on a remembered session, it takes the address from the account the server describes, and the
+  unlock after that uses it. A hostile server can therefore give many accounts one salt and test a
+  guess against all of them at once. A single guess costs it as much as before, because the number of
+  rounds is fixed in the app and never read from the server, and a strong master password stays out
+  of reach either way.
 
 - **A weak master or backup password.** The master password is the root of the entire key
   hierarchy. The database holds your vault key sealed under a key derived from it (and a bcrypt
@@ -636,11 +660,45 @@ security posture, not a disclaimer.
   password, with a random salt for the backup password). That raises the cost of every guess; it
   does not rescue a guessable password. Use a long, unique master password and a different,
   equally strong backup password.
+- **A password typed in another way.** The master and the backup password are used exactly as they
+  arrive from the keyboard. Some letters, such as an accented one, can be written in two ways that look
+  the same on the screen, and another keyboard or operating system may send the other one; the
+  password is then refused although it looks right. The app does not convert between them, because
+  that would change the keys of existing accounts. If you use several devices, prefer characters that
+  every keyboard has.
 - **A lost master password.** The server cannot decrypt the vault for you, by design, and a
   reset keeps your entries but not the key that opens them. The one way back is the backup
   password, and only if encrypted backups were set up before the reset (see
   [After a master password reset](#after-a-master-password-reset)). The file encryption tool's
   password and the backup password themselves have no recovery path at all.
+- **Someone who controls your mailbox.** A password reset asks for the link that was mailed and
+  nothing else; two-factor sign-in is not checked at that point. It does not open the vault, because
+  the old vault key does not open with the new password, and a sign-in afterwards still asks for the
+  second factor where one is set up. (Without one, they can also sign in and delete what is stored.)
+  And it ends every session and leaves your entries unreadable, for you too. If encrypted backups
+  were set up before, the backup password usually recovers them (see
+  [After a master password reset](#after-a-master-password-reset)). Protect the mailbox as well as the vault, and set up encrypted backups.
+- **Someone finding out whether an address has an account.** The answers to a registration, a sign-in
+  with a wrong password, a password reset and a request for a new verification mail do not depend
+  on whether the address is registered. One way round remains: whoever registers an address and then
+  signs in with the password they chose is told to verify the e-mail address if the address was
+  new, and is refused like any wrong password if it was not. The hint is kept because new users need
+  it. Each try counts against the sign-in limit of the sender's network address and, unless the
+  address is outside the domains the server admits, sends a mail to it. A try on a new address
+  inside them also leaves an account that is never verified (removed later, see
+  [below](#accounts-whose-address-is-never-verified)). Response times are made similar, not
+  proven equal. With `REGISTRATION_MODE` set to `closed` or `invite`, a stranger cannot do this.
+- **Another website under your domain.** A host under the same registrable domain
+  (`other.example.org` beside `vault.example.org`) can set cookies for the whole domain, and the
+  app's cookie names do not carry the `__Host-` prefix that would make a browser refuse them. Such a host
+  can therefore disturb sign-in in a browser that visits it, until the cookies are cleared. It gets no
+  access to a session, a key or a vault that way. Run H-Vault under a domain whose other hosts you
+  trust.
+- **A browser that still runs an earlier version.** The app is installed in the browser and keeps
+  working from its own copy. After the server is updated, a security fix in the browser code reaches
+  a person only when they accept the "Update available" message, or close every tab of the app and open
+  it again after the new version was downloaded. The server refuses an outdated page only where the
+  data formats differ. After an update that names a security fix, tell your users to accept it.
 - **Malware on the device.** A keylogger, a hostile browser extension, or an attacker with
   the unlocked machine defeats any password manager.
 - **Metadata.** The server necessarily learns what it must in order to function, and stores
@@ -699,6 +757,53 @@ security posture, not a disclaimer.
   of proxies actually in front of the app, secrets committed to a repository, or a missing
   TLS certificate will undo the guarantees above. The deployment checklist in the README
   exists for this reason.
+
+### Known gaps
+
+These are open. They are listed so that nobody has to find them out, and none of them is described
+elsewhere in this document as closed.
+
+- **A save from an older copy undoes a newer one.** When the same entry is open on two devices or in
+  two tabs, the later save wins, even if it was made from a copy that did not have the other's
+  change yet. The earlier change, a new password included, is then gone without a message, and is not in the
+  entry's history either. The same holds for the name of a folder, for the name, tags and note of a document, and
+  for an import that overwrites entries. Nobody else can use this against you. Reload an entry before
+  you change it if you work on several devices.
+- **A sign-in that is under way while the password changes.** One that proved the old password just
+  before can still complete just after (see _A proven password buys one sign-in_ and _Ending a session
+  ends all of it_ above). Turning two-factor sign-in off, setting it up, making new backup codes and
+  deleting the account check the master password first, but do not check again at the moment they
+  write that it is still the current one.
+- **The storage engine is several releases behind.** The stack ships Garage 2.3.0. The releases from
+  2.5.0 on cannot be downgraded again, so moving to one is a decision of its own. The OSV database
+  lists advisories, several of them rated high, for libraries in the engine's lock file; which of
+  those the image contains and can reach was not determined. The image scan before every push leaves
+  this image out: it is pulled rather than built here, and holds one static program that the scanner
+  cannot look into. What limits it is described under
+  [The object storage service](#the-object-storage-service): no published port, a key pair that only
+  the application is given to use it with, and nothing but ciphertext inside.
+- **A restored database is as old as its dump.** It brings back the passwords, two-factor settings
+  and revocations of its day. `end-sessions` ends the sessions that come back; everything else has to be
+  changed again by its owner (README, "Restore").
+- **A MongoDB without transactions costs the server more memory.** A few operations then keep whole
+  rows in memory so that they can put them back, bounded by the account's storage quota. The Docker stack
+  runs a replica set, which has transactions.
+- **A hostile `.hvbackup` file can freeze the tab that opens it.** Its table of contents is read before
+  its signature is checked, because the signature covers it. No data is exposed; close the tab.
+- **An encrypted export can be too large to import again.** `EXPORT_MAX_SIZE_MB` allows 25 MB by
+  default, the import page takes files of up to 8 MB. A backup has no such difference.
+- **Closing the browser does not remove the offline copy.** The browser keeps a copy of the encrypted
+  entries for reading without a connection. A lock and a sign-out clear it; closing the browser
+  does not, nor does the lock screen that a reload shows. It then stays until the same account signs in there again, or the site's data is cleared:
+  another account's sign-in leaves it. Names and contents in it are encrypted; the rest of each row,
+  such as tags, types and dates, is not. On a computer that is not yours, sign out before you close
+  the browser.
+- **Outdated pages are refused only by format.** Apart from the checks on how data is sealed and
+  which vault key it names, the server does not ask which version of the app sends a request.
+- **Two limits of the checks themselves.** The API compatibility gate compares with a snapshot from
+  0.8.0, so it does not see a breaking change to anything added since. And the complete set of
+  checks takes hours, so the slowest part is started by hand, on demand: neither a push nor the
+  release workflow runs it.
 
 ### Remember me and trusted devices
 
@@ -848,10 +953,11 @@ boot. The operator closes it with `REGISTRATION_MODE`:
 - **`REGISTRATION_ALLOWED_DOMAINS`** restricts every mode that registers anyone to addresses in the
   listed domains, matched exactly (a subdomain is a different domain). An address outside them is
   answered exactly as a registered address is: the same generic success, after the same password
-  hashing, with nothing created and nothing mailed, so the list is not revealed one guess at a time
-  by the answer. The response time is equalised only by that password hashing (an address inside
-  the list also costs an account lookup, and a new one an account write), so the list is protected
-  from guesses read off the answer, not from careful timing measurement.
+  hashing, with nothing created and nothing mailed, so the answer to a registration does not reveal
+  the list. A sign-in afterwards can: an address that was registered in a listed domain is
+  asked to verify the e-mail address, one outside the list is refused like a wrong password. The
+  response time is equalised only by that password hashing (an address inside the list also costs an
+  account lookup, and a new one an account write). Treat the list as a filter, not as a secret.
 
 `GET /config` publishes the mode (so the register page can say "closed" before the form is filled),
 never the domain list or the inviters.
@@ -982,6 +1088,14 @@ an account past the quota. What this does not bound exactly:
   and contents of all entries must fit in one request, but the old passwords kept with them can
   add up over several, to the limit of each entry. Every other change that adds an entry or makes
   one larger is checked against the quota before it is written.
+- **A rotation or re-seal can be too large for the server**, whatever the quota says. One whose
+  request would exceed 30 MB is refused in the browser before anything is sent. On a database with
+  transactions the whole rewrite has to fit in the database's memory at once: with the Docker stack's default
+  of 2 GB, a vault with as many entries, folders and documents as an account may have went through when its
+  request was just under 30 MB, while one whose entries carry very many long tags takes far more room in the database than in the
+  request and can be refused, and two large rotations at the same moment can make one of them fail.
+  The server gives up after three attempts, answers 409 with what to do, and the vault stays as it
+  was, under the key it had. README, "Running on a small server", has the figures.
 - **The count can drift** when the server stops between writing a row and counting it, or when a
   write's outcome is unknown (the count then keeps the reservation, which errs towards refusing
   early). An hourly job recounts accounts that have been quiet for ten minutes from what the
@@ -1033,6 +1147,9 @@ What remains is stated rather than hidden:
 - **One count covers one request to the storage service**, which the server's storage client may
   repeat up to twice by itself when it gets no answer or a server error. A storage service that keeps
   failing that way can be left holding more than the count says.
+- **The details of documents count towards neither quota.** A document's name, tags, note and file
+  facts are sealed together and kept in the database, at most 51,200 characters for each document. With
+  the limit of 5,000 documents that is up to about 256 MB for one account, beside its vault quota.
 
 ### Log files
 
@@ -1187,7 +1304,9 @@ packages/server`, or inside the production image (which has no `npm`) with
   another tab is holding the database up or the browser never answers: logout then
   finishes without erasing them rather than hanging, and the encrypted results stay
   until a later logout clears them. The same holds for the encrypted offline copy of
-  the vault. Neither is readable without the vault key, which logout discards.
+  the vault, which a lock clears too. The results, and the names and contents in that copy, are not
+  readable without the vault key, which logout discards; the rest of each entry, such as its tags
+  and type, is, as it is on the server.
 
 ### The release check, and who sees which version
 
@@ -1330,13 +1449,16 @@ isolated document, embedded as
   inherit its embedder's CSP, so the route that serves it attaches one of its own:
   `default-src 'none'`, `connect-src 'none'`, `worker-src 'none'`, `object-src 'none'`,
   `base-uri 'none'`, `form-action 'none'`, and `sandbox allow-scripts` repeated as a directive so
-  the document sandboxes itself even if a future embedder forgets the attribute. **`connect-src
-'none'` is the containment, and it is worth being exact about what that buys**: it blocks
+  the document sandboxes itself even if a future embedder forgets the attribute. **It is worth being
+  exact about what `connect-src 'none'` buys**: it blocks
   `fetch`, `XMLHttpRequest`, WebSockets, `EventSource` and `sendBeacon`, so a compromised renderer
-  can never READ a response; and no directive in the policy names an external host, so nothing it
-  emits can reach a third party. Images and fonts have no same-origin source either: `img-src` is
-  `blob:` and `data:` only (pictures the frame decodes from the bytes it was handed, or that a
-  document carries inline) and `font-src` is `data:`, because inside a sandboxed document CSP
+  can read no answer to any of these, and no directive in the policy names another host. **It does
+  not cover WebRTC**, and no browser implements the policy directive proposed for that, so the frame
+  is not cut off from the network for a script that already runs in it (residual risk 1 below).
+  Images and fonts have no same-origin source either: `img-src` is
+  `blob:` and `data:` only (pictures the frame decodes from the bytes it was handed, and pictures a
+  page carries inline in a `srcset`; one carried inline in `src` is left out, without a
+  notice) and `font-src` is `data:`, because inside a sandboxed document CSP
   resolves `'self'` from the response's URL rather than from the document's opaque origin, so
   `'self'` would name this server. A document that points an image at any address, this server's
   included, has that image refused in the browser and is shown a notice saying so. What the
@@ -1344,10 +1466,11 @@ isolated document, embedded as
   own code, and nothing stops a document navigating itself. Every such request leaves an opaque
   origin, so the browser marks it `Sec-Fetch-Site: cross-site`, and **the API refuses every request
   marked that way, with 403, before any handler runs** (whatever it asks for: a script, a
-  stylesheet, a navigation). The honest bound is therefore **no host but this one, no readable
-  answer, and no API handler** (that last part over HTTPS only: browsers send `Sec-Fetch-Site`
-  only to a trustworthy origin), not "no network at all": a request still reaches the reverse
-  proxy's access log, and navigating away to another site is residual risk 1 below. All of it is
+  stylesheet, a navigation). The honest bound is therefore about what a document can make the frame
+  load: **no host but this one, no readable answer, and no API handler** (that last part over HTTPS
+  only: browsers send `Sec-Fetch-Site` only to a trustworthy origin). It is not "no network at all":
+  a request still reaches the reverse proxy's access log, and a script running in the frame has at
+  least the two ways out that residual risk 1 below describes. All of it is
   affordable only because there is no PDF renderer; see below.
 - **It is handed bytes and nothing else.** The application decrypts the file, verifies every
   segment's authentication tag and the whole-file digest, and only then posts the plaintext, a
@@ -1391,7 +1514,13 @@ isolated document, embedded as
 **Four residual risks, named rather than implied.** Isolation is a boundary, not a proof of
 correctness, and these are the things it does not buy:
 
-1. **A compromised renderer can leak the one file it was handed, by navigating itself away.** No
+1. **A compromised renderer can leak the one file it was handed, by navigating itself away or over
+   WebRTC.** Both take a script that already runs in the frame. A document cannot bring one: the
+   sanitizer removes it, and `script-src` admits only files this server serves. So it takes a flaw in
+   both, or a compromised release of a library the frame uses. Such a script can open a WebRTC
+   connection to any host and send the file over it; no setting that every supported browser knows
+   would prevent that. (Chromium has a response header that would, there only. It is not used,
+   because Safari does not know it and the viewer was not tested with it.) And no
    sandbox flag and no CSP directive stops a document navigating _itself_, so bytes can be put in
    a URL and carried out. The sandbox flags follow the navigation — the new document is still
    sandboxed and still opaque — so it reaches no vault data and no other document. But a navigated
@@ -1425,6 +1554,55 @@ correctness, and these are the things it does not buy:
    The property this design buys is that untrusted input is never _parsed_ there — not that it
    never exists there. A flaw in the application's own code is still a flaw in the application.
 
+### An earlier vault key put back by the server
+
+After a rotation, the sealed copy of the earlier vault key still opens with the same master password.
+So a server that presented it again, because an old database was restored or because it is in the
+wrong hands, used to go unnoticed: the vault of that time would open, and new entries would be
+sealed under a key that was meant to be retired.
+
+Since 0.24.0 a vault key is sealed together with its number: a counter that every rotation and
+password change raises, and a random value that starts anew at registration and at a password
+reset. The sealed key opens only with exactly the number it was sealed with. Each device remembers the newest
+number it has accepted, in the browser's storage and also after you sign out, and refuses an earlier
+key when you sign in, enter a second factor or unlock, and before Settings uses the vault key. After a
+restore that really happened, the owner chooses **My server was restored from a backup** on the
+sign-in or unlock screen and confirms it. The server can neither trigger that nor fill it in.
+
+What this gives is one thing: **a device refuses a vault key older than one it has already
+accepted.** It says nothing about older entries sealed under the same key (see _A hostile server
+rearranging your vault items_ above), and it ends here:
+
+- **A device believes the first key it sees.** One that has never opened the account, or whose
+  memory was cleared, has nothing to compare with: a private window, cleared site data, a browser
+  that allows no storage, or Safari after seven days without a visit.
+- **An account is protected from its first numbered key on:** the one stored at registration, or at
+  the next new rotation, password change or reset by version 0.24.0 or newer. Until then a password
+  change that follows a rotation on another device seals whatever key without a number the server
+  shows.
+- **Keys that were sent but never came into use.** One from a reset the server refused can be shown to
+  any device, because its random value is new to all of them; nothing was ever sealed under it. One from an
+  abandoned rotation can be shown to a device that has not seen a later key, together with the
+  entries that rotation sent. A repeated registration of an address that has an account also shows
+  the server one more sealed key.
+- **After a reset to the same password**, a device that never saw the numbered keys from before
+  the reset accepts them.
+- **A rotation takes the entries as the server presents them.** If they are earlier versions sealed
+  under the current key, it seals them again under the new one.
+- **The copy of the vault key kept for backups carries no number.** A rotation that is given the
+  backup password also opens entries with the key in that copy, so a hostile server that kept an
+  earlier copy and earlier entries can have them sealed again under the new key.
+- **The number given to a new key** is compared with what the device remembers, but the key it
+  replaces is not judged a second time at that moment. A server that withholds the answer to a
+  rotation in one tab can let another tab number the replaced key above it.
+- **During an upgrade that restarts several server processes one by one**, an old process and an
+  old page together can store a key without a number over a numbered one. Updated devices refuse it
+  until the owner confirms. And a backup that the old process makes of an account with a numbered key
+  carries a sealed key that nothing opens.
+- **What stays on the device** is that number, a few values of the same kind and a hash of the sealed
+  key, under a hash of the e-mail address. Somebody with
+  access to the browser's storage can test a guessed address against it.
+
 ### Rotating your vault key while another session is open
 
 Rotating your vault key does not sign out your other sessions, and that is deliberate: it is a
@@ -1448,11 +1626,9 @@ give it. The wrapper opens only under a key derived from the master password, so
 most hand back a wrapper this account's own browsers once sent it, an older one or one from a
 rotation that never finished, bringing that vault key back into use for new writes. It could
 already try exactly that at every sign-in and every cold-start resume, which have always taken the
-wrapper from the server. Once version 0.24.0 or newer has stored the account's vault key (at
-registration, or at the next new rotation, password change or reset), a device that has accepted that
-key refuses an earlier one in all of these places. Before that, and on a device that has nothing to
-compare with, an earlier one is not noticed; nor is one from before a reset to the same password, on a
-device that first saw the account after it.
+wrapper from the server. A device that has accepted a newer key now refuses an earlier one in all of
+these places, within the limits that
+[An earlier vault key put back by the server](#an-earlier-vault-key-put-back-by-the-server) lists.
 
 An older session matters when it writes, too. Each sign-in and each unlock is therefore told which
 generation of the vault key it received, and a write that seals anything under that key says
@@ -1793,7 +1969,7 @@ leave the account impossible to delete. So the bulk of the account is removed in
 first, and only a short final step (anything written while the batches ran, the trusted devices
 and the account itself) runs as one transaction. A failure part-way therefore leaves some of the
 account's data already gone and the account still there, marked, and the next run finishes it.
-The one record that outlives the account names it by id and keeps the address only **masked**
+The erasure leaves one record of its own, which names the account by id and keeps the address only **masked**
 (the first and last character of the part before the `@`, and the domain), together with the
 address and browser the deletion was requested from. A local part of one or two characters is
 shown in full by that mask. Records written by earlier versions, which kept the address in clear,
@@ -1802,6 +1978,21 @@ account can take long enough to erase that the request asking for it times out a
 the erasure carries on, and the marker below covers the time it takes. A scheduled backup that is
 already being mailed when an erasure begins can still finish; a backup for an account already
 marked is never started.
+
+What the erasure does not reach, so that "erased" is not taken for more than it is:
+
+- **Rows that belong to other accounts.** Another account's list of backup recipients, and its backup
+  history, can name the address. Invitations made for it are deleted with the account; one made for it
+  afterwards names it for up to 7 days. The inviter's audit entry holds the address masked.
+- **Counters and logs.** Rate-limit counters named by the account's id expire by themselves, within a
+  day at most.
+  The log files hold ids, masked addresses and network addresses until they are rotated away.
+- **Copies.** Backup files that were downloaded or mailed, a dump or snapshot of the database, and, on a
+  replica set such as the Docker stack's, the database's operation log until it wraps.
+- **The owner's own browsers.** The number of the last vault key a device accepted stays in the
+  browser's storage under a hash of the address, until the site's data is cleared. A browser that was
+  closed without a lock or a sign-out also keeps its offline copy of the encrypted entries until the
+  site's data is cleared (see [Known gaps](#known-gaps)).
 
 A request that was already running can store something for the account **after** the erasure has
 swept: an audit entry, a backup's log entry, which names the recipients, a session. An import checks
@@ -1974,6 +2165,10 @@ file (`.hvbackup`). It is built in the browser and never emailed. What it is, an
 
 Residuals, stated so the feature is not trusted for more than it does:
 
+- **It is only as complete as the server's list.** The browser saves the documents the server says
+  the account has. A hostile or damaged server can leave some out, and the file is then finished and
+  signed without a warning. When it is saved, the page says how many items, folders and documents it holds:
+  compare that with what you expect.
 - **The idle auto-lock waits for it** while it runs in a visible tab (see **Auto-lock** below).
 - **A lock or a sign-out while a restore is being sent** cannot take it back: it may still be
   stored, and nothing reports the result afterwards. Before that, a
@@ -2030,17 +2225,19 @@ Three things about it are worth stating plainly.
 decoder is third-party code being fed pixels from whatever a camera was pointed at, which is the
 one kind of input this application takes from outside the machine. It therefore runs in the same
 sandboxed frame the document viewer uses: an opaque origin, no vault key beside it, no token, no
-storage, and a policy of `connect-src 'none'`. Running it in the application's own origin would
+storage, and a policy that allows no `fetch` and no other host in a request. Running it in the application's own origin would
 put it next to the unlocked vault with a full network available to it.
 
-**The residual risk that frame does leave.** Its policy allows scripts and stylesheets from this
-server (its own code), and any iframe can navigate itself, so a compromised release of that
-decoder could still make credential-less GET requests to this server. It could not read the
-responses, no cookie would be attached, and the API refuses each one aimed at `/api/v1` before any
-handler runs, because a request from the frame is marked as coming from another site; but a request
-URL would land in the reverse proxy's access log. That channel cannot be closed for any iframe, and it is much
-smaller than the alternative, where the same compromise would have the vault key in reach. The
-decoder is a small, zero-dependency package and is pinned like everything else.
+**The residual risk that frame does leave.** A compromised release of that decoder would run as a
+script in the frame, and such a script can send out what the frame holds: the picture it was given,
+and so the authenticator keys in it. It can do that by navigating the frame to another site or over
+WebRTC, which the policy does not cover (see residual risk 1 under
+[Displaying a stored document](#displaying-a-stored-document)). It could also make GET requests
+without cookies to this server; the API refuses each one aimed at `/api/v1` before any handler runs,
+because a request from the frame is marked as coming from another site, but its URL would land in
+the reverse proxy's access log. These ways out cannot be closed for an iframe in every browser. They
+are much smaller than the alternative, where the same compromise would have the vault key in reach.
+The decoder is a small, zero-dependency package and is pinned like everything else.
 
 **What the decoded keys are while they are on screen.** They are unwrapped TOTP secrets, which is
 the plainest secret this application ever holds. They live in one module-level map, never in a
@@ -2117,11 +2314,11 @@ read between the lines.
 ### Auto-lock
 
 The vault locks after `autoLockTimeout` minutes without interaction (1 to 1440, default 15).
-Locking discards the vault key and the master encryption key and clears decrypted data from
-memory and from the offline cache. Discarding means dropping every reference the app holds, not
-overwriting the key: a browser-held key does not live in memory page script can write to, so the
-app lets go of it rather than claiming to zero it. The session itself stays alive, so unlocking
-needs only the master password, not a full sign-in.
+Locking discards the vault key and the master encryption key, clears decrypted data from memory and
+clears the offline copy of the encrypted entries, unless the browser refuses that. Discarding means
+dropping every reference the app holds, not overwriting the key: a browser-held key does not live in
+memory page script can write to, so the app lets go of it rather than claiming to zero it. The
+session itself stays alive, so unlocking needs only the master password, not a full sign-in.
 
 Three properties of that timer are worth stating plainly, because the obvious implementation
 gets them wrong:
@@ -2156,6 +2353,15 @@ The lock is a client-side control over key material in one browser. It is not an
 authentication boundary: the server-side session, its refresh token and its absolute deadline
 are what actually bound access, and `POST /auth/verify-unlock` — rate-limited per user — is what
 checks the master password on unlock, so clearing browser storage cannot bypass it.
+
+Two limits of it:
+
+- **The time can be changed without the master password.** It is an ordinary setting of the account,
+  so whoever holds a signed-in session can raise it, up to the maximum of a day.
+- **A notification can stay visible over the lock screen for some seconds.** Messages such as
+  "Created" or "Items moved to" name the entry, folder, tag or file they are about, and locking or
+  signing out does not remove one already shown. Most disappear after five seconds, the longest
+  after fifteen.
 
 ### The OS clipboard
 
@@ -2213,10 +2419,8 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
 - Every push runs `npm run ci` locally through the `pre-push` hook — thirty-three gates,
   including a dependency audit at moderate and above over the production tree, an OSV
   advisory scan (osv-scanner) over every package in the lockfile, development tooling
-  included (one advisory with no fixed release, in a dependency of a development-only linter
-  that never ships and is only ever handed a file path the pipeline writes itself, is
-  accepted through a reviewed ledger entry that expires within thirty days and fails the
-  scan once it no longer matches), ESLint with `eslint-plugin-security`, static analysis (CodeQL where the CLI is
+  included (an advisory can be accepted only through a reviewed ledger entry that expires within
+  thirty days and fails the scan once it no longer matches; none is accepted at present), ESLint with `eslint-plugin-security`, static analysis (CodeQL where the CLI is
   installed, otherwise Semgrep CE or OpenGrep, and the gate reports which engine answered),
   container builds scanned with Trivy (zero fixable CRITICAL/HIGH), a secret scan over every
   tracked file **and every blob in git history**, gitleaks' provider-specific rule set over

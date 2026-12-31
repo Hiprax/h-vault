@@ -28,8 +28,9 @@ import {
  * but it has the origin, and the origin is what a token is bound to.
  *
  * Inside the isolated document the same vulnerability lands somewhere with an
- * opaque origin, no cookies, no storage, and `connect-src 'none'` — it cannot
- * open a socket at all. That is also what makes the rule in Section 1.2 of the
+ * opaque origin, no cookies, no storage, and `connect-src 'none'`, so it can
+ * fetch nothing (navigation and WebRTC are not covered: SECURITY.md, the
+ * viewer's residual risks). That is also what makes the rule in Section 1.2 of the
  * design absolute rather than nearly true: NO untrusted document byte is parsed
  * in the application's origin, at view time or at upload time.
  *

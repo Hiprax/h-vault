@@ -9,8 +9,7 @@
  *   rest under the vault key, so surviving a lock is exactly as safe as the
  *   already-persisted MEK-wrapped vault key.
  * - STATELESS w.r.t. user scope: every call takes `userId` explicitly and derives
- *   its DB name per call. `offlineCache.setUser()` is not called on unlock, so
- *   relying on module state would read the wrong DB after a refresh.
+ *   its DB name per call, so there is no module state a page refresh could lose.
  * - Every function SWALLOWS errors and degrades gracefully (load → null, writes →
  *   no-op). A locked vault, a rotated key, IndexedDB being unavailable, or a quota
  *   error must never break the page or block logout.

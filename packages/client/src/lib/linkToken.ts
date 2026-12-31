@@ -11,7 +11,7 @@ import { useLocation, useNavigate } from 'react-router';
 
 /** Where the link carries its token. */
 const TOKEN_FRAGMENT_PREFIX = '#token=';
-/** The query parameter the links mailed before the fragment form used. */
+/** The query parameter older releases mailed the token in: removed, never read. */
 const TOKEN_QUERY_PARAMETER = 'token';
 /** The bound the server's schemas apply to every one of these tokens. */
 const LINK_TOKEN_MAX_LENGTH = 2000;
@@ -33,15 +33,9 @@ function readFragmentToken(hash: string): string | null {
   }
 }
 
-/** The token from a `?token=` query parameter (the pre-fragment links), or null. */
-function readQueryToken(search: string): string | null {
-  return bounded(new URLSearchParams(search).get(TOKEN_QUERY_PARAMETER));
-}
-
-/** The token a location carries: the fragment first, then (when accepted) the query. */
-function tokenIn(hash: string, search: string, acceptQuery: boolean): string | null {
-  if (hash.startsWith(TOKEN_FRAGMENT_PREFIX)) return readFragmentToken(hash);
-  return acceptQuery ? readQueryToken(search) : null;
+/** The token a location's fragment carries, or null. */
+function tokenIn(hash: string): string | null {
+  return hash.startsWith(TOKEN_FRAGMENT_PREFIX) ? readFragmentToken(hash) : null;
 }
 
 /**
@@ -61,19 +55,15 @@ function searchWithoutToken(search: string): string {
  * `history.replaceState` under the browser router) so it is not left in the
  * session-history entry, a bookmark or a screen share.
  *
- * The fragment is read first. With `acceptQuery`, a link mailed before this release
- * (`?token=`) is still honoured, and stripped the same way; that fallback exists for
- * one release only, for links already in flight. The value survives the stripping,
- * and it changes only when a later location carries a token of its own: a second
- * link opened in the same tab is a hash-only navigation, not a reload.
+ * A `?token=` in the query, the form older releases mailed, is removed as well but
+ * never used: the page then shows what it shows for a link without a token. The value
+ * survives the stripping, and it changes only when a later location carries a token of
+ * its own: a second link opened in the same tab is a hash-only navigation, not a reload.
  */
-export function useLinkToken(options: { acceptQuery?: boolean } = {}): string | null {
+export function useLinkToken(): string | null {
   const location = useLocation();
   const navigate = useNavigate();
-  const acceptQuery = options.acceptQuery === true;
-  const [token, setToken] = useState<string | null>(() =>
-    tokenIn(location.hash, location.search, acceptQuery),
-  );
+  const [token, setToken] = useState<string | null>(() => tokenIn(location.hash));
 
   useEffect(() => {
     const inFragment = location.hash.startsWith(TOKEN_FRAGMENT_PREFIX);
@@ -82,7 +72,7 @@ export function useLinkToken(options: { acceptQuery?: boolean } = {}): string | 
     // A link opened while this page is already showing (a second email, pasted into
     // the same tab) changes only the fragment, so the page is not reloaded and the
     // mount-time read above does not run again: it is read here instead.
-    setToken(tokenIn(location.hash, location.search, acceptQuery));
+    setToken(tokenIn(location.hash));
     void navigate(
       {
         pathname: location.pathname,
@@ -91,7 +81,7 @@ export function useLinkToken(options: { acceptQuery?: boolean } = {}): string | 
       },
       { replace: true },
     );
-  }, [acceptQuery, location.hash, location.pathname, location.search, navigate]);
+  }, [location.hash, location.pathname, location.search, navigate]);
 
   return token;
 }

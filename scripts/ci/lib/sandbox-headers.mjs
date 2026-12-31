@@ -32,11 +32,11 @@
  * The policy, directive to its source list as one normalised string.
  *
  * Compared DIRECTIVE BY DIRECTIVE and in BOTH directions, never by substring.
- * `connect-src 'none'` and `worker-src 'none'` are the containment, and the bound
- * they buy is worth stating exactly rather than as a slogan: nothing the isolated
- * document runs can READ a response (no `fetch`, `XMLHttpRequest`, WebSocket,
- * `EventSource` or `sendBeacon`), and no directive here names an external host, so
- * nothing it emits reaches a third party. `img-src` and `font-src` name no
+ * The bound `connect-src 'none'` and `worker-src 'none'` buy is worth stating
+ * exactly rather than as a slogan: nothing the isolated document runs can use
+ * `fetch`, `XMLHttpRequest`, WebSocket, `EventSource` or `sendBeacon`, and no
+ * directive here names an external host, so nothing a document makes it load comes
+ * from one. WebRTC is not covered (SECURITY.md, residual risk 1). `img-src` and `font-src` name no
  * same-origin source either. It is NOT "opens no socket of any kind" — `script-src`
  * and `style-src` keep `'self'` for the frame's own bundle, which a sandboxed
  * document resolves from the response URL, so the API refuses every

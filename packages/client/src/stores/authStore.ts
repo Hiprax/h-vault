@@ -273,6 +273,7 @@ async function tearDownSession(): Promise<void> {
   // Read NOW, not when a sign-out began: its request takes seconds, and an unlock can
   // have put keys here since.
   const { vaultKey, mek, user, _2faTimeoutId } = useAuthStore.getState();
+  const owner = sessionOwner(useAuthStore.getState());
   const epoch = advanceSessionEpoch();
   // Again for a sign-out that already did it before its request: the app stays usable
   // while that is out, and an upload begun then would carry on into the next session.
@@ -300,9 +301,9 @@ async function tearDownSession(): Promise<void> {
   // The CSRF token is bound to the session's refresh cookie.
   clearCsrfToken();
 
-  // Started here because it reads which account's database to clear as it starts, and a
-  // sign-in can change that during any `await` below.
-  const cacheCleared = clearOfflineCache('logout');
+  // Told whose copy to clear: this page may never have been unlocked since a reload, and a
+  // sign-in can change the cache's own scope during any `await` below.
+  const cacheCleared = clearOfflineCache('logout', owner);
 
   if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
   if (mek) await cryptoService.clearCryptoKey(mek);
@@ -328,9 +329,9 @@ async function tearDownSession(): Promise<void> {
 }
 
 /** Clear the cached vault rows. A refusal never blocks what the caller does next. */
-async function clearOfflineCache(during: 'lock' | 'logout'): Promise<void> {
+async function clearOfflineCache(during: 'lock' | 'logout', owner: string | null): Promise<void> {
   try {
-    await offlineCache.clear();
+    await offlineCache.clear(owner);
   } catch (err) {
     logger.warn(`Failed to clear offline cache during ${during}`, err);
   }
@@ -864,6 +865,10 @@ export const useAuthStore = create<AuthState>()(
           throw error;
         }
 
+        // A reload forgot whose offline copy this page reads and writes. Not once another
+        // session has begun: it has set its own.
+        if (sessionEpoch() === epoch) await offlineCache.setUser(user.userId);
+
         // Still the session this unlock began for? A sign-out, here or in another tab,
         // can land while the key is being opened, and writing now would leave a vault
         // key resident (and a wrapper persisted) in a signed-out browser.
@@ -912,6 +917,7 @@ export const useAuthStore = create<AuthState>()(
       // -------------------------------------------------------------------
       lock: async (reason?: LockReason): Promise<void> => {
         const { vaultKey, mek, accessToken } = get();
+        const owner = sessionOwner(get());
 
         // Secure local state FIRST — before ANY network I/O — so a stalled or
         // black-holed connection can never leave the vault unlocked with
@@ -960,7 +966,7 @@ export const useAuthStore = create<AuthState>()(
         if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
         if (mek) await cryptoService.clearCryptoKey(mek);
         // Clear offline cache to prevent cross-user data leakage
-        await clearOfflineCache('lock');
+        await clearOfflineCache('lock', owner);
       },
 
       // -------------------------------------------------------------------

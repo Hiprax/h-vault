@@ -17,10 +17,10 @@ import {
  *
  * FIRST, containment. `qr` is a third-party decoder fed pixels that ultimately
  * come from whatever the camera was pointed at. Running it here means a
- * compromised release of it has no vault key beside it, no token, no storage and
- * no way to reach the network except a credential-less same-origin GET, rather
- * than sitting in the application's origin where `location =` is available. It
- * is the same rule that keeps Prettier and the JSON repairer out of the app.
+ * compromised release of it has no vault key beside it, no token and no storage.
+ * What it could still send out, by navigating the frame or over WebRTC, is the
+ * picture it was given (SECURITY.md, "Importing codes from Google Authenticator").
+ * It is the same rule that keeps Prettier and the JSON repairer out of the app.
  *
  * SECOND, the chunk name. `sandbox.ts` imports THIS module dynamically and this
  * module imports `qr/decode.js` statically. Importing `qr/decode.js` directly

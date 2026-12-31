@@ -588,7 +588,8 @@ gate.
   touches an uploaded file — the markdown pipeline, the HTML sanitizer, the highlighter,
   Prettier, the JSON repairer — lives under `packages/client/src/sandbox/`, which is built
   by its **own** Vite config into `sandbox-assets/` and runs inside an `<iframe
-sandbox="allow-scripts">` with an opaque origin and its own `connect-src 'none'` policy.
+sandbox="allow-scripts">` with an opaque origin and its own `connect-src 'none'` policy
+  (which does not cover WebRTC, so never describe the frame as cut off from the network).
   Two rules follow, and both fail quietly rather than loudly if you break them. The two
   module graphs must share no chunk, so never import an app module from `src/sandbox/` or a
   sandbox module from the app — the separate build is what makes that structural, and a

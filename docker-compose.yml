@@ -320,12 +320,11 @@ services:
     # yields the same 560 MB Node already picks) and would only ever SHRINK the
     # headroom this limit exists to provide.
     #
-    # The limit is not chosen from fear, either: parsing a full 25 MiB restore payload
-    # (45,000 rows) measures 57 MB of heap, so even the old 512 MB container was not in
-    # OOM territory for the parse itself. What 1 GB buys is room for the rest of the
-    # operation — the 30 MB body buffer, per-row Mongoose documents, and ordinary
-    # traffic served concurrently — instead of running a password manager's heaviest
-    # write path a couple of hundred megabytes from a hard heap failure.
+    # What a request body costs depends on how many values it holds more than on its
+    # length, so the app counts them before it parses anything, and the limits of that
+    # count were chosen under this one: two of the largest bodies the app admits, beside
+    # 320 smaller ones at their own limits, all at once, peaked at 718 MB resident. A
+    # smaller limit here lowers the heap ceiling above and voids that measurement.
     mem_limit: 1g
     cpus: '1.0'
     # Hard cap on processes/threads to blunt fork-bomb style exhaustion. Node +

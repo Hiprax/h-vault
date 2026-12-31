@@ -240,6 +240,16 @@ describe('API Documentation', () => {
       expect(description).toContain('expired is not listed');
     });
 
+    it('the register operation promises one answer, and says which later step tells a new address', () => {
+      const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
+      const description = paths['/auth/register']?.['post']?.description ?? '';
+      expect(description).toContain(
+        'this answer does not tell a registered address from a new one (a later sign-in with the chosen password can: only a new address is asked to verify it)',
+      );
+      // Neither may it promise more than that.
+      expect(description).not.toMatch(/prevents? .*enumeration/i);
+    });
+
     it('the account deletion says what goes, what it needs, and whose cookie it leaves alone', () => {
       const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
       const description = paths['/user']?.['delete']?.description ?? '';

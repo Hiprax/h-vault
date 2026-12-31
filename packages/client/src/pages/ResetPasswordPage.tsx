@@ -76,9 +76,8 @@ const strengthColors: Record<number, string> = {
 /* -------------------------------------------------------------------------- */
 
 export default function ResetPasswordPage() {
-  // From the link's fragment (or, for one release, a query from an older email),
-  // and removed from the address bar once read. `lib/linkToken.ts`.
-  const token = useLinkToken({ acceptQuery: true });
+  // From the link's fragment, and removed from the address bar once read. `lib/linkToken.ts`.
+  const token = useLinkToken();
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);

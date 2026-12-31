@@ -28,15 +28,16 @@ import './sandbox.css';
  * Content-Security-Policy — attached by the Express route that serves it, and
  * NOT inherited from the embedder, because a document fetched from an http(s)
  * URL never inherits one — carries `connect-src 'none'`, so nothing running here
- * can READ a response, and names no external host, so nothing it emits leaves
- * this server.
+ * can fetch, and names no external host, so nothing a document makes it load
+ * comes from one.
  *
  * So a vulnerability in any parser this document runs lands somewhere holding no
- * key, no token, no cookie and no storage, that can reach no host but this one
- * and read no answer back from it. (Not "no socket at all": `script-src` and
- * `style-src` keep `'self'` for this document's own code, which a sandboxed
- * document resolves from the response URL, and the API refuses every such
- * request as cross-site — see the same-origin note in
+ * key, no token, no cookie and no storage: what it can lose is the one file it
+ * was handed. (Not "no network at all": a script running here could still send
+ * that file out by navigating this document or over WebRTC, which the policy does
+ * not cover, and `script-src` and `style-src` keep `'self'` for this document's
+ * own code, which a sandboxed document resolves from the response URL; the API
+ * refuses every such request as cross-site — see the same-origin note in
  * `packages/server/src/config/sandboxCsp.ts`.) That is the whole point of the
  * isolation, and it is why every renderer lives here rather than in the page
  * that holds the unlocked vault.
