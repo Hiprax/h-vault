@@ -9,9 +9,10 @@
  * 18 — VaultPage: ErrorBoundary wrappers
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Polyfill matchMedia
@@ -35,6 +36,11 @@ vi.hoisted(() => {
     });
   }
 });
+
+loadBeforeTests(
+  () => import('../src/components/ui/DropdownMenu'),
+  () => import('../src/components/vault/VaultList'),
+);
 
 // ==========================================================================
 // 13 — Dialog: aria-describedby and focus trap excluding disabled elements
@@ -218,7 +224,15 @@ describe('14 — Toast aria-live attribute', () => {
 // ==========================================================================
 
 describe('15 — VaultList accessibility', () => {
+  afterEach(() => {
+    vi.doUnmock('../src/stores/vaultStore');
+    vi.doUnmock('../src/components/ui/Toast');
+    vi.doUnmock('react-router');
+  });
+
   it('should verify VaultListItem has tabIndex={0} on role="button" div', async () => {
+    // The copy loaded before the tests holds the real store: the mocks below need a new one.
+    vi.resetModules();
     // Mock vaultStore
     vi.doMock('../src/stores/vaultStore', () => ({
       useVaultStore: Object.assign(
@@ -273,13 +287,10 @@ describe('15 — VaultList accessibility', () => {
     const { container } = r(<VaultList onCreateNew={() => {}} />);
     const roleButtons = container.querySelectorAll('[role="button"]');
 
+    expect(roleButtons).toHaveLength(1);
     for (const btn of roleButtons) {
       expect(btn).toHaveAttribute('tabindex', '0');
     }
-
-    vi.doUnmock('../src/stores/vaultStore');
-    vi.doUnmock('../src/components/ui/Toast');
-    vi.doUnmock('react-router');
   });
 });
 

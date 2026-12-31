@@ -9,12 +9,14 @@ import { UnlockScreen } from '../../src/components/auth/UnlockScreen';
 import { useAuthStore } from '../../src/stores/authStore';
 import { api, performTokenRefresh } from '../../src/services/api/client';
 import { cryptoService } from '../../src/services/crypto/cryptoService';
+import { loadVaultKeyFloor } from '../../src/lib/lazyVaultKeyFloor';
 import { logger } from '../../src/lib/logger';
 import { advanceSessionEpoch, sessionEpoch } from '../../src/lib/sessionEpoch';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
 } from '../../src/services/auth/unlockFailures';
+import { loadBeforeTests } from '../support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -146,6 +148,8 @@ function axiosErrorWithStatus(status: number, message = 'Request failed'): Axios
   };
   return error;
 }
+
+loadBeforeTests(loadVaultKeyFloor);
 
 // ---------------------------------------------------------------------------
 // LoginPage

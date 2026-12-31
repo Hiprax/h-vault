@@ -13,10 +13,14 @@ import {
   wrapVaultKey,
   type WrappedVaultKey,
 } from '../src/services/crypto/accountVaultKey';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { proveMasterPassword, proveMasterPasswordForHeldKey } from '../src/lib/masterPasswordProof';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 const EMAIL = 'ada@example.com';
 const PASSWORD = 'Master-Password-1!';
+
+loadBeforeTests(loadVaultKeyFloor);
 
 let heldKey: CryptoKey;
 let wrapper: WrappedVaultKey;

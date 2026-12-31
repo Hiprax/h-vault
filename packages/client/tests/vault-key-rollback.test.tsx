@@ -33,10 +33,12 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 }));
 
 import { RollbackOffer } from '../src/components/auth/RollbackOffer';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { VaultKeyRollbackError } from '../src/services/auth/unlockFailures';
 import { useAuthStore } from '../src/stores/authStore';
 import { checkHeldVaultKey, settleHeldVaultKeyChecks } from '../src/stores/heldVaultKey';
 import type { Binding } from './support/boundWrapper';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import {
   PASSWORD,
   account,
@@ -66,6 +68,8 @@ const FAILED_ATTEMPTS = '__hv_unlock_failed_attempts';
 
 const legacy = (generation: number): Binding => ({ epochId: 'legacy', generation });
 const at = (generation: number, epochId = EPOCH): Binding => ({ epochId, generation });
+
+loadBeforeTests(loadVaultKeyFloor);
 
 // React fetches the offer the first time one is shown, and then holds it back a moment.
 // Shown once here, it is on the screen as soon as a refusal that has one is, so that

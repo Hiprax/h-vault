@@ -90,8 +90,9 @@ stack that publishes exactly one loopback port, and a test suite that gates ever
 
 ### Data
 
-- **Encrypted backups.** Scheduled or on-demand backups, encrypted under a _separate_ backup
-  password so they stay opaque even to a server that holds them. Downloads are signed with
+- **Encrypted backups.** Scheduled or on-demand backups. The names and contents of your entries stay
+  encrypted in them, also for the server that makes them; tags, entry types and dates are readable. A
+  _separate_ backup password protects the copy of the vault key they carry. Downloads are signed with
   HMAC-SHA256 and restore checks the signature against your account's own backup key: a file it
   verifies restores directly, a file that is unsigned or verifies only under the key it carries
   itself restores only once you confirm it, and a file no key verifies is refused.
@@ -99,10 +100,10 @@ stack that publishes exactly one loopback port, and a test suite that gates ever
   re-encrypts incoming rows to the key you already have — and previously-restored content is
   matched by provenance, so re-running the same backup doesn't accumulate duplicates. Any
   folder cycle a malicious file plants is detected and broken.
-- **Full backup, documents included.** **Full Backup** saves your vault and every document, with
-  its name, note, tags, folder and favorite, to your device as one encrypted, signed file. It is
-  made in your browser and never emailed, and **Restore from File** takes it like any backup,
-  documents included. See [Documents and your backups](#documents-and-your-backups).
+- **Full backup, documents included.** **Full Backup** saves your vault and every document outside
+  the trash, with its name, note, tags, folder and favorite, to your device as one signed file, in
+  which the names and contents of everything stay encrypted. It is made in your browser and never
+  emailed, and **Restore from File** takes it like any backup, documents included. See [Documents and your backups](#documents-and-your-backups).
 - **Backup recipients are proven.** Changing where mailed backups go requires your master
   password, and every address other than your own must confirm, through a single-use link
   emailed to it, before it receives a backup. A password reset, a password change or signing out
@@ -490,8 +491,10 @@ vaults; the iteration count is what carries the cost of an offline attack.
 
 ### Backup encryption
 
-Backups are encrypted under a second, independent password, so an operator who holds your
-backup file still holds nothing.
+A backup carries a copy of your vault key under a second, independent password. Whoever holds the
+file can read what is not encrypted in it, such as tags, entry types and dates, but not the names
+and contents of your entries. Those are as safe as the weaker of your two passwords: both can be
+guessed at offline (see [SECURITY.md](SECURITY.md)).
 
 ```mermaid
 flowchart LR
@@ -2249,7 +2252,7 @@ measurement you can check rather than a claim from the day it was written. They 
 | Gate               | Tier | What it runs                                                                                                                                                                                                                                                                                                                                                                                                                   | Replaces                   |
 | ------------------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
 | `engines`          | T0   | Node satisfies `engines.node`; warns if it is not the `.nvmrc` version                                                                                                                                                                                                                                                                                                                                                         | the CI Node matrix's floor |
-| `secrets`          | T0   | Every tracked **and untracked-not-ignored** file scanned for credential patterns                                                                                                                                                                                                                                                                                                                                               | _new_                      |
+| `secrets`          | T0   | Every tracked **and untracked-not-ignored** text file scanned for credential patterns, a short exclusion list (tests and some documents, for example) apart                                                                                                                                                                                                                                                                    | _new_                      |
 | `lint`             | T0   | ESLint + `eslint-plugin-security`, `--max-warnings=0`, emitting SARIF                                                                                                                                                                                                                                                                                                                                                          | `ci` job                   |
 | `format`           | T0   | `prettier --check .`                                                                                                                                                                                                                                                                                                                                                                                                           | _new_                      |
 | `type-check`       | T0   | `tsc --noEmit` across all three packages, **plus their tests and `e2e/`**                                                                                                                                                                                                                                                                                                                                                      | `ci` job                   |
@@ -2267,7 +2270,7 @@ measurement you can check rather than a claim from the day it was written. They 
 | `audit`            | T1   | `npm audit --audit-level=moderate --omit=dev`                                                                                                                                                                                                                                                                                                                                                                                  | `ci` job                   |
 | `osv`              | T1   | `osv-scanner` over **every package in `package-lock.json`**, dev tooling included, against the OSV advisory database: any vulnerability of any severity fails unless a dated, reviewed `VULN-ACCEPT` ledger entry names its exact advisory and version, no `osv-scanner.toml` is honoured, and a scan that read no package is could-not-run (about 2.5 s)                                                                      | _new_                      |
 | `licenses`         | T1   | Every production dependency against the committed licence allowlist; any copyleft fails                                                                                                                                                                                                                                                                                                                                        | _new_                      |
-| `secrets-full`     | T1   | The working tree **plus every blob in git history** scanned for credential patterns                                                                                                                                                                                                                                                                                                                                            | _new_                      |
+| `secrets-full`     | T1   | The text files of the working tree **and of the whole git history** scanned for credential patterns, the same exclusion list apart                                                                                                                                                                                                                                                                                             | _new_                      |
 | `gitleaks`         | T1   | gitleaks' provider-specific rule corpus over **every commit in git history**; its only allowlist is `.gitleaksignore`, one commit-pinned fingerprint per line and one ledger entry per fingerprint (about 2.5 s)                                                                                                                                                                                                               | _new_                      |
 | `deadcode`         | T1   | `knip` (unused files, exports, types, dependencies) + `jscpd` duplication against a committed ceiling                                                                                                                                                                                                                                                                                                                          | _new_                      |
 | `config`           | T1   | `actionlint` on the workflow, `hadolint` on the three Dockerfiles, `spectral` on the generated OpenAPI document                                                                                                                                                                                                                                                                                                                | _new_                      |
@@ -2498,7 +2501,7 @@ on, and `engines.node` was tightened to `>=24` to say so honestly.
 | `npm run audit:integrity`      | Markers that weaken a gate, against the ledger                            |
 | `npm run audit:ratchet`        | The cheap gated numbers, against the baseline                             |
 | `npm run audit:ratchet:full`   | Every gated number, against the baseline                                  |
-| `npm run secret-scan`          | Scan every tracked file for committed secrets                             |
+| `npm run secret-scan`          | Scan the text files for committed secrets, exclusion list apart           |
 | `npm run audit:prod`           | Dependency audit, production deps only                                    |
 | `npm run release:next-version` | Compute the next release tag                                              |
 | `npm run clean`                | Remove `dist/`, `dist-sandbox/`, `node_modules/`, `logs/`, tsc build info |
@@ -3736,6 +3739,6 @@ it privately.
 <div align="center">
 <br/>
 
-**H-Vault** — because the server should never be able to read your passwords, even if it wanted to.
+**H-Vault** — because the server should never need to read your passwords.
 
 </div>

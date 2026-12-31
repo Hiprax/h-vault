@@ -423,9 +423,11 @@ security posture, not a disclaimer.
   that narrowing has exactly one definition that every reader goes through. A cookie the server
   cannot read behaves **exactly as an absent one**, everywhere: not as a server error, and not as a
   distinguishable rejection that would confirm the probe was understood.
-- **Backup theft.** Emailed and downloaded backups carry no plaintext: every row in them is
-  ciphertext under the vault key, and the copy of that vault key they carry for a
-  cross-account restore is sealed under a _separate_ backup password. The file also carries the
+- **Backup theft.** Emailed and downloaded backups carry no name or content of an entry, and no
+  folder name, in readable form: those are ciphertext under the vault key, and the copy of that vault
+  key they carry for a cross-account restore is sealed under a _separate_ backup password. Tags, entry
+  types, favorites, dates and the folder structure are readable in the file, as they are in the
+  database (see _Metadata_ below). The file also carries the
   vault key sealed under your master key, so whoever holds a copy can attack either password
   offline (see _A weak master or backup password_): a backup file is as strong as the weaker of
   the two. A backup you
@@ -597,10 +599,14 @@ security posture, not a disclaimer.
   script can use it while the vault is unlocked but cannot read it out. That matters because
   a vault-key rotation seals the new vault key under that same key, so a copy of it would
   open every later vault key until the master password changed. A copy of the vault key itself
-  opens nothing that is written after a rotation (unless a device is brought to use that key again,
-  see [below](#an-earlier-vault-key-put-back-by-the-server)), but it still opens whatever was sealed before it,
-  wherever a copy of that was kept. Script still present when you next unlock can capture the
-  master password as you type it and derive the key again.
+  opens nothing that is written after a rotation, with one exception (and unless a device goes on
+  using that key, or is brought back to it, see
+  [below](#an-earlier-vault-key-put-back-by-the-server)). A document keeps its own key for as long as
+  it exists, and a rotation only seals that key again under the new vault key: somebody who also has
+  an earlier copy of the document's sealed key can open its name, tags and note as they are edited
+  later. And the copied vault key still opens whatever was sealed before the rotation, wherever a
+  copy of that was kept. Script still present when you next unlock can capture the master password as
+  you type it and derive the key again.
 - **A hostile server rearranging your vault items, beyond what the binding refuses.** A vault
   item's name, its contents, each of its previous passwords and a folder's name are each sealed
   with AES-256-GCM, and every one of them the app writes is sealed to the entry and the field it
@@ -1174,8 +1180,9 @@ directory, a restart). No request logs anywhere near that much in one run.
 
 ### Where mailed backups go
 
-A mailed backup is your whole vault, encrypted, leaving the server as an attachment, so the list
-of addresses it goes to is guarded like a credential:
+A mailed backup is a copy of every entry outside the trash, leaving the server as an attachment.
+Names and contents are encrypted in it; tags, entry types and dates are readable. So the list of
+addresses it goes to is guarded like a credential:
 
 - **Only the master password changes the list.** A session alone (a stolen access token, an
   unlocked browser left behind) cannot add, remove or re-approve a recipient: the list is saved
@@ -1347,8 +1354,9 @@ version, which is one more reason to leave it off.
 ### What an encrypted export or backup file carries
 
 The encrypted vault export (`Settings → Data → Export Vault`, an `.enc` file) and the encrypted
-backup (downloaded, or mailed on a schedule) carry each row's ciphertext and the references an
-import or restore needs, and none of the database's own bookkeeping: no account id (`userId`) and
+backup (downloaded, or mailed on a schedule) carry each row's ciphertext, what is stored readable
+beside it (such as tags, the entry's type, the favorite flag, a folder's icon and colour) and the
+references an import or restore needs, and none of the database's own bookkeeping: no account id (`userId`) and
 no document version counter (`__v`). The export file additionally leaves out the row timestamps,
 which no import reads. Each row keeps its **`_id`**, and that is not bookkeeping: every encrypted
 field of a row is sealed with AES-GCM additional data that names the row's id, so the id is what
@@ -1991,8 +1999,14 @@ What the erasure does not reach, so that "erased" is not taken for more than it 
   replica set such as the Docker stack's, the database's operation log until it wraps.
 - **The owner's own browsers.** The number of the last vault key a device accepted stays in the
   browser's storage under a hash of the address, until the site's data is cleared. A browser that was
-  closed without a lock or a sign-out also keeps its offline copy of the encrypted entries until the
-  site's data is cleared (see [Known gaps](#known-gaps)).
+  closed without a sign-out also keeps the encrypted result of its last vault health check, the
+  record of its session (the address and the sealed vault key among it, encrypted under a key that
+  the browser normally drops with the tab) and, unless the vault was locked first, its offline copy
+  of the entries (see [Known gaps](#known-gaps)). The session record normally goes when the app is next
+  opened there, the rest when the site's data is cleared. If the browser brings the closed tab back,
+  the app shows its lock screen instead, and all three go when somebody signs out there or tries to
+  unlock. A few markers stay as well, some of them with a hash made from the account's id; none holds
+  the address or any of the vault's contents.
 
 A request that was already running can store something for the account **after** the erasure has
 swept: an audit entry, a backup's log entry, which names the recipients, a session. An import checks
@@ -2128,11 +2142,12 @@ under the same per-user rate limits, and it is not audited for the same reason n
 outside the trash, with its name, note, tags, folder and favorite, to the owner's device as one
 file (`.hvbackup`). It is built in the browser and never emailed. What it is, and what it is not:
 
-- **The file is ciphertext.** Each document travels as the stored object, verbatim, with its row:
+- **Names and contents are ciphertext.** Each document travels as the stored object, verbatim, with its row:
   the document key is still wrapped under the vault key, and the vault key is in the file only
   wrapped under the master encryption key and under the backup wrapping key, exactly as in a vault
-  backup. The file is therefore exactly as zero-knowledge as the server. Its plain structure is
-  what the server already holds: sizes, counts, folder ids, favorite flags and timestamps. It
+  backup. The file is therefore exactly as zero-knowledge as the server. What is readable in it is
+  what the server already holds: the tags, types, favorites, dates and folder structure of your
+  entries, as in a vault backup, and each document's sizes, folder, favorite flag and timestamps. It
   carries no document name, tag or note in the clear.
 - **Its confidentiality rests on two passwords.** Whoever holds the file can try to guess the
   master password (against the PBKDF2 copy of the vault key, 600,000 iterations) or the backup
@@ -2422,8 +2437,10 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   included (an advisory can be accepted only through a reviewed ledger entry that expires within
   thirty days and fails the scan once it no longer matches; none is accepted at present), ESLint with `eslint-plugin-security`, static analysis (CodeQL where the CLI is
   installed, otherwise Semgrep CE or OpenGrep, and the gate reports which engine answered),
-  container builds scanned with Trivy (zero fixable CRITICAL/HIGH), a secret scan over every
-  tracked file **and every blob in git history**, gitleaks' provider-specific rule set over
+  container builds scanned with Trivy (zero fixable CRITICAL/HIGH), a secret scan over the
+  text files of the repository **and of its whole git history**, except for a short list of paths
+  (among them the tests, `.env.example`, the lockfile and this document), gitleaks'
+  provider-specific rule set over
   every commit (each allowlisted fixture pinned to one commit and recorded in the
   suppression ledger), the cross-user authorization matrix over the whole
   route table, a conformance run of the storage port against the real object-storage engine

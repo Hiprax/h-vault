@@ -62,9 +62,11 @@ vi.mock('../src/services/offlineCache', async (importOriginal) => ({
 // Imports after mocks. The REAL api client (with its interceptors) and the
 // REAL auth store are intentionally used.
 import { UnlockScreen } from '../src/components/auth/UnlockScreen';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { useAuthStore } from '../src/stores/authStore';
 import { api, clearCsrfToken } from '../src/services/api/client';
 import { accessTokenFor } from './support/accessTokens';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 const USER = { userId: 'user-1', email: 'vault@example.com' };
 
@@ -138,6 +140,8 @@ function restoreAdapter(
 ): void {
   defaults.adapter = adapter;
 }
+
+loadBeforeTests(loadVaultKeyFloor);
 
 beforeEach(() => {
   refreshCount = 0;

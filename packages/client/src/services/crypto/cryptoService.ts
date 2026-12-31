@@ -187,8 +187,9 @@ export class CryptoService {
    * SECURITY TRADE-OFF: an extractable key means page script can call
    * `exportKey()` to obtain raw key material. Accepted for the VAULT key (and
    * not for the MEK, which is non-extractable) because a rotation retires it:
-   * the bytes of a superseded vault key open nothing written after the rotation,
-   * while the MEK outlives every rotation.
+   * the bytes of a superseded vault key open no entry written after the rotation
+   * (a document's details are the exception, because its own key is only wrapped
+   * again: SECURITY.md), while the MEK outlives every rotation.
    */
   async importVaultKey(rawKey: ArrayBuffer): Promise<CryptoKey> {
     return this.subtle.importKey('raw', rawKey, { name: 'AES-GCM', length: AES_KEY_BITS }, true, [

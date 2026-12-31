@@ -147,6 +147,21 @@ describe('SettingsHelp: what each topic tells the reader', () => {
     expect(limits).toContain('will not be usable');
   });
 
+  it('vault key rotation: the old key is not called useless, because a document keeps its own', () => {
+    renderTopic('vault-key-rotation');
+    const limits = bulletsUnder(screen.getByRole('heading', { name: 'Good to know' }));
+
+    // An edit after a rotation re-seals a document's details under the key the document
+    // has always had, so an old vault key with an old copy of that key still opens them.
+    const oldKey = limits.find((point) => point.startsWith('A copy of your old vault key'));
+    expect(oldKey).toContain('cannot open entries or folder names saved after the rotation');
+    expect(oldKey).toContain('each one keeps its own key');
+    expect(oldKey).toContain('the name, tags and note of that document');
+    expect(limits.join(' ')).not.toContain('cannot open anything saved after');
+    // A device refuses the old key only once it has accepted the new one.
+    expect(limits.join(' ')).toContain('Unlock once on each of your devices afterwards');
+  });
+
   it('entry sealing: same key, nothing visible changes, and what it leaves to a rotation', () => {
     renderTopic('entry-reseal');
     const who = bulletsUnder(screen.getByRole('heading', { name: 'Who needs it' })).join(' ');

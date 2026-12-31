@@ -16,6 +16,7 @@
  *     "Failed to fetch dynamically imported module" to a person.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
   encryptedStorage: {
@@ -41,6 +42,8 @@ afterEach(() => {
   vi.doUnmock(ENGINE);
   vi.resetModules();
 });
+
+loadBeforeTests(freshLoader, () => import('../src/services/documents/uploadRecovery'));
 
 describe('lazyUploadRecovery', () => {
   it('loads the real recovery engine', async () => {

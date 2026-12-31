@@ -16,6 +16,7 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { openRawDatabase, withIndexedDB } from './indexeddbFailures.js';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests.js';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
   encryptedStorage: {
@@ -83,6 +84,8 @@ async function loadPage() {
   };
 }
 type Page = Awaited<ReturnType<typeof loadPage>>;
+
+loadBeforeTests(loadPage, () => import('../src/services/crypto/vaultKeyFloor'));
 
 let userSeq = 0;
 let userId = '';

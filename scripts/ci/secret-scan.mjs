@@ -25,8 +25,9 @@
  *
  * Text is read whatever its size. A binary file is not, and every one is named, in
  * the output and in the report, so that "no secrets" never covers a file nobody
- * looked at. What a matching line holds is never printed or stored, only where it is:
- * this output ends up in logs, scrollback and pasted issues.
+ * looked at. The paths in `EXCLUDED` below are not read either, in any of the modes.
+ * What a matching line holds is never printed or stored, only where it is: this
+ * output ends up in logs, scrollback and pasted issues.
  *
  * A line holding `secret-scan:allow` is skipped, for the rare true negative.
  */

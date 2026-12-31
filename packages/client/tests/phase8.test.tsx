@@ -266,6 +266,7 @@ vi.mock('@hvault/shared', async () => {
 // ---------------------------------------------------------------------------
 
 import { VaultItemForm } from '../src/components/vault/VaultItemForm';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -313,6 +314,10 @@ loadBeforeTests(
   () => import('../src/pages/AuditLogPage'),
   () => import('../src/pages/BackupSettingsPage'),
   () => import('../src/pages/SessionsPage'),
+  () => import('../src/components/auth/UnlockScreen'),
+  () => import('../src/components/vault/VaultItemDetail'),
+  () => import('../src/components/vault/VaultList'),
+  loadVaultKeyFloor,
 );
 
 describe('Phase 8.1: VaultItemForm boolean custom field', () => {

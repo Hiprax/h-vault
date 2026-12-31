@@ -249,6 +249,7 @@ import { useAuthStore } from '../src/stores/authStore';
 import { useVaultStore } from '../src/stores/vaultStore';
 import { isStorageDegraded } from '../src/stores/encryptedStorage';
 import { AppLayout } from '../src/components/layout/AppLayout';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -309,6 +310,8 @@ function makeDecryptedItem(
 
 /** The environment's own `fetch`, restored after every case. */
 const realFetch = globalThis.fetch;
+
+loadBeforeTests(() => import('../src/components/vault/VaultList'));
 
 beforeEach(() => {
   vi.clearAllMocks();

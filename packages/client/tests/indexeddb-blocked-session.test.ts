@@ -37,6 +37,7 @@ import {
   withIndexedDB,
 } from './indexeddbFailures.js';
 import { accessTokenFor } from './support/accessTokens.js';
+import { loadBeforeTests } from './support/loadBeforeTests.js';
 
 vi.mock('../src/stores/encryptedStorage', () => ({
   encryptedStorage: {
@@ -89,6 +90,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { loginApi, login2faApi } from '../src/services/api/authApi';
 import { clearCsrfToken } from '../src/services/api/client';
 import { clearSettingsCache } from '../src/hooks/useUserSettings';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import {
   BLOCKED_OPEN_GRACE_MS,
   deriveUserHash,
@@ -108,6 +110,8 @@ const mockVaultKey = {} as CryptoKey;
 
 let userSeq = 0;
 let held: IDBDatabase[] = [];
+
+loadBeforeTests(loadVaultKeyFloor);
 
 beforeEach(() => {
   vi.clearAllMocks();

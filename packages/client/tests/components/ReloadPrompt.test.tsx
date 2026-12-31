@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react';
 import React from 'react';
+import { loadBeforeTests } from '../support/loadBeforeTests';
 
 // Override the virtual module alias mock to capture onRegisteredSW
 let mockNeedRefresh = false;
@@ -38,6 +39,8 @@ vi.mock('../../src/services/api/releaseStatusApi', () => ({
   markReleaseNotesSeenApi: vi.fn(),
   checkForUpdateNowApi: vi.fn(),
 }));
+
+loadBeforeTests(() => import('../../src/components/layout/ReloadPrompt'));
 
 describe('ReloadPrompt', () => {
   beforeEach(() => {

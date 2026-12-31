@@ -332,7 +332,7 @@ because the obvious way past each of them is the wrong one.
   itself. Note what it adds over `property`, which also runs two zones: that gate's config
   includes `tests/property/**` and nothing else, so until this one existed roughly 7,400 of
   this repository's tests had only ever been executed where local time and UTC agree.
-- **`secrets-full`** scans the working tree and **every blob in git history**. A finding in
+- **`secrets-full`** scans the working tree and the **whole git history**. A finding in
   history is already compromised: it is in every clone and every fork, and no later commit
   takes it back. **Rotate the credential first.** Rewriting history is optional cleanup
   afterwards, never the fix. The scanner says where a match is and never prints or stores the

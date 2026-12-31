@@ -8,6 +8,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WrappedVaultKey } from '../src/services/crypto/accountVaultKey';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 const CHUNK = '../src/services/crypto/vaultKeyFloor.js';
 const WRAPPER: WrappedVaultKey = { encrypted: 'e', iv: 'i', tag: 't', binding: undefined };
@@ -36,6 +37,8 @@ afterEach(() => {
   vi.resetModules();
   vi.restoreAllMocks();
 });
+
+loadBeforeTests(fresh, () => import('../src/services/crypto/vaultKeyFloor'));
 
 describe('the check for an older vault key', () => {
   it('is loaded once, for everybody who asks', async () => {

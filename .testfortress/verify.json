@@ -58,7 +58,7 @@
     "audit:secrets": {
       "cmd": "node scripts/ci/secret-scan.mjs --report",
       "tier": 0,
-      "gate": "0 findings across every tracked and untracked-not-ignored file",
+      "gate": "0 findings across every tracked and untracked-not-ignored text file outside the scanner's exclusion list",
       "report": "secrets.json"
     },
     "lint": {
@@ -298,7 +298,7 @@
     "audit:secrets:full": {
       "cmd": "npm run audit:secrets:full",
       "tier": 1,
-      "gate": "0 findings across the working tree AND every blob in git history",
+      "gate": "0 findings across the text files of the working tree AND of the whole git history, outside the scanner's exclusion list",
       "report": "secrets-full.json"
     },
     "audit:secrets:gitleaks": {

@@ -23,6 +23,7 @@ import axios, {
 } from 'axios';
 
 import { accessTokenFor } from './support/accessTokens';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 const REFRESH_LOCK_NAME = 'hv-token-refresh';
 /** The account signed in here, which every minted token names as its owner. */
@@ -199,6 +200,8 @@ async function loadClient(): Promise<typeof import('../src/services/api/client')
   mod.api.defaults.adapter = mockAdapter;
   return mod;
 }
+
+loadBeforeTests(loadClient, () => import('../src/services/api/authApi'));
 
 const originalAxiosAdapter = axios.defaults.adapter;
 

@@ -702,6 +702,30 @@ describe('OnboardingGuide', () => {
     expect(screen.getByText('Zero-Knowledge Architecture')).toBeInTheDocument();
   });
 
+  it('says what a copied database does not give away, and promises no safety from a hostile server', async () => {
+    render(<OnboardingGuideReal />);
+    fireEvent.click(await screen.findByText('Next'));
+
+    const promise = screen.getByText(/^Your entries are encrypted and decrypted/).textContent;
+    // The database also holds the vault key locked under the backup password, if there is one.
+    expect(promise).toContain(
+      'copies its database cannot read them without your master password, or your backup password if you have set up encrypted backups.',
+    );
+    // Such a server also delivers the app, so the vault is not safe from it. And it stores
+    // tags and dates readable, so it does see some unencrypted data.
+    expect(promise).not.toMatch(/compromised|remains secure|unencrypted data/);
+  });
+
+  it('names the one way back from a lost master password', async () => {
+    render(<OnboardingGuideReal />);
+    fireEvent.click(await screen.findByText('Next'));
+    fireEvent.click(screen.getByText('Next'));
+
+    expect(screen.getByText(/^Your master password is the key/)).toHaveTextContent(
+      'it never leaves your device. If you lose it, your data cannot be recovered, unless you have already set up encrypted backups and still know the backup password.',
+    );
+  });
+
   it('navigates back when Back is clicked', async () => {
     render(<OnboardingGuideReal />);
     // Go forward
