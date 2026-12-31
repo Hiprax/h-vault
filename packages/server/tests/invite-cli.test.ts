@@ -57,6 +57,11 @@ describe('invite <email>', () => {
     const rows = await invitations().find({}).toArray();
     expect(rows).toHaveLength(1);
     expect(rows[0]?.email).toBe('friend@example.org');
+    // Above the link: who it is for and until when, as stored.
+    const expiresAt = rows[0]?.expiresAt as Date;
+    expect(out[out.indexOf(links[0]!) - 1]).toBe(
+      `Invitation for friend@example.org, valid until ${expiresAt.toISOString()}:`,
+    );
     // An operator invitation belongs to no account.
     expect(rows[0]?.userId).toBeNull();
     expect(JSON.stringify(rows[0])).not.toContain(token);

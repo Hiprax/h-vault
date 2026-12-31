@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { findPackageJSON } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
@@ -1723,13 +1724,12 @@ describe('the hand-pinned tool labels', () => {
   // must name the releases actually installed. The client suite checks this
   // too; it lives here as well because these constants are this package's,
   // and a dependency bump that forgets them should fail where they are defined.
+  // Found the way an import finds it, not by a path: a mutation sandbox can lie below
+  // the directory that holds `node_modules`.
   const installedVersion = (pkg: string): string => {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-    return (
-      JSON.parse(
-        readFileSync(path.join(repoRoot, 'node_modules', pkg, 'package.json'), 'utf-8'),
-      ) as { version: string }
-    ).version;
+    const manifest = findPackageJSON(pkg, import.meta.url);
+    if (manifest === undefined) throw new Error(`${pkg} is not installed`);
+    return (JSON.parse(readFileSync(manifest, 'utf-8')) as { version: string }).version;
   };
 
   it('names the jsonrepair and prettier releases actually installed', () => {

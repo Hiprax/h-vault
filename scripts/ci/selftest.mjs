@@ -97,8 +97,8 @@ const fatal = (msg) => {
 /**
  * The environment for git in the WORKSPACE copy, and for every gate run there
  * (several run git themselves: secret-scan, gitleaks, coverage, mutation-diff).
- * The machine's own git configuration and every inherited `GIT_*` variable are
- * kept out of it; `lib/hermetic-git.mjs` says what that hides and why. The
+ * The machine's own git configuration, every inherited `GIT_*` variable and
+ * `HVAULT_DIFF_BASE` are kept out of it; `lib/hermetic-git.mjs` says why. The
  * enumeration of the REAL checkout below keeps the developer's environment on
  * purpose: it must list what the real gates see.
  */

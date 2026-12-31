@@ -1339,8 +1339,10 @@ describe('what one upload may send to the storage engine (SEC-06)', () => {
 
     it('answers 404 without touching the engine when the upload ends before the charge', async () => {
       // Cancelled between the lookup and the charge. This request stored nothing, so
-      // there is nothing of its own to delete either.
+      // there is nothing of its own to delete either. The person's OTHER upload is still
+      // open: it must not be taken for this one, which would say "allowance spent".
       const seeded = await seedShape(shape);
+      const other = await seedShape(shape);
       const realExec = mongoose.Query.prototype.exec;
       vi.spyOn(mongoose.Query.prototype, 'exec').mockImplementation(async function (
         this: mongoose.Query<unknown, unknown>,
@@ -1362,6 +1364,7 @@ describe('what one upload may send to the storage engine (SEC-06)', () => {
       expect(res.body.message).toBe('Upload not found');
       expect(store).not.toHaveBeenCalled();
       expect(remove).not.toHaveBeenCalled();
+      expect(await chargedTo(other)).toBe(0);
     });
 
     it('answers with the engine failure, and logs, when the charge cannot be given back', async () => {

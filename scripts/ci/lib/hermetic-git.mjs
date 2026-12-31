@@ -21,6 +21,11 @@
  * a foreign repository must clear; and `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
  * carry a parent's `git -c` settings past any file-level isolation.
  *
+ * `HVAULT_DIFF_BASE` is dropped for the same reason as the location variables: it
+ * names a commit of the REAL repository. `npm run ci` is run with it when a whole
+ * branch is judged, and a per-change gate that a test starts in a throwaway
+ * repository would then answer "could not run", because no such commit exists there.
+ *
  * Pure by contract, like every `scripts/ci/lib/**` module: nothing runs at module
  * scope, because tests import it.
  */
@@ -28,14 +33,16 @@ import { execFileSync } from 'node:child_process';
 
 /**
  * The environment for git in a throwaway repository, and for any child that runs
- * git there. Everything that is not a `GIT_*` variable is kept as it was.
+ * git there. Every variable but `GIT_*` and `HVAULT_DIFF_BASE` is kept as it was.
  *
  * @param {NodeJS.ProcessEnv} [base] the environment to start from (a copy is returned)
  * @returns {NodeJS.ProcessEnv}
  */
 export function hermeticGitEnv(base = process.env) {
   return {
-    ...Object.fromEntries(Object.entries(base).filter(([key]) => !key.startsWith('GIT_'))),
+    ...Object.fromEntries(
+      Object.entries(base).filter(([key]) => !key.startsWith('GIT_') && key !== 'HVAULT_DIFF_BASE'),
+    ),
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
   };

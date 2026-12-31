@@ -14,6 +14,7 @@
  * often a text was read.
  */
 
+import { defaultTreeAdapter } from 'parse5';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** What each expensive step was given, recorded by the watched real modules. */
@@ -72,7 +73,9 @@ vi.mock('remark-rehype', async (importOriginal) => {
 
 import { renderHtml, HTML_PREVIEW_NOTICE } from '../src/sandbox/renderers/html';
 import { renderImage } from '../src/sandbox/renderers/image';
+import { HTML_PREVIEW_MAX_NODES, MarkupLimitError } from '../src/sandbox/renderers/limits';
 import { renderMarkdown } from '../src/sandbox/renderers/markdown';
+import { withParseLimits } from '../src/sandbox/renderers/parseLimits';
 import { REMOTE_CONTENT_NOTICE } from '../src/sandbox/renderers/pipeline';
 import { renderText } from '../src/sandbox/renderers/text';
 
@@ -690,6 +693,22 @@ describe('a stored web page', () => {
   });
 });
 
+describe('the limit on the nodes of one parse', () => {
+  const makeNodes = (count: number) => () => {
+    for (let made = 0; made < count; made += 1) defaultTreeAdapter.createCommentNode('');
+    return 'parsed';
+  };
+
+  it('admits exactly the limit and stops at one more, leaving the parser as it was', () => {
+    const { createCommentNode } = defaultTreeAdapter;
+    expect(withParseLimits(0, makeNodes(HTML_PREVIEW_MAX_NODES))).toBe('parsed');
+    expect(() => withParseLimits(0, makeNodes(HTML_PREVIEW_MAX_NODES + 1))).toThrow(
+      MarkupLimitError,
+    );
+    expect(defaultTreeAdapter.createCommentNode).toBe(createCommentNode);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Tables: a few cells can claim a grid of any size
 // ---------------------------------------------------------------------------
@@ -1080,6 +1099,7 @@ describe('a stored drawing', () => {
     expect(view.querySelector('img')).toBeNull();
     expect(created).toEqual([]);
     expect(shownSource(view)).toBe(DRAWING);
+    expect(view.querySelectorAll('.hv-notice')).toHaveLength(0);
     expect(buttonNames(view)).toEqual([expect.stringMatching(DRAW)]);
 
     press(view, DRAW);
@@ -1092,6 +1112,19 @@ describe('a stored drawing', () => {
     press(view, /^Show the source$/);
     expect(view.querySelector('img')).toBeNull();
     expect(shownSource(view)).toBe(DRAWING);
+  });
+
+  it('whose bytes are mostly not text says so above its source, and can still be drawn', async () => {
+    const view = renderImage(document, new Uint8Array(64).fill(0xff).buffer, 'svg');
+    expect(view.querySelectorAll('.hv-notice')).toHaveLength(1);
+    expect(view.firstElementChild?.textContent).toMatch(/much of it is not valid UTF-8/);
+    expect(shownSource(view)).toBe('\uFFFD'.repeat(64));
+    expect(view.querySelector('img')).toBeNull();
+
+    press(view, DRAW);
+    await until(() => expect(view.querySelector('img')).not.toBeNull());
+    expect(created[0]?.size).toBe(64);
+    expect(notices(view)).toMatch(/much of it is not valid UTF-8/);
   });
 
   it('that cannot be drawn says so and still gives its source back', async () => {
