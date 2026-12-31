@@ -780,12 +780,13 @@ elsewhere in this document as closed.
   ends all of it_ above). Turning two-factor sign-in off, setting it up, making new backup codes and
   deleting the account check the master password first, but do not check again at the moment they
   write that it is still the current one.
-- **The storage engine is several releases behind.** The stack ships Garage 2.3.0. The releases from
-  2.5.0 on cannot be downgraded again, so moving to one is a decision of its own. The OSV database
-  lists advisories, several of them rated high, for libraries in the engine's lock file; which of
-  those the image contains and can reach was not determined. The image scan before every push leaves
-  this image out: it is pulled rather than built here, and holds one static program that the scanner
-  cannot look into. What limits it is described under
+- **The storage engine contains libraries with known flaws.** The stack ships Garage 2.6.0. On
+  2026-12-31 the OSV database listed advisories for 13 libraries in the lock file of that release, two
+  of them with a high rating (`quick-xml` and `rustls-webpki`); it listed 38 for Garage 2.3.0, which
+  H-Vault 0.24.0 ships. Which of them the image contains and can reach was not determined. An engine
+  that has run 2.5 or newer does not go back to an older release (README, "Roll back"). The image
+  scan before every push leaves this image out: it is pulled rather than built here, and holds one
+  static program that the scanner cannot look into. What limits it is described under
   [The object storage service](#the-object-storage-service): no published port, a key pair that only
   the application is given to use it with, and nothing but ciphertext inside.
 - **A restored database is as old as its dump.** It brings back the passwords, two-factor settings

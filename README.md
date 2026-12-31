@@ -1097,13 +1097,14 @@ downtime window** while the containers are recreated.
 
 > **The document storage does not go back to 0.24.0 or older by itself.** Those versions run Garage 2.3,
 > and Garage's developers rule out opening its storage with an older release once 2.5 or newer has
-> opened it. Keep the newer engine instead, as shown here: the older version works with it. If you
-> restore the document storage saved before the update, you do not need this.
+> opened it. Keep the newer engine instead, as shown here: the older version works with it. Do this
+> **even if you go back to the document storage saved before the update**, because the restore starts the
+> newer engine on it.
 
 To keep the newer storage engine, do this **before** you check out the older version: copy the
 `image:` line of `hvault-s3` from `docker-compose.yml` into a file named `docker-compose.override.yml`
-beside it, which Compose loads by itself (add it to that file if you already have one). Delete it when
-you update again.
+beside it, which Compose loads by itself (add it to that file if you already have one). Delete it once
+you have updated again.
 
 ```yaml
 services:
@@ -1111,8 +1112,10 @@ services:
     image: dxflrs/garage:<the version and digest you copied>
 ```
 
-If you run the engine as a non-root user, copy the `FROM` line of `docker/garage.Dockerfile` instead, and
-put it back into that file after the checkout.
+If you run the engine as a non-root user, copy the `FROM` line of `docker/garage.Dockerfile` instead.
+After the checkout and the change to `.env` below, put it back into that file and run
+`docker compose build hvault-s3` **before** the last line: without the build, Compose starts the old
+engine from an image that is still on the host. Undo the change to that file before you update again.
 
 Then switch to the older version:
 
