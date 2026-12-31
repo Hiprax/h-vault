@@ -224,6 +224,24 @@ describe('F-13: what the routes are handed has no operator key, from the query o
     expect(onlySeen().query).toStrictEqual({ sortOrder: 'desc' });
   });
 
+  it('keeps the plain value of a whitelisted parameter that also arrives with nested keys', async () => {
+    // Up to hppx 0.5 the later shape replaced the earlier one without a word, so a
+    // route was handed less than had been sent. Both now arrive, and a schema that
+    // wants strings refuses the pair.
+    await request(app).get('/api/v1/health?tags=a&tags[x]=b');
+    expect(onlySeen().query).toStrictEqual({ tags: ['a', { x: 'b' }] });
+
+    seen.length = 0;
+    await request(app).get('/api/v1/health?tags=a&tags[$ne]=b');
+    expect(forbiddenKeysIn(onlySeen().query)).toEqual([]);
+    expect(seen[0]!.query).toStrictEqual({ tags: 'a' });
+  });
+
+  it('drops a parameter whose name carries an invisible line separator (U+2028)', async () => {
+    await request(app).get('/api/v1/health?sort%E2%80%A8Order=asc&keep=1');
+    expect(onlySeen().query).toStrictEqual({ keep: '1' });
+  });
+
   it('leaves a JSON body to the filter alone: hppx does not touch it, nothing is collapsed', async () => {
     const agent = request.agent(app);
     const csrf = await getCsrf(agent);
