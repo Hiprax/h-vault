@@ -285,7 +285,7 @@ export async function withPortRetry<T>(create: (port: number) => Promise<T>): Pr
  *
  * Only the reservation changes. The journal stays on, a write acknowledged with
  * `j: true` survives a killed mongod, and a record larger than the file (a 16 MB
- * document, a 60 MB transaction) still commits: measured on mongod 8.2.6.
+ * document, a 60 MB transaction) still commits: measured on mongod 8.2.6, and the suite runs on 8.3.
  */
 const TEST_JOURNAL_ARGS: readonly string[] = [
   '--wiredTigerEngineConfigString',

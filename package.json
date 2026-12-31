@@ -120,9 +120,6 @@
     "ip-address": "^10.7.4",
     "lodash": ">=4.17.24",
     "minimatch@^10.0.0": "^11.0.26",
-    "mongodb-memory-server-core": {
-      "mongodb": "$mongodb"
-    },
     "path-to-regexp": ">=8.3.1",
     "picomatch": ">=2.3.2",
     "postcss": "^8.5.23",
@@ -154,7 +151,7 @@
     "license-checker-rseidelsohn": "^5.0.1",
     "lint-staged": "^17.5.1",
     "mongodb": "~7.9.1",
-    "mongodb-memory-server": "^11.3.0",
+    "mongodb-memory-server": "^12.1.0",
     "otpauth": "^9.6.0",
     "prettier": "^3.10.1",
     "rimraf": "^6.1.4",
@@ -167,7 +164,7 @@
     "@scarf/scarf": false,
     "argon2": false,
     "esbuild@0.28.1": true,
-    "mongodb-memory-server@11.3.0": true
+    "mongodb-memory-server@12.1.0": true
   },
   "scarfSettings": {
     "enabled": false

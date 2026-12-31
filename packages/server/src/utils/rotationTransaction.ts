@@ -51,7 +51,7 @@ const ROLLED_BACK_CODES: ReadonlySet<unknown> = new Set([
 /**
  * Inside a transaction mongod reports a rollback that freed its cache as an ordinary
  * write conflict (112), and only the text tells the two apart. The first pair is
- * MongoDB 8.0's wording, the second 8.2's.
+ * MongoDB 8.0's wording, the second that of 8.2 and 8.3.
  */
 const CACHE_PRESSURE_TEXT =
   /rolled back for eviction|cache overflow|oldest pinned transaction|cache capacity has overflown/i;
