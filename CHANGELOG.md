@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **Behaviour change: the document storage engine moves from Garage 2.3 to 2.6, and does not go back (deployment).** Garage's developers rule out opening its storage with an older release once 2.5 or newer has opened it. Save the database and the document storage before you update. To return to 0.24.0 or older afterwards, read "Roll back" in the README first. Stored documents and unfinished uploads are kept.
 - **A schedule in `BREACH_SEED_REFRESH_CRON` with a range past the end of its field, such as `0-60/7`, is no longer accepted (server).** The refresh of the breached-password ranges is then switched off, with a warning in the log. Minutes go from 0 to 59.
 - **`POST /tools/check-password-breach` answers 502 instead of 500 when the address of Have I Been Pwned cannot be resolved (server).** Other connection failures were already answered this way. The web app does not use this request: it checks passwords in batches, and that request answers as before.
 - **A list parameter that is sent both as a value and with nested names (`tags=a&tags[x]=b`) keeps both (server).** The later one used to replace the earlier one silently. The web app never sends one.

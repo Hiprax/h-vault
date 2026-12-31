@@ -1095,6 +1095,27 @@ downtime window** while the containers are recreated.
 > interrupted vault key rotation there**, even if that version says that it cannot be finished:
 > update again and finish it then. Abandoning it can lose the entries it had already re-encrypted.
 
+> **The document storage does not go back to 0.24.0 or older by itself.** Those versions run Garage 2.3,
+> and Garage's developers rule out opening its storage with an older release once 2.5 or newer has
+> opened it. Keep the newer engine instead, as shown here: the older version works with it. If you
+> restore the document storage saved before the update, you do not need this.
+
+To keep the newer storage engine, do this **before** you check out the older version: copy the
+`image:` line of `hvault-s3` from `docker-compose.yml` into a file named `docker-compose.override.yml`
+beside it, which Compose loads by itself (add it to that file if you already have one). Delete it when
+you update again.
+
+```yaml
+services:
+  hvault-s3:
+    image: dxflrs/garage:<the version and digest you copied>
+```
+
+If you run the engine as a non-root user, copy the `FROM` line of `docker/garage.Dockerfile` instead, and
+put it back into that file after the checkout.
+
+Then switch to the older version:
+
 ```bash
 git checkout v0.20.0           # the release you want back
 # set HVAULT_VERSION=0.20.0 in .env, then:
@@ -2796,7 +2817,7 @@ image builds and the harnesses, and a fifth only when `trivy` is not on `PATH`:
 | `mongo:8.0` (digest-pinned)                                  | 1.29 GB | the `FROM` of `docker/mongo.Dockerfile`                  |
 | `aquasec/trivy:0.77.0` (digest-pinned)                       | 260 MB  | only when `trivy` is absent from `PATH`                  |
 | `node:24-alpine3.25` (digest-pinned)                         | 244 MB  | the `base` stage every image built here is built through |
-| `dxflrs/garage:v2.3.0` (digest-pinned)                       | 100 MB  | `storage`, `e2e`, `a11y`, `sandbox`, `flake`, `deploy`   |
+| `dxflrs/garage:v2.6.0` (digest-pinned)                       | 100 MB  | `storage`, `e2e`, `a11y`, `sandbox`, `flake`, `deploy`   |
 | `nginx/nginx-unprivileged:1.30.9-alpine3.24` (digest-pinned) | 90 MB   | the `web` stage                                          |
 
 Trivy's vulnerability database is a further download on its first scan, into the named

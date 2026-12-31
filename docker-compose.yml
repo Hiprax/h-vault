@@ -776,7 +776,7 @@ services:
   # and no code from it in this repository — the same posture this stack already
   # holds for mongo:8.0 under SSPL-1.0.
   hvault-s3:
-    image: dxflrs/garage:v2.3.0@sha256:866bd13ed2038ba7e7190e840482bc27234c4afaf77be8cfa439ae088c1e4690
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
     container_name: ${HVAULT_STACK_NAME:-hvault}-s3
     restart: unless-stopped
     # The image's own CMD is `/garage server`; the entrypoint is empty. Both are

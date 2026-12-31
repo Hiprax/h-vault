@@ -20,7 +20,7 @@
 # (a test holds the two equal), so switching changes the user and nothing else.
 # The image has no shell and no package manager, which is why there is no RUN
 # here: the engine is one static binary, `/garage`.
-FROM dxflrs/garage:v2.3.0@sha256:866bd13ed2038ba7e7190e840482bc27234c4afaf77be8cfa439ae088c1e4690
+FROM dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
 
 # Numeric, like every other USER in this repository: the image has no
 # /etc/passwd entry to resolve a name against, and the tmpfs the alternative
