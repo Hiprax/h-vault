@@ -2512,7 +2512,7 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   release build (their base images, `node:24-alpine3.25`, `mongo:8.0`, Nginx and Garage, are
   all pinned by digest, as are the Dockerfile frontend and the BuildKit the release builds
   with, and the development stack's database names the same digest); the vulnerability
-  database Trivy fetches (the scanner itself, `aquasec/trivy:0.75.0`, is pinned by digest:
+  database Trivy fetches (the scanner itself, `aquasec/trivy:0.77.0`, is pinned by digest:
   Trivy's own releases were compromised in March 2026, GHSA-69fq-xp46-6x23); and the MongoDB
   server binary the test harness downloads, which is checked only against a checksum served
   from the same host. The npm dependency tree is pinned by the lockfile's integrity hashes.

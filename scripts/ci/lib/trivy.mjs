@@ -17,13 +17,13 @@
  * compromised in March 2026 (GHSA-69fq-xp46-6x23, malicious v0.69.4 to v0.69.6
  * images), and the docker gate hands it the daemon socket. A floating `latest`
  * would run whatever was last pushed under that name with that access. The
- * digest is the multi-platform index digest of 0.75.0, read from Docker Hub and
- * from Aqua's own GHCR copy on 2026-10-20 (the two agreed). The vulnerability
+ * digest is the multi-platform index digest of 0.77.0, read from Docker Hub and
+ * from Aqua's own GHCR copy on 2026-12-31 (the two agreed). The vulnerability
  * DATABASE is still fetched fresh on every scan; only the scanner is pinned.
  * CONTRIBUTING.md, "Refreshing the release workflow's pins", is how to move it.
  */
 export const TRIVY_IMAGE =
-  'aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa';
+  'aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36';
 
 /**
  * The scan both callers run, minus the subject (an image reference, or

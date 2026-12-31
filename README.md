@@ -2736,11 +2736,11 @@ scanner version reports differently, which reads as a regression no code caused.
 | Tool          | Version | Gate it feeds | Install                                                                                                             |
 | ------------- | ------- | ------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `actionlint`  | 1.7.12  | `config`      | [release archive](https://github.com/rhysd/actionlint/releases)                                                     |
-| `hadolint`    | 2.14.0  | `config`      | [release binary](https://github.com/hadolint/hadolint/releases)                                                     |
-| `oasdiff`     | 1.28.0  | `openapi`     | [release archive](https://github.com/oasdiff/oasdiff/releases)                                                      |
+| `hadolint`    | 2.17.0  | `config`      | [release binary](https://github.com/hadolint/hadolint/releases)                                                     |
+| `oasdiff`     | 1.46.0  | `openapi`     | [release archive](https://github.com/oasdiff/oasdiff/releases)                                                      |
 | `diff-cover`  | 10.4.1  | `coverage`    | hash-locked `scripts/ci/requirements-diff-cover.txt` (see CONTRIBUTING.md), or `uv tool install diff-cover==10.4.1` |
 | `gitleaks`    | 8.30.1  | `gitleaks`    | [release archive](https://github.com/gitleaks/gitleaks/releases)                                                    |
-| `osv-scanner` | 2.4.0   | `osv`         | [release binary](https://github.com/google/osv-scanner/releases)                                                    |
+| `osv-scanner` | 2.8.1   | `osv`         | [release binary](https://github.com/google/osv-scanner/releases)                                                    |
 
 `~/.local/bin` is enough for all six; none of them needs root. If you append that
 directory to `PATH` in a shell profile, **start the run from a fresh login shell**:
@@ -2762,15 +2762,15 @@ caused, so ask:
 
 ```bash
 actionlint -version                # 1.7.12
-hadolint --version                 # Haskell Dockerfile Linter 2.14.0
-oasdiff --version                  # oasdiff version 1.28.0
+hadolint --version                 # Haskell Dockerfile Linter 2.17.0
+oasdiff --version                  # oasdiff version 1.46.0
 diff-cover --version               # diff-cover 10.4.1
 gitleaks version                   # 8.30.1
-osv-scanner --version              # osv-scanner version: 2.4.0
+osv-scanner --version              # osv-scanner version: 2.8.1
 ```
 
 For the record, the durations published in this section were measured on a machine
-carrying hadolint **2.15.1**, one minor above the pin. Nothing in the run noticed, which
+carrying hadolint **2.15.1** while the pin was 2.14.0. Nothing in the run noticed, which
 is the point of the paragraph.
 
 **Docker, for seven gates and no fallback.** `docker` (push tier) builds all four images
@@ -2783,7 +2783,7 @@ engine beside the built artifact for the same reason; `flake` (release tier) run
 Playwright suite three times over and so inherits the same need; and `deploy` (release
 tier) stands the whole Compose stack up from nothing. All seven declare the daemon as a prerequisite and
 report **could not run** without it, which is exit 2 and not a pass. Trivy is optional: absent from `PATH`, the container
-gate runs the digest-pinned `aquasec/trivy:0.75.0` against a named cache volume instead, which needs the
+gate runs the digest-pinned `aquasec/trivy:0.77.0` against a named cache volume instead, which needs the
 daemon socket: under rootless Docker that is `$XDG_RUNTIME_DIR/docker.sock`, not
 `/var/run/docker.sock`.
 
@@ -2794,7 +2794,7 @@ image builds and the harnesses, and a fifth only when `trivy` is not on `PATH`:
 | Image                                                        | Size    | Pulled for                                               |
 | ------------------------------------------------------------ | ------- | -------------------------------------------------------- |
 | `mongo:8.0` (digest-pinned)                                  | 1.29 GB | the `FROM` of `docker/mongo.Dockerfile`                  |
-| `aquasec/trivy:0.75.0` (digest-pinned)                       | 260 MB  | only when `trivy` is absent from `PATH`                  |
+| `aquasec/trivy:0.77.0` (digest-pinned)                       | 260 MB  | only when `trivy` is absent from `PATH`                  |
 | `node:24-alpine3.25` (digest-pinned)                         | 244 MB  | the `base` stage every image built here is built through |
 | `dxflrs/garage:v2.3.0` (digest-pinned)                       | 100 MB  | `storage`, `e2e`, `a11y`, `sandbox`, `flake`, `deploy`   |
 | `nginx/nginx-unprivileged:1.30.9-alpine3.24` (digest-pinned) | 90 MB   | the `web` stage                                          |
@@ -2930,7 +2930,7 @@ the Docker base images. After those are cached the gauntlet is offline apart fro
 gates. The dependency audit asks the registry every time, and the two that build images
 (`ci:docker` and `test:deploy`) need Docker Hub on every run even with every layer cached:
 BuildKit asks the registry for image metadata before each build, the Dockerfiles'
-`# syntax=` frontend (`docker/dockerfile:1.28.0`, pinned by digest) first. `ci:docker` also needs Trivy's database
+`# syntax=` frontend (`docker/dockerfile:1.29.0`, pinned by digest) first. `ci:docker` also needs Trivy's database
 registry whenever its cached database has passed its `NextUpdate`, a day after it was
 built. A resolver that cannot answer therefore fails those gates at their first build
 (`resolve image config for docker-image://docker.io/docker/dockerfile:…`, then `failed

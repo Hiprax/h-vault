@@ -364,7 +364,7 @@ because the obvious way past each of them is the wrong one.
   `file` `package-lock.json`, `maxHits` equal to the findings it excuses (1 for a single package version), a reviewer, real calendar dates and an expiry at
   most thirty days out, one entry per advisory. The gate re-checks every one of
   those itself and goes red on an entry that no longer excuses anything, so an acceptance is
-  re-read monthly and removed the day a fix ships. It needs `osv-scanner` 2.4.0 (the version `release.yml` pins) on your
+  re-read monthly and removed the day a fix ships. It needs `osv-scanner` 2.8.1 (the version `release.yml` pins) on your
   `PATH` and network access to the OSV database; without either the gate exits 2, **could
   not run**, and it is never reported as skipped.
 

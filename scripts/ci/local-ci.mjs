@@ -217,7 +217,7 @@ const PREREQUISITES = {
   'osv-scanner': {
     label: 'the osv-scanner binary',
     ok: () => hasExe('osv-scanner', ['--version']),
-    fix: 'install osv-scanner 2.4.0, the version release.yml pins — https://github.com/google/osv-scanner/releases (osv-scanner_linux_amd64)',
+    fix: 'install osv-scanner 2.8.1, the version release.yml pins — https://github.com/google/osv-scanner/releases (osv-scanner_linux_amd64)',
   },
   'build:shared': {
     label: 'a built @hvault/shared (packages/shared/dist)',

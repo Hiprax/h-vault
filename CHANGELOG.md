@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - **A schedule in `BREACH_SEED_REFRESH_CRON` with a range past the end of its field, such as `0-60/7`, is no longer accepted (server).** The refresh of the breached-password ranges is then switched off, with a warning in the log. Minutes go from 0 to 59.
 - **`POST /tools/check-password-breach` answers 502 instead of 500 when the address of Have I Been Pwned cannot be resolved (server).** Other connection failures were already answered this way. The web app does not use this request: it checks passwords in batches, and that request answers as before.
 - **A list parameter that is sent both as a value and with nested names (`tags=a&tags[x]=b`) keeps both (server).** The later one used to replace the earlier one silently. The web app never sends one.
+- **The checks and the release build use newer tools (development).** `hadolint` 2.17.0, `oasdiff` 1.46.0 and `osv-scanner` 2.8.1, as the README lists them; Trivy 0.77.0, BuildKit 0.35.2 and the Dockerfile frontend 1.29.0 are pinned by digest as before.
 
 ### Fixed
 

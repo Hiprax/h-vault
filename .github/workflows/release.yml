@@ -106,7 +106,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -120,10 +120,10 @@ jobs:
       - name: Install the gate prerequisites
         env:
           ACTIONLINT_VERSION: 1.7.12
-          HADOLINT_VERSION: 2.14.0
-          OASDIFF_VERSION: 1.28.0
+          HADOLINT_VERSION: 2.17.0
+          OASDIFF_VERSION: 1.46.0
           GITLEAKS_VERSION: 8.30.1
-          OSV_SCANNER_VERSION: 2.4.0
+          OSV_SCANNER_VERSION: 2.8.1
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
@@ -138,14 +138,14 @@ jobs:
 
           curl -fsSL -o hadolint-linux-x86_64 \
             "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
-          # https://github.com/hadolint/hadolint/releases/download/v2.14.0/hadolint-linux-x86_64.sha256
-          echo "6bf226944684f56c84dd014e8b979d27425c0148f61b3bd99bcc6f39e9dc5a47  hadolint-linux-x86_64" | sha256sum --check --strict -
+          # https://github.com/hadolint/hadolint/releases/download/v2.17.0/checksums.sha256
+          echo "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3  hadolint-linux-x86_64" | sha256sum --check --strict -
           install -m 0755 hadolint-linux-x86_64 "$HOME/.local/bin/hadolint"
 
           curl -fsSL -o "oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz" \
             "https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}/oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
-          # https://github.com/oasdiff/oasdiff/releases/download/v1.28.0/checksums.txt
-          echo "e0ef076f2cf953d922addc04be9c3851cf3ec18f7678d2b94d44cea23dca51b5  oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz" | sha256sum --check --strict -
+          # https://github.com/oasdiff/oasdiff/releases/download/v1.46.0/checksums.txt
+          echo "f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9  oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz" | sha256sum --check --strict -
           tar xzf "oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz" -C "$HOME/.local/bin" oasdiff
 
           curl -fsSL -o "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
@@ -156,8 +156,8 @@ jobs:
 
           curl -fsSL -o osv-scanner_linux_amd64 \
             "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
-          # https://github.com/google/osv-scanner/releases/download/v2.4.0/osv-scanner_SHA256SUMS
-          echo "15314940c10d26af9c6649f150b8a47c1262e8fc7e17b1d1029b0e479e8ed8a0  osv-scanner_linux_amd64" | sha256sum --check --strict -
+          # https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_SHA256SUMS
+          echo "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f  osv-scanner_linux_amd64" | sha256sum --check --strict -
           install -m 0755 osv-scanner_linux_amd64 "$HOME/.local/bin/osv-scanner"
 
       # From a committed, hash-locked requirements file that pins diff-cover AND
@@ -292,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --name hvault-release --driver docker-container \
-            --driver-opt image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
           docker buildx inspect --bootstrap hvault-release
 
       - name: Build, push by digest, scan and smoke-test the images
@@ -340,7 +340,7 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --name hvault-release --driver docker-container \
-            --driver-opt image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
           docker buildx inspect --bootstrap hvault-release
 
       - name: Build, push by digest, scan and smoke-test the images

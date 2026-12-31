@@ -22,7 +22,7 @@
  *
  *  a. THE VERDICT COMES FROM THE REPORT AND THE EXIT CODE TOGETHER. The tool's
  *     documented return codes (osv-scanner "Output" documentation, "Return
- *     codes", read 2026-09-28 for 2.4.0; `scan source --help` prints none):
+ *     codes", read 2026-12-31 for 2.8.1; `scan source --help` prints none):
  *       0        packages found, none matches a known vulnerability
  *       1        packages found, and there are vulnerabilities
  *       1-126    reserved for vulnerability-result related errors
@@ -106,7 +106,7 @@ const LEDGER = '.testfortress/suppressions.json';
 const SCAN_TIMEOUT_MS = 5 * 60_000;
 const INSTALL_HINT =
   'install osv-scanner 2.x (https://google.github.io/osv-scanner/installation/), e.g. ' +
-  '`go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.4.0`, and put it on PATH';
+  '`go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.8.1`, and put it on PATH';
 
 /** osv-scanner's documented return codes; see decision (a). */
 export const OSV_EXIT = Object.freeze({
