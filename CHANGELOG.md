@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-31
+
 ### Added
 
 - **A command that ends every session, of one account or of all (server).** `npm run end-sessions -w packages/server -- --email someone@example.com`, or `--all`; in the Docker stack `docker compose exec hvault-app node packages/server/dist/cli/endSessions.js --all`. Trusted devices, recognised browsers and sign-ins waiting for a second factor go too, vault data is not touched, and each account's audit log gets an entry. An access token already issued works until it expires, five minutes by default.
@@ -1309,7 +1311,8 @@ First public release.
 - Progressive Web App with offline read access via IndexedDB, dark/light/system themes, keyboard shortcuts, virtualized lists and WAI-ARIA-conformant components.
 - Local CI pipeline (`npm run ci`) running eleven gates — including container builds with Trivy scanning and CodeQL — from the `pre-push` hook.
 
-[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.23.2...HEAD
+[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/Hiprax/h-vault/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/Hiprax/h-vault/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Hiprax/h-vault/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/Hiprax/h-vault/compare/v0.22.0...v0.23.0

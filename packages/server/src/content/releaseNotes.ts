@@ -2,6 +2,106 @@ import type { ReleaseNote } from '@hvault/shared';
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: '0.24.0',
+    date: '2026-12-31',
+    title: 'Older vault keys refused, sessions that end for good and a steadier viewer',
+    summary:
+      'From your next new vault key rotation, master password change or password reset on, your devices recognise an earlier vault key and refuse it. Ending a session also works while that session is renewing, opening a badly built document no longer holds the page for minutes, and an imported authenticator code keeps its own period and number of digits.',
+    highlights: [
+      {
+        icon: 'key',
+        title: 'An earlier vault key is refused',
+        body: 'Each device remembers the newest vault key it has accepted and refuses an earlier one. It does not notice older entries stored under the same key. New accounts have this from the start; yours gets it with your next new vault key rotation, master password change or password reset.',
+      },
+      {
+        icon: 'lock',
+        title: 'Ending a session ends it',
+        body: 'Signing out, ending a session on the Active Sessions page and signing out everywhere could miss a session that was renewing at that very moment. They no longer do. Turning on two-factor sign-in now also signs out your other devices, which had signed in with the password alone.',
+      },
+      {
+        icon: 'file',
+        title: 'Opening a document no longer stalls for minutes',
+        body: 'Opening a small file with an extreme structure can no longer hold the document viewer for minutes. Past a limit, a web page or Markdown file is shown as its source with a notice. Larger code and Markdown files open as plain text at once. Up to 200 KB, a button usually adds the colours or formatting.',
+      },
+      {
+        icon: 'database',
+        title: 'Before you go back to an older version',
+        body: "Once this version has stored an account's vault key, an older version cannot open that vault. Read Roll back in the README first: on the older version, resetting a password or abandoning a key rotation can lose entries. The database may now use up to 2 GB of memory instead of 1 GB, for rotating a large vault's key.",
+        audience: 'administrators',
+      },
+    ],
+    changes: [
+      {
+        kind: 'changed',
+        text: 'A browser tab that still runs the previous version can ask you to reload when you sign in, unlock or change your vault key in it.',
+      },
+      {
+        kind: 'changed',
+        text: 'If your server was restored from a backup, a device that has seen a newer vault key normally asks you to confirm that once, when you sign in or unlock. Confirm only if you know that it was restored.',
+      },
+      {
+        kind: 'changed',
+        text: 'A stored SVG picture opens as its source, with a button that shows the drawing. Every other picture is shown at once, as before.',
+      },
+      {
+        kind: 'changed',
+        text: 'A CSV import accepts up to 1,000 columns, 10,000 rows and 1,000,000 cells. A larger file is refused with a message that names the limit.',
+      },
+      {
+        kind: 'fixed',
+        text: 'An imported authenticator code keeps its period and its number of digits. If you imported one with a 60-second period or 7 digits and its codes were wrong, import that account again.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Emptying the trash now says how many entries it deletes for good. The number could be too low during a search or while the list was still loading.',
+      },
+      {
+        kind: 'fixed',
+        text: 'A vault key rotation that is too large to go through now says so, and what to do, instead of ending in an error that said nothing. Your vault stays unchanged.',
+      },
+      {
+        kind: 'fixed',
+        text: 'Locking or signing out now also clears the offline copy of your encrypted entries when the page had been reloaded before.',
+      },
+      {
+        kind: 'improved',
+        text: 'The first-run guide and the help beside Rotate Vault Key now say more exactly what your master password, your backup password and a new vault key protect, and what they do not. After a rotation, unlock once on each of your devices.',
+      },
+      {
+        kind: 'security',
+        text: 'A file that is not an H-Vault backup is now refused. Before, it was reported as restored although nothing was. A restore also sends the server only what a backup consists of, so a readable export from another program, chosen by mistake, is no longer uploaded.',
+      },
+      {
+        kind: 'security',
+        text: 'Passwords and two-factor codes tried at the same moment now all count toward the limit on wrong attempts before they are checked. A right one does not use up an attempt.',
+      },
+      {
+        kind: 'security',
+        text: 'A backup password can no longer be stored when your master password was changed or reset in the meantime. You are asked to sign in with the newer one.',
+      },
+      {
+        kind: 'security',
+        text: 'If you ever replaced the storage key, the old one may still work: delete it as the README now describes. Database dumps and storage archives made with the earlier README commands may be readable by other accounts of the host: close them with chmod 600.',
+        audience: 'administrators',
+      },
+      {
+        kind: 'security',
+        text: 'The images bring patched versions of Node, Nginx and MongoDB, and your data needs no migration. The memory one request can cost the server is now limited: before, requests sent without signing in could stop it until it restarted.',
+        audience: 'administrators',
+      },
+      {
+        kind: 'changed',
+        text: 'The cleanup of the document storage now stops when the database looks restored. DOCUMENT_ORPHAN_SWEEP_FORCE=true makes it delete without that check, so follow Restore in the README before you set it. A new end-sessions command signs out one account or everybody.',
+        audience: 'administrators',
+      },
+      {
+        kind: 'changed',
+        text: 'A script of your own that sends more than 64 KB in one request is refused, except where a larger one is needed, such as saving an item, an import, a restore or an upload. Compressed requests are refused too.',
+        audience: 'administrators',
+      },
+    ],
+  },
+  {
     version: '0.23.2',
     date: '2026-12-24',
     title: 'Safer sign-outs, backups and imports',

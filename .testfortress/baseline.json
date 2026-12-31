@@ -834,7 +834,7 @@
   "openapi": {
     "snapshotPaths": 47,
     "snapshotOperations": 53,
-    "snapshotHash": "420463078294a964"
+    "snapshotHash": "54e5a8fd589acc55"
   },
   "flake": {
     "runs": 10,
