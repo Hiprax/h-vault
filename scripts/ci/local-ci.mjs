@@ -65,7 +65,7 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { runNpm, runExe, repoRoot, hasExe } from './lib/proc.mjs';
+import { runNpm, runExe, repoRoot, hasExe, exitAfterOutput } from './lib/proc.mjs';
 import {
   color,
   symbol,
@@ -1071,7 +1071,7 @@ if (flag('list') && asJson) {
       2,
     )}\n`,
   );
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,7 +1105,7 @@ if (flag('list')) {
       `  ${' '.repeat(17)}     ${color.gray(`${gate.task} → ${reportsOf(gate).join(', ')}`)}\n`,
     );
   }
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,14 +1305,15 @@ if (asJson) {
 
 if (exitCode === EXIT_FAILED) {
   console.error(color.red(`${symbol.fail} Pipeline failed — push aborted.\n`));
-  process.exit(EXIT_FAILED);
+  await exitAfterOutput(EXIT_FAILED);
 }
 if (exitCode === EXIT_CANNOT_RUN) {
   console.error(color.red(`${symbol.fail} Pipeline could not run every gate — verdict unknown.\n`));
-  process.exit(EXIT_CANNOT_RUN);
+  await exitAfterOutput(EXIT_CANNOT_RUN);
 }
 
 console.log(color.green(`${symbol.pass} Pipeline passed.\n`));
+await exitAfterOutput(0);
 
 /** In-process gates hand back their output; give it the same transcript file a child would get. */
 function writeTranscript(gate, output) {

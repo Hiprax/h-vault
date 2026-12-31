@@ -11,7 +11,7 @@
  * puts this sequencer in charge and that a kill measured by the reporter leads
  * the next run.
  */
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -253,19 +253,29 @@ const fakeSpec = (moduleId: string): TestSpecification =>
   }) as unknown as TestSpecification;
 
 describe('MutationSequencer with its ledger, run after run', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'hv-sequencer-unit-'));
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-  mkdirSync(path.join(dir, 'src'));
-  mkdirSync(path.join(dir, 'tests'));
+  let dir: string;
+  let target: string;
+  let other: string;
+  let importer: string;
+  let bystander: string;
+  let killer: string;
   const write = (rel: string, text: string): string => {
     writeFileSync(path.join(dir, rel), text);
     return path.join(dir, rel);
   };
-  const target = write('src/target.ts', 'export const value = 1;\n');
-  const other = write('src/other.ts', 'export const other = 2;\n');
-  const importer = write('tests/importer.test.ts', "import { value } from '../src/target.js';\n");
-  const bystander = write('tests/bystander.test.ts', '// no imports\n'.repeat(4));
-  const killer = write('tests/killer.test.ts', '// no imports either\n'.repeat(8));
+  // In a hook, not in the describe body: a filtered run that skips this block
+  // still evaluates the body, and then no `afterAll` removes what it made.
+  beforeAll(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'hv-sequencer-unit-'));
+    mkdirSync(path.join(dir, 'src'));
+    mkdirSync(path.join(dir, 'tests'));
+    target = write('src/target.ts', 'export const value = 1;\n');
+    other = write('src/other.ts', 'export const other = 2;\n');
+    importer = write('tests/importer.test.ts', "import { value } from '../src/target.js';\n");
+    bystander = write('tests/bystander.test.ts', '// no imports\n'.repeat(4));
+    killer = write('tests/killer.test.ts', '// no imports either\n'.repeat(8));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   const module = (id: string, state: 'passed' | 'failed', cost: number): TestModule =>
     ({
@@ -391,45 +401,51 @@ describe('against a real vitest, configured the way Stryker drives the mutation 
   // file before each run and the file list cleared between runs (exactly what
   // Stryker's runner does), the mutation configs' `sequence`, `cache: false` and
   // ledger: the conditions under which the order is the cost.
-  const dir = mkdtempSync(path.join(tmpdir(), 'hv-sequencer-real-'));
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-  mkdirSync(path.join(dir, 'src'));
-  mkdirSync(path.join(dir, 'tests'));
+  let dir: string;
   // Two switchable "mutants": while one of these files exists, its test fails.
-  const flagOne = path.join(dir, 'mutant-one');
-  const flagTwo = path.join(dir, 'mutant-two');
-  const write = (rel: string, text: string): void => writeFileSync(path.join(dir, rel), text);
-  write('src/target.ts', 'export const value = 1;\n');
-  write('src/other.ts', 'export const other = 1;\n');
-  // Every test file below reaches both modules through `middle`, except the two
-  // that import one of them directly. Each file USES what it imports: TypeScript
-  // erases an unused import, and a file whose import was erased is not related
-  // to anything.
-  write(
-    'src/middle.ts',
-    "export { value } from './target.js';\nexport { other } from './other.js';\n",
-  );
-  write(
-    'tests/a-importer.test.ts',
-    "import { value } from '../src/target.js';\ntest('a', () => { expect(value).toBe(1); });\n",
-  );
-  const viaMiddle = (name: string, body: string, padding: number): void =>
+  let flagOne: string;
+  let flagTwo: string;
+  // In a hook, for the reason given on the block above.
+  beforeAll(() => {
+    dir = mkdtempSync(path.join(tmpdir(), 'hv-sequencer-real-'));
+    mkdirSync(path.join(dir, 'src'));
+    mkdirSync(path.join(dir, 'tests'));
+    flagOne = path.join(dir, 'mutant-one');
+    flagTwo = path.join(dir, 'mutant-two');
+    const write = (rel: string, text: string): void => writeFileSync(path.join(dir, rel), text);
+    write('src/target.ts', 'export const value = 1;\n');
+    write('src/other.ts', 'export const other = 1;\n');
+    // Every test file below reaches both modules through `middle`, except the two
+    // that import one of them directly. Each file USES what it imports: TypeScript
+    // erases an unused import, and a file whose import was erased is not related
+    // to anything.
     write(
-      `tests/${name}.test.ts`,
-      `import { value, other } from '../src/middle.js';\n${'// padding\n'.repeat(padding)}${body}\n`,
+      'src/middle.ts',
+      "export { value } from './target.js';\nexport { other } from './other.js';\n",
     );
-  const failsWhile = (flag: string): string => `(existsSync(${JSON.stringify(flag)}) ? 1 : 0)`;
-  viaMiddle('b-small', "test('b', () => { expect(value + other).toBe(2); });", 1);
-  viaMiddle(
-    'c-killer',
-    `import { existsSync } from 'node:fs';\ntest('c', () => { expect(value + other + ${failsWhile(flagOne)}).toBe(2); });`,
-    20,
-  );
-  viaMiddle('d-large', "test('d', () => { expect(value + other).toBe(2); });", 60);
-  write(
-    'tests/j-other.test.ts',
-    `import { existsSync } from 'node:fs';\nimport { other } from '../src/other.js';\ntest('j', () => { expect(other + ${failsWhile(flagTwo)}).toBe(1); });\n`,
-  );
+    write(
+      'tests/a-importer.test.ts',
+      "import { value } from '../src/target.js';\ntest('a', () => { expect(value).toBe(1); });\n",
+    );
+    const viaMiddle = (name: string, body: string, padding: number): void =>
+      write(
+        `tests/${name}.test.ts`,
+        `import { value, other } from '../src/middle.js';\n${'// padding\n'.repeat(padding)}${body}\n`,
+      );
+    const failsWhile = (flag: string): string => `(existsSync(${JSON.stringify(flag)}) ? 1 : 0)`;
+    viaMiddle('b-small', "test('b', () => { expect(value + other).toBe(2); });", 1);
+    viaMiddle(
+      'c-killer',
+      `import { existsSync } from 'node:fs';\ntest('c', () => { expect(value + other + ${failsWhile(flagOne)}).toBe(2); });`,
+      20,
+    );
+    viaMiddle('d-large', "test('d', () => { expect(value + other).toBe(2); });", 60);
+    write(
+      'tests/j-other.test.ts',
+      `import { existsSync } from 'node:fs';\nimport { other } from '../src/other.js';\ntest('j', () => { expect(other + ${failsWhile(flagTwo)}).toBe(1); });\n`,
+    );
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   const started: string[] = [];
   const recorder: Reporter = {

@@ -761,7 +761,7 @@
       "spectral": 1
     }
   },
-  "reason": "Security remediation of the 2026-12 audit (SEC-01 to SEC-37 except SEC-31): new server, client, shared and end-to-end tests for every closed finding, 31 newly measured source files, higher coverage of every package and less duplicated code. Improvements only; nothing lowered.",
+  "reason": "Security remediation of the 2026-12 audit (SEC-01 to SEC-37 except SEC-31): new server, client, shared and end-to-end tests for every closed finding except the documentation-only SEC-18, SEC-30 and SEC-37, 31 newly measured source files, higher coverage of every package and less duplicated code. Improvements only; nothing lowered.",
   "bundle": {
     "budgetKb": {
       "VaultItemForm": 230,

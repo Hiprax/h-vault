@@ -6,7 +6,8 @@
  *   node scripts/ci/changelog-extract.mjs 0.8.0            → the section on stdout
  *   node scripts/ci/changelog-extract.mjs 0.8.0 --check    → nothing on stdout; exit code only
  *
- * Exit codes: 0 = the section exists and has content · 1 = it does not.
+ * Exit codes: 0 = the section exists and has content · 1 = it does not, or it
+ * could not be written.
  *
  * ---------------------------------------------------------------------------
  * LOAD-BEARING DECISIONS
@@ -35,9 +36,10 @@
  *     naive "read to the next heading or EOF" therefore appends the whole link
  *     table to the oldest release's notes.
  */
-import { readFileSync } from 'node:fs';
+import { fstatSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { exitAfterOutput } from './lib/proc.mjs';
 
 /** A Markdown link-reference definition: `[0.8.0]: https://github.com/…`. */
 const LINK_DEFINITION = /^\[[^\]]+\]:\s+\S+/;
@@ -80,6 +82,18 @@ function isEntryPoint() {
   return path.resolve(invoked) === path.resolve(fileURLToPath(import.meta.url));
 }
 
+/**
+ * Writes the section to stdout: all of it, or an error.
+ *
+ * The release workflow sends it to a file and publishes what is there. On a disk
+ * that fills up, `process.stdout` takes the part that fits for the whole and
+ * reports no error; `writeFileSync` writes the rest too, or throws.
+ */
+function print(text) {
+  if (fstatSync(process.stdout.fd).isFile()) writeFileSync(process.stdout.fd, text);
+  else process.stdout.write(text);
+}
+
 if (isEntryPoint()) {
   const args = process.argv.slice(2);
   const checkOnly = args.includes('--check');
@@ -109,6 +123,6 @@ if (isEntryPoint()) {
     process.exit(1);
   }
 
-  if (!checkOnly) process.stdout.write(`${section}\n`);
-  process.exit(0);
+  if (!checkOnly) print(`${section}\n`);
+  await exitAfterOutput(0);
 }

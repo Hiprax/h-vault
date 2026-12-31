@@ -23,6 +23,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFECTS } from '../../../scripts/ci/lib/selftest-defects.mjs';
+import { expectOnlyLocalGitConfig, hermeticGitEnv } from './gitFixture.js';
+import { slowStream } from './stdoutPreload.js';
+import { createTestTempDir } from './tempDir.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -165,5 +168,46 @@ describe('the runner', () => {
     });
     expect(proc.status).toBe(0);
     for (const name of registered) expect(proc.stdout).toContain(name);
+  });
+
+  it('hands its listing to a slow reader whole', () => {
+    // `process.exit()` right after printing dropped what a small pipe had not
+    // taken yet, and the exit code still said success.
+    const proc = spawnSync(process.execPath, [...slowStream('stdout'), SELFTEST, '--list'], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+    });
+    expect(proc.status).toBe(0);
+    for (const name of registered) expect(proc.stdout).toContain(name);
+  });
+
+  it.each([
+    // `lint` stands for a gate that can be exercised: its command is replaced, so
+    // the case costs nothing. The CodeQL bundle `audit:sast` needs is looked up in
+    // the checkout, and this one holds a manifest and nothing else.
+    ['proven', 'lint', 'echo __selftest_probe; exit 1', 0],
+    ['unproven', 'lint', 'exit 0', 1],
+    ['blocked', 'audit:sast', 'exit 0', 2],
+  ])('hands the JSON verdict "%s" to a slow reader whole', (status, task, cmd, exitCode) => {
+    const cwd = createTestTempDir('hv-selftest-');
+    const env = hermeticGitEnv();
+    spawnSync('git', ['init', '-q'], { cwd, env });
+    expectOnlyLocalGitConfig(cwd, env);
+    mkdirSync(path.join(cwd, '.testfortress'));
+    writeFileSync(
+      path.join(cwd, '.testfortress', 'verify.json'),
+      JSON.stringify({ version: 1, tasks: { [task]: { cmd, report: 'none.log' } } }),
+    );
+    const proc = spawnSync(process.execPath, [...slowStream('stdout'), SELFTEST, '--json'], {
+      cwd,
+      env,
+      encoding: 'utf-8',
+    });
+    expect(proc.status).toBe(exitCode);
+    expect(JSON.parse(proc.stdout)).toMatchObject({
+      registered: [task],
+      counts: { proven: 0, unproven: 0, blocked: 0, error: 0, [status]: 1 },
+      results: [{ task, status }],
+    });
   });
 });

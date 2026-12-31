@@ -150,7 +150,7 @@ export function serviceVerdicts(rows, expectations = SERVICE_EXPECTATIONS) {
  *
  * `Publishers` entries with no `PublishedPort` are container-side ports Compose
  * lists for completeness (an `expose`, or a mapping that was never bound); only
- * a non-zero published port is reachable from the host, so only those count.
+ * a non-zero published port is bound on the host, so only those count.
  */
 export function publishedPorts(rows) {
   const ports = [];
@@ -264,7 +264,7 @@ export function portExposureVerdict({ port, before, after, label }) {
       ok: true,
       before,
       after,
-      detail: `not reachable from the host (${after})`,
+      detail: `nothing answers on 127.0.0.1:${String(port)} (${after})`,
     };
   }
   if (before === 'open') {

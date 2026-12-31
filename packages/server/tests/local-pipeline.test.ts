@@ -15,7 +15,7 @@
  *      a release workflow that re-mints an existing tag fails the push with the
  *      exact red X this whole change exists to remove.
  */
-import { afterAll, describe, it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
@@ -44,6 +44,7 @@ import { evaluateDenominator } from '../../../scripts/ci/lib/scan-denominator.mj
 import { PUBLISHED_IMAGES, imageRepository } from '../../../scripts/ci/lib/images.mjs';
 import { extractRelease } from '../../../scripts/ci/changelog-extract.mjs';
 import { expectOnlyLocalGitConfig, hermeticGitEnv } from './gitFixture.js';
+import { createTestTempDir } from './tempDir.js';
 import {
   OSV_EXIT,
   OsvLedgerError,
@@ -2471,11 +2472,6 @@ describe('gitleaks gate: only commit-pinned fingerprints, and a finding is never
  * a PATH that holds nothing at all.
  */
 describe('an absent scanner is "could not run", never a pass or a skip', () => {
-  const emptyPath = mkdtempSync(path.join(tmpdir(), 'hv-no-scanner-'));
-  afterAll(() => {
-    rmSync(emptyPath, { recursive: true, force: true });
-  });
-
   it.each([
     ['gitleaks', 'gitleaks-gate.mjs', 'GITLEAKS_VERSION', 'gitleaks.sarif'],
     ['osv-scanner', 'osv-gate.mjs', 'OSV_SCANNER_VERSION', 'osv.json'],
@@ -2487,7 +2483,7 @@ describe('an absent scanner is "could not run", never a pass or a skip', () => {
       const run = spawnSync(process.execPath, [path.join(repoRoot, 'scripts', 'ci', script)], {
         cwd: repoRoot,
         encoding: 'utf-8',
-        env: { ...process.env, PATH: emptyPath },
+        env: { ...process.env, PATH: createTestTempDir('hv-no-scanner-') },
       });
       expect(run.status).toBe(2);
       expect(run.status).not.toBe(SKIP_EXIT);

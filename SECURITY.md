@@ -800,10 +800,10 @@ elsewhere in this document as closed.
   default, the import page takes files of up to 8 MB. A backup has no such difference.
 - **Closing the browser does not remove the offline copy.** The browser keeps a copy of the encrypted
   entries for reading without a connection. A lock and a sign-out clear it; closing the browser
-  does not, nor does the lock screen that a reload shows. It then stays until the same account signs in or out there, or the site's data is cleared:
-  another account's sign-in leaves it. Names and contents in it are encrypted; the rest of each row,
-  such as tags, types and dates, is not. On a computer that is not yours, sign out before you close
-  the browser.
+  does not, nor does the lock screen that a reload shows. It then stays until the same account signs
+  in, locks or signs out there, or the site's data is cleared: another account's sign-in leaves it.
+  Names and contents in it are encrypted; the rest of each row, such as tags, types and dates, is
+  not. On a computer that is not yours, sign out before you close the browser.
 - **Outdated pages are refused only by format.** Apart from the checks on how data is sealed and
   which vault key it names, the server does not ask which version of the app sends a request.
 - **Two limits of the checks themselves.** The API compatibility gate compares with a snapshot from

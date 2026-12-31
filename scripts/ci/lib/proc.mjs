@@ -260,3 +260,35 @@ export function captureNpm(args, { env = {} } = {}) {
 export function hasExe(command, probeArgs = ['--version']) {
   return captureExe(command, probeArgs).ok;
 }
+
+/**
+ * Exits with `code` once everything already written to stdout and stderr has
+ * been handed over.
+ *
+ * `process.exit()` drops what a pipe has not taken yet, and says nothing: the
+ * reader gets the first part of a document and the exit code of a complete one.
+ * A pipe takes 64 KB at once on a quiet Linux machine, but only 4 or 8 KB once
+ * the account holds many of them, and the gate table is longer than that.
+ *
+ * A reader that has gone (`--list | head -1`) is the end of the output, not an
+ * error. A write still pending here that fails for any other reason is thrown, so
+ * that `code` cannot report a success. Under `> file` that is a disk with no room
+ * at all: when one fills up during a write, Node takes the part that fitted for
+ * the whole.
+ */
+export async function exitAfterOutput(code) {
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (stream) =>
+        new Promise((resolve, reject) => {
+          const settle = (error) => {
+            if (error && error.code !== 'EPIPE') reject(error);
+            else resolve();
+          };
+          stream.once('error', settle);
+          stream.write('', settle);
+        }),
+    ),
+  );
+  process.exit(code);
+}

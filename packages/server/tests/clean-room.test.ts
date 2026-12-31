@@ -105,8 +105,8 @@ const healthyStack = (): Record<string, unknown>[] => [
     Service: 'hvault-nginx',
     Publishers: [
       { URL: '127.0.0.1', PublishedPort: 18080, TargetPort: 8080, Protocol: 'tcp' },
-      // A container-side port with no host binding: Compose lists it, but
-      // nothing on the host can reach it, so it must not count as published.
+      // A container-side port with no host binding: Compose lists it, but no
+      // address of the host answers for it, so it must not count as published.
       { URL: '', PublishedPort: 0, TargetPort: 8080, Protocol: 'tcp' },
     ],
   }),
@@ -290,7 +290,16 @@ describe('the port-exposure differential', () => {
   const label = 'MongoDB';
 
   it('passes when the port refuses a connection after the stack is up', () => {
-    expect(portExposureVerdict({ port, label, before: 'refused', after: 'refused' }).ok).toBe(true);
+    // The detail says what was probed, the loopback address, and no more: a host
+    // running Docker as root still reaches a container on its own address.
+    expect(portExposureVerdict({ port, label, before: 'refused', after: 'refused' })).toEqual({
+      port,
+      label,
+      ok: true,
+      before: 'refused',
+      after: 'refused',
+      detail: 'nothing answers on 127.0.0.1:27017 (refused)',
+    });
   });
 
   it('fails when a port that was free before `up` answers afterwards', () => {
@@ -308,8 +317,10 @@ describe('the port-exposure differential', () => {
     expect(verdict.detail).toContain('host process already held this port');
   });
 
-  it('treats a filtered port as not reachable', () => {
-    expect(portExposureVerdict({ port, label, before: 'refused', after: 'timeout' }).ok).toBe(true);
+  it('passes a port that gives no answer at all, and says that this is what it saw', () => {
+    const verdict = portExposureVerdict({ port, label, before: 'refused', after: 'timeout' });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.detail).toBe('nothing answers on 127.0.0.1:27017 (timeout)');
   });
 });
 

@@ -61,7 +61,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { gitConfigScopes, hermeticGitEnv } from './lib/hermetic-git.mjs';
-import { hasExe } from './lib/proc.mjs';
+import { exitAfterOutput, hasExe } from './lib/proc.mjs';
 import { DEFECTS } from './lib/selftest-defects.mjs';
 
 const ROOT = process.cwd();
@@ -187,7 +187,7 @@ if (flag('list')) {
   for (const task of selected) {
     console.log(`${task.name.padEnd(22)} ${DEFECTS[task.name].title}`);
   }
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +589,6 @@ log(
     `${payload.counts.blocked} blocked, ${payload.counts.error} error.`,
 );
 
-if (unproven > 0) process.exit(EXIT_UNPROVEN);
-if (cannotRun) process.exit(EXIT_CANNOT_RUN);
-process.exit(EXIT_PROVEN);
+if (unproven > 0) await exitAfterOutput(EXIT_UNPROVEN);
+if (cannotRun) await exitAfterOutput(EXIT_CANNOT_RUN);
+await exitAfterOutput(EXIT_PROVEN);

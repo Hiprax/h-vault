@@ -295,8 +295,9 @@ const record = (name, ok, detail, extra = {}) => {
  * Is anything listening on a loopback port right now?
  *
  * `refused` is the answer a port nobody published gives; `timeout` is what a
- * filtered port gives and is treated as "not reachable" rather than as an error,
- * because the claim being tested is reachability.
+ * filtered port gives and is a pass rather than an error, because the claim being
+ * tested is that nothing answers here. It says nothing about the container's own
+ * address in the internal network, which a host running Docker as root can reach.
  */
 function probeTcp(port) {
   return new Promise((resolve) => {
@@ -716,7 +717,8 @@ try {
     // thing a later feature argues for). The bucket holds every stored document's
     // ciphertext and the engine authenticates with a static key pair out of
     // `.env`, so "no `ports:` at all, on the internal network only" is the control
-    // that keeps it unreachable, and it is one line of YAML away from being lost.
+    // that keeps it off every address of the host, and it is one line of YAML away
+    // from being lost.
     const storagePorts = publishedPorts(rows).filter((entry) => entry.service === 'hvault-s3');
     record(
       'storage-no-port',
@@ -731,7 +733,7 @@ try {
     );
 
     // -----------------------------------------------------------------------
-    // 5. (d) Nothing else is reachable from the host
+    // 5. (d) None of the stack's internal ports answers on the host's loopback
     // -----------------------------------------------------------------------
     for (const { port, label } of FORBIDDEN_PORTS) {
       const verdict = portExposureVerdict({
