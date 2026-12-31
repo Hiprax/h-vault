@@ -19,6 +19,7 @@ import { once } from 'node:events';
 import { cpSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import mongoose from 'mongoose';
 import { BREACH_SEED_LOCK_NAME } from '../src/jobs/breachSeed.js';
 import { getStandaloneUri } from './mongoHarness.js';
@@ -64,8 +65,9 @@ function startSeeder(uri: string, flags: string[]) {
   );
   // Installed before the command loads, and proved: a guard that let one
   // connection through would send this test's prefixes to HIBP.
+  const offline = path.join(server, 'offline.mts');
   writeFileSync(
-    path.join(server, 'offline.mts'),
+    offline,
     [
       "import net from 'node:net';",
       "import { installSocketEgressGuard } from './socketEgress.ts';",
@@ -83,7 +85,14 @@ function startSeeder(uri: string, flags: string[]) {
 
   const running = spawn(
     process.execPath,
-    ['--import', 'tsx', '--import', './offline.mts', 'src/cli/seedBreaches.ts', ...flags],
+    [
+      '--import',
+      'tsx',
+      '--import',
+      pathToFileURL(offline).href,
+      'src/cli/seedBreaches.ts',
+      ...flags,
+    ],
     {
       cwd: server,
       env: {

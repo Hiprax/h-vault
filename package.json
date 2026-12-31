@@ -147,7 +147,7 @@
     "globals": "^17.15.1",
     "husky": "^9.1.7",
     "jscpd": "^5.4.3",
-    "knip": "^6.45.1",
+    "knip": "^6.58.0",
     "license-checker-rseidelsohn": "^5.0.1",
     "lint-staged": "^17.5.1",
     "mongodb": "~7.9.1",
