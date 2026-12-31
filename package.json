@@ -140,7 +140,7 @@
     "@stryker-mutator/instrumenter": "10.2.0",
     "@stryker-mutator/vitest-runner": "10.2.0",
     "@types/yauzl": "^3.4.0",
-    "@typescript/native": "npm:typescript@^7.0.2",
+    "@typescript/native": "npm:typescript@^7.1.2",
     "concurrently": "^10.1.0",
     "eslint": "^10.17.0",
     "eslint-plugin-security": "^4.2.1",
