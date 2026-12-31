@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- **A schedule in `BREACH_SEED_REFRESH_CRON` with a range past the end of its field, such as `0-60/7`, is no longer accepted (server).** The refresh of the breached-password ranges is then switched off, with a warning in the log. Minutes go from 0 to 59.
+
+### Security
+
+- **Updates for the scheduler, the mail library and the rate limiter (server).** `node-cron` 4.6.1 closes a denial of service through a crafted schedule (GHSA-hqhq-4vwm-fc8c), which only the operator can set here. `nodemailer` 10.6.11 closes a series of flaws in how it reads mail addresses; this server checks every address before it gets there. `express-rate-limit` 8.7.6 closes GHSA-cppf-2hm6-mrvm, and an address of the old form `::ffff:0:a.b.c.d` now counts as the IPv4 client it names.
+
 ## [0.24.0] - 2026-12-31
 
 ### Added

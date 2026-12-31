@@ -95,6 +95,15 @@ describe('IPv4-mapped addresses key to the address they actually reach', () => {
   it('keeps two different IPv4-mapped addresses in two buckets', () => {
     expect(keyFor('::ffff:192.0.2.1')).not.toBe(keyFor('::ffff:192.0.2.2'));
   });
+
+  it('puts an IPv4-translated address in the bucket of its IPv4 client, in both spellings', () => {
+    // `::ffff:0:a.b.c.d` (RFC 2765, deprecated) embeds an IPv4 address as well. Every
+    // such address shares one /64, so masking it merged all of them into one budget,
+    // apart from the one each IPv4 client already had.
+    expect(keyFor('::ffff:0:192.0.2.1')).toBe('192.0.2.1');
+    expect(keyFor('::ffff:0:c000:201')).toBe('192.0.2.1');
+    expect(keyFor('::ffff:0:192.0.2.2')).toBe('192.0.2.2');
+  });
 });
 
 describe('IPv6 /64 aggregation survives the NAT64 well-known prefix', () => {
