@@ -82,7 +82,8 @@ const HELP: Record<SettingsHelpTopic, HelpTopic> = {
       {
         heading: 'Good to know',
         points: [
-          'A copy of your old vault key cannot open anything saved after the rotation, and older copies of your entries can no longer be swapped back in.',
+          'A copy of your old vault key cannot open entries or folder names saved after the rotation. Documents are different: each one keeps its own key. Someone who also has an older copy of that locked key, and can get at your stored data, can still read the name, tags and note of that document as you change them later.',
+          'Older copies of your entries do not open with the new key. Unlock once on each of your devices afterwards. Each of them then normally refuses the old key.',
           'It cannot take back anything someone has already seen. If your passwords may have been read, change them on the websites they belong to.',
           'The new key is locked under your master password, so rotating does not protect you from someone who knows that password. If it may be known, change your master password first, then rotate.',
           'Encrypted exports made before the rotation will not be usable afterwards. For a backup that survives a rotation, use Backup Settings.',

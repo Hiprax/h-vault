@@ -6,9 +6,9 @@ import { createAuthenticatedUser, mintResetToken, submitPasswordReset } from './
  *
  * A fragment never leaves the browser, so the token is in no request line that
  * either Nginx tier logs and in no `Referer`. The reset page must therefore take
- * it from `location.hash`, remove it from the address bar, and complete the reset
- * exactly as before; for this release a link mailed earlier (`?token=`) must still
- * work, and be stripped the same way.
+ * it from `location.hash`, remove it from the address bar, and complete the reset. A
+ * link in the form older releases mailed (`?token=`) is not used any more: the page
+ * strips it, says the link is invalid and sends nothing.
  *
  * There is no SMTP under E2E, so the spec mints the link the server's mailer would
  * have sent (`mintResetToken`).
@@ -49,20 +49,24 @@ test.describe('password reset from an emailed link', () => {
     });
   });
 
-  test('still completes from a query token mailed before this release, and strips it', async ({
+  test('does not use a valid token in the query: the link is invalid, and the token is stripped', async ({
     page,
     request,
   }) => {
     const { email } = await createAuthenticatedUser(request);
     const token = await mintResetToken(email);
+    const posted: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/api/v1/auth/reset-password')) posted.push(req.url());
+    });
 
     await page.goto(`/reset-password?token=${token}`);
-    await expect(page.getByRole('heading', { name: 'Reset Password' })).toBeVisible({
+    await expect(page.getByRole('heading', { name: 'Invalid Link' })).toBeVisible({
       timeout: 60_000,
     });
     await expect(page).toHaveURL(/\/reset-password$/);
-
-    await submitPasswordReset(page, email);
+    await expect(page.getByLabel('New Master Password')).toHaveCount(0);
+    expect(posted).toEqual([]);
   });
 
   test('a link with no token shows the invalid-link state and sends nothing', async ({ page }) => {

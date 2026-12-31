@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
+import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
 import app from '../src/app.js';
 import { User } from '../src/models/User.js';
 import { AuditLog } from '../src/models/AuditLog.js';
@@ -13,6 +15,9 @@ import {
 } from './helpers.js';
 import { VaultItem } from '../src/models/VaultItem.js';
 import { Folder } from '../src/models/Folder.js';
+import { JobLock } from '../src/models/JobLock.js';
+import { acquireJobLock } from '../src/utils/jobLock.js';
+import { vaultRotationLockName } from '../src/utils/controllerHelpers.js';
 
 // ---------------------------------------------------------------------------
 // Crash-recovery for an interrupted vault key rotation.
@@ -345,5 +350,119 @@ describe('Interrupted vault key rotation: recovery and disclosure', () => {
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect((await User.findById(user.id).lean())!.encryptedVaultKey).toBe('a-third-vault-key');
     });
+  });
+});
+
+/**
+ * SEC-36: the sign-in recovery decides under the rotation's own lock, on what the
+ * account says at that moment. It used to act on the flag as read before the
+ * password was compared and on a look at the lock that nothing held afterwards, so
+ * it could lower the fence of a rotation that had started in between.
+ */
+describe('Sign-in recovery runs under the rotation lock', () => {
+  let user: TestUser;
+
+  beforeEach(async () => {
+    user = await createTestUser({ emailVerified: true });
+    await User.updateOne({ _id: user.id }, { $set: { rotationInProgress: true, ...PENDING } });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function signIn(): Promise<request.Response> {
+    const agent = request(app);
+    const csrf = await getCsrf(agent);
+    return agent
+      .post(`${API}/auth/login`)
+      .set('Cookie', csrf.cookie)
+      .set('x-csrf-token', csrf.token)
+      .send({ email: user.email, authHash: user.rawPassword });
+  }
+
+  const recoveries = (): Promise<number> =>
+    AuditLog.countDocuments({ userId: user.id, action: 'rotation_recovery' });
+  const locks = (): Promise<number> =>
+    JobLock.countDocuments({ jobName: vaultRotationLockName(user.id) });
+
+  it('a rotation that ends while the sign-in is comparing the password is not reported as recovered', async () => {
+    const realCompare = bcrypt.compare.bind(bcrypt);
+    vi.spyOn(bcrypt, 'compare').mockImplementationOnce((async (value: string, hash: string) => {
+      // The rotation finishes here: the account was read with the flag still up.
+      await User.collection.updateOne(
+        { _id: new mongoose.Types.ObjectId(user.id) },
+        { $set: { rotationInProgress: false } },
+      );
+      return realCompare(value, hash);
+    }) as unknown as typeof bcrypt.compare);
+
+    expect((await signIn()).status).toBe(200);
+
+    expect(await recoveries()).toBe(0);
+    expect(await locks()).toBe(0);
+  });
+
+  it('no rotation can start between the decision to lower the fence and the write that lowers it', async () => {
+    const attempts: (string | null)[] = [];
+    for (const method of ['updateOne', 'findOneAndUpdate'] as const) {
+      const original = User[method].bind(User) as (...args: unknown[]) => {
+        exec: () => Promise<unknown>;
+      };
+      vi.spyOn(User, method).mockImplementation(((...args: unknown[]) => {
+        const query = original(...args);
+        const update = args[1] as { $set?: Record<string, unknown> } | undefined;
+        if (update?.$set?.['rotationInProgress'] === false) {
+          const exec = query.exec.bind(query);
+          query.exec = async () => {
+            // What a rotation does first: take the lock, then raise the fence.
+            attempts.push(await acquireJobLock(vaultRotationLockName(user.id), 60_000));
+            return exec();
+          };
+        }
+        return query;
+      }) as never);
+    }
+
+    expect((await signIn()).status).toBe(200);
+
+    // The lowering write ran once, and the rotation that tried to start beside it
+    // was refused: a fence raised under that lock can never be the one lowered.
+    expect(attempts).toEqual([null]);
+    expect((await User.findById(user.id).lean())!.rotationInProgress).toBe(false);
+    expect(await recoveries()).toBe(1);
+    expect(await locks()).toBe(0);
+  });
+
+  it('leaves the fence of a rotation that holds the lock, and says nothing', async () => {
+    const held = await acquireJobLock(vaultRotationLockName(user.id), 60_000);
+    expect(held).not.toBeNull();
+
+    expect((await signIn()).status).toBe(200);
+
+    expect((await User.findById(user.id).lean())!.rotationInProgress).toBe(true);
+    expect(await recoveries()).toBe(0);
+    // The rotation's lock is still its own.
+    expect(
+      (await JobLock.findOne({ jobName: vaultRotationLockName(user.id) }).lean())?.lockedBy,
+    ).toBe(held);
+  });
+
+  it('a database error during the recovery does not fail the sign-in', async () => {
+    const lock = vi
+      .spyOn(JobLock, 'findOneAndUpdate')
+      .mockRejectedValueOnce(new Error('datastore unavailable') as never);
+
+    const res = await signIn();
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.accessToken).toEqual(expect.any(String));
+    expect(lock).toHaveBeenCalledTimes(1);
+    // Nothing was lowered or recorded; the next sign-in does it.
+    expect((await User.findById(user.id).lean())!.rotationInProgress).toBe(true);
+    expect(await recoveries()).toBe(0);
+    expect((await signIn()).status).toBe(200);
+    expect((await User.findById(user.id).lean())!.rotationInProgress).toBe(false);
+    expect(await recoveries()).toBe(1);
   });
 });

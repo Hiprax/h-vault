@@ -316,7 +316,7 @@ describe('restore fuzz — an adversarial folder graph', () => {
     assertNothingSwallowed(result, 'a three-folder cycle');
 
     // All three folders survive, and exactly ONE edge is cleared — the sweep
-    // clears one parent per pass and re-evaluates, so a 3-cycle becomes a
+    // clears only the parent that closes the loop, so a 3-cycle becomes a
     // three-deep chain rather than three orphans. Asserting only "no cycle"
     // would be satisfied by detaching all three, which loses the nesting the
     // user had.

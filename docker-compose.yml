@@ -185,7 +185,8 @@ services:
     # A rollback is `git checkout <tag>`, HVAULT_VERSION set to that release, then
     # `docker compose pull && docker compose up -d --wait`: the previous release's
     # images are still in the registry (and usually on the host) under their own
-    # tags, and the tag names themselves say which release is running.
+    # tags, and the tag names themselves say which release is running. Read "Roll
+    # back" in README.md first: a version before 0.24.0 cannot open every vault.
     image: ghcr.io/hiprax/hvault-web:${HVAULT_VERSION:-0.23.2}
     container_name: ${HVAULT_STACK_NAME:-hvault}-nginx
     restart: unless-stopped
@@ -319,12 +320,11 @@ services:
     # yields the same 560 MB Node already picks) and would only ever SHRINK the
     # headroom this limit exists to provide.
     #
-    # The limit is not chosen from fear, either: parsing a full 25 MiB restore payload
-    # (45,000 rows) measures 57 MB of heap, so even the old 512 MB container was not in
-    # OOM territory for the parse itself. What 1 GB buys is room for the rest of the
-    # operation — the 30 MB body buffer, per-row Mongoose documents, and ordinary
-    # traffic served concurrently — instead of running a password manager's heaviest
-    # write path a couple of hundred megabytes from a hard heap failure.
+    # What a request body costs depends on how many values it holds more than on its
+    # length, so the app counts them before it parses anything, and the limits of that
+    # count were chosen under this one: two of the largest bodies the app admits, beside
+    # 320 smaller ones at their own limits, all at once, peaked at 718 MB resident. A
+    # smaller limit here lowers the heap ceiling above and voids that measurement.
     mem_limit: 1g
     cpus: '1.0'
     # Hard cap on processes/threads to blunt fork-bomb style exhaustion. Node +
@@ -546,7 +546,7 @@ services:
       MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?MONGO_APP_PASSWORD is required}
       HOME: /tmp
     networks:
-      # `data` only — it talks to MongoDB and nothing else, and has no route out.
+      # `data` only — it talks to MongoDB and nothing else, and has no route to the internet.
       - data
     depends_on:
       hvault-db:
@@ -636,23 +636,40 @@ services:
       #
       # MongoDB 8.0 switched TCMalloc to per-CPU caches, and that TCMalloc drives
       # them with restartable sequences in a way that violates the rseq ABI as it
-      # changed in kernel 6.19 (Ubuntu 26.04 and newer). mongod's startup self-check
-      # aborts, and `restart: unless-stopped` turns that into an endless crash loop
-      # with no hint of the cause. It is still unpatched upstream.
+      # changed in kernel 6.19. The incompatibility was resolved in the KERNEL, in
+      # 7.0.14, and MongoDB 8.0.37 and later recognise a fixed kernel, Ubuntu's
+      # `7.0.0-NN` ones included. On 6.19.0 to 7.0.13 the image above still refuses to
+      # start, and `restart: unless-stopped` turns that into an endless crash loop,
+      # so the setting stays: the host's kernel is not ours to choose.
       #
-      # Handing restartable sequences back to glibc deactivates TCMalloc's
-      # ABI-violating per-CPU cache path, so mongod starts and stays up. It costs a
-      # little allocator throughput. 0 is mongod's own default and is precisely the
-      # value that crashes. The tunable is a glibc feature — inert on kernels < 6.19
-      # and off glibc entirely — so setting it unconditionally is safe everywhere,
-      # which is why it is here rather than behind a host check.
+      # Handing restartable sequences back to glibc deactivates TCMalloc's per-CPU
+      # cache path, so mongod starts and stays up. It costs a little allocator
+      # throughput, on every kernel, and mongod logs a startup warning that recommends
+      # 0 instead: do not follow it, because on an affected kernel 0 is precisely the
+      # value that crashes. Set to 1 it is safe on every host, which is why it is here
+      # rather than behind a host check.
       GLIBC_TUNABLES: glibc.pthread.rseq=1
     volumes:
       - hvault-db-data:/data/db
       # Holds the generated replica-set key file, so it survives a container
       # rebuild and the set keeps the identity it was initiated with.
       - hvault-db-config:/data/configdb
-    mem_limit: 1g
+    # 2 GB, because of one operation: a vault key rotation rewrites every row of an
+    # account in ONE transaction, and a transaction has to fit in the storage engine's
+    # cache. mongod sizes that cache from this limit (half of what is above 1 GB, and
+    # never less than 256 MB), so do not pin `--wiredTigerCacheSizeGB` beside it.
+    # Measured on this image, with a rotation of 10,000 entries, 500 folders and 5,000
+    # documents at the app's 30 MB request limit:
+    #
+    #     mem_limit 1g -> 256 MB cache: rolled back every time
+    #     mem_limit 2g -> 512 MB cache: commits
+    #
+    # A limit, not a reservation: day to day the database uses a fraction of it. With
+    # less, everything works except large rotations, which are refused with a clear
+    # message and change nothing. A vault whose stored rows are much larger than the
+    # request (thousands of entries with many long tags) can be refused at 2 GB too;
+    # raise the limit for that rotation.
+    mem_limit: 2g
     cpus: '1.0'
     # MongoDB runs a far larger thread pool than Node (connection pool + WiredTiger
     # workers), so it gets more headroom than the app.
@@ -749,9 +766,11 @@ services:
   #    given in GARAGE_DEFAULT_SECRET_KEY"
   # and `restart: unless-stopped` turns that into a crash loop. Rotate the ID AND
   # the secret TOGETHER; the new key reads and writes the pre-existing bucket, and
-  # the superseded one is removed with
-  # `docker compose exec hvault-s3 /garage key delete <old-id>`. README.md carries
-  # this in the secret-rotation table, which is where an operator meets it.
+  # the superseded one is removed, once the stack is healthy on the new pair, with
+  # `docker compose exec hvault-s3 /garage key delete --yes <old-id>`. Without
+  # `--yes` nothing is deleted; with it the id is refused for ever, so an older .env
+  # that names it stops this service from starting. README.md carries this in the
+  # secret-rotation table, which is where an operator meets it.
   #
   # AGPL-3.0, running as a separate process in its own container with no linking
   # and no code from it in this repository — the same posture this stack already
@@ -903,9 +922,13 @@ services:
 #          the GitHub release check).
 #          Nginx never joins `data`, so it cannot reach MongoDB.
 #   data — app/bootstrap <-> MongoDB, and app <-> the object storage engine.
-#          `internal: true` denies this tier any route to the internet, so neither
-#          the database nor the storage engine can be reached from outside or
-#          reach out itself.
+#          `internal: true` denies this tier any route to the internet, so no other
+#          machine can reach the database or the storage engine, or be reached by
+#          them. It does not shut out the host: unless Docker runs rootless, any
+#          process there can connect to a container's address, and only the
+#          credentials both services ask for stop it. A container can in turn reach
+#          host services that listen on all addresses or on this network's gateway
+#          address, unless Docker runs rootless or the host's firewall stops it.
 #
 # The subnets are PINNED rather than auto-allocated. Docker hands an unpinned
 # bridge the next free block in its default pool, so the stack's addresses depend

@@ -4,17 +4,19 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from '@hvault/shared/zod';
 import { Lock, Eye, EyeOff, LogOut, CircleExclamationPoint, Shield, Clock } from 'lucide-react';
-import { verifyUnlockResultSchema } from '@hvault/shared';
+import { VAULT_KEY_FORMAT, verifyUnlockResultSchema } from '@hvault/shared';
 import type { VerifyUnlockResult } from '@hvault/shared';
 import { useAuthStore } from '../../stores/authStore';
 import { api, performTokenRefresh } from '../../services/api/client';
-import { getProfileApi } from '../../services/api/userApi';
 import { isSessionGone, describeTransientFailure } from '../../services/auth/sessionFailure';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
+  VaultKeyRollbackError,
+  isVaultKeyRefusal,
 } from '../../services/auth/unlockFailures';
 import { isAccessTokenUsable } from '../../lib/accessToken';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor';
 import { getApiErrorMessage } from '../../lib/utils';
 import { sessionEpoch } from '../../lib/sessionEpoch';
 import { SessionOwnershipError, isSessionOwnershipError } from '../../lib/sessionOwnership';
@@ -24,6 +26,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Label } from '../ui/Label';
 import { FormAlert } from '../ui/FormAlert';
+import { RollbackOffer } from './RollbackOffer';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../ui/Card';
 import { StandalonePage } from '../layout/StandalonePage';
 
@@ -151,24 +154,12 @@ function liveVaultKeyIn(body: unknown): VerifyUnlockResult | undefined {
  * to the copy cached at sign-in, which is what every unlock did before.
  */
 async function liveVaultKeyFromProfile(): Promise<VerifyUnlockResult | undefined> {
-  let failure: unknown = 'the profile answer carried no usable wrapped vault key';
   try {
-    const body = (await getProfileApi()).data;
-    if (body.success) {
-      const parsed = verifyUnlockResultSchema.safeParse({
-        encryptedVaultKey: body.data.encryptedVaultKey,
-        vaultKeyIv: body.data.vaultKeyIv,
-        vaultKeyTag: body.data.vaultKeyTag,
-        // An account that has never rotated stores no generation, and is on 0.
-        vaultKeyVersion: body.data.vaultKeyVersion ?? 0,
-      });
-      if (parsed.success) return parsed.data;
-    }
+    return await (await loadVaultKeyFloor()).readLiveVaultKey();
   } catch (error) {
-    failure = error;
+    logger.warn('Unlocking from the cached vault key: the live one could not be read', error);
+    return undefined;
   }
-  logger.warn('Unlocking from the cached vault key: the live one could not be read', failure);
-  return undefined;
 }
 
 export function UnlockScreen() {
@@ -178,6 +169,7 @@ export function UnlockScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [rollback, setRollback] = useState<VaultKeyRollbackError | null>(null);
 
   /**
    * Whether the ambiguous-401 disambiguation below has already run.
@@ -275,7 +267,7 @@ export function UnlockScreen() {
   const verifyUnlock = (authHash: string, epoch: number) =>
     api.post(
       '/auth/verify-unlock',
-      { authHash },
+      { authHash, vaultKeyFormat: VAULT_KEY_FORMAT },
       // Bound to the session the password was typed in: see `handleUnlock`.
       { _skipAuthRefresh: true, _hvEpoch: epoch },
     );
@@ -310,6 +302,7 @@ export function UnlockScreen() {
 
     setIsSubmitting(true);
     setApiError(null);
+    setRollback(null);
 
     let masterEncryptionKey: CryptoKey | null = null;
 
@@ -328,6 +321,15 @@ export function UnlockScreen() {
         // Not a wrong password, so it must not burn an attempt.
         throw handled('Cannot unlock: your session details are unavailable. Please sign in again.');
       }
+
+      // Step 0: the check for an older vault key, before any request: one that does not
+      // load must cost the person nothing.
+      try {
+        await loadVaultKeyFloor();
+      } catch (err) {
+        throw handled(getApiErrorMessage(err));
+      }
+      assertSameSession();
 
       // Step 1: make sure a usable access token is in hand, since
       // /auth/verify-unlock is authenticated.
@@ -417,14 +419,16 @@ export function UnlockScreen() {
       try {
         await unlock(values.masterPassword, masterEncryptionKey, liveVaultKey);
       } catch (unlockErr) {
-        // Neither is a wrong password: the server has just accepted this one, so
+        // None is a wrong password: the server has just accepted this one, so
         // each is reported in its own words and charges no attempt. `unlock` has
-        // already cleared the key it was given on both paths.
+        // already cleared the key it was given on every path.
         if (
           unlockErr instanceof StoredVaultKeyUnreadableError ||
-          unlockErr instanceof UnlockSessionChangedError
+          unlockErr instanceof UnlockSessionChangedError ||
+          isVaultKeyRefusal(unlockErr)
         ) {
           masterEncryptionKey = null;
+          if (unlockErr instanceof VaultKeyRollbackError) setRollback(unlockErr);
           throw handled(unlockErr.message);
         }
         throw unlockErr;
@@ -521,6 +525,12 @@ export function UnlockScreen() {
             )}
 
             {apiError && !isLockedOut && <FormAlert message={apiError} />}
+            <RollbackOffer
+              refusal={rollback}
+              onAccepted={() => {
+                setApiError(null);
+              }}
+            />
 
             <div className="space-y-2">
               <Label htmlFor="unlock-password" error={!!form.formState.errors.masterPassword}>

@@ -21,6 +21,7 @@ import { getApiErrorMessage } from '../../lib/utils';
 import { itemTypeLabel } from '../../lib/vaultDisplay';
 import { refreshInBackground } from '../../lib/backgroundRefresh';
 import { proveMasterPasswordForHeldKey } from '../../lib/masterPasswordProof';
+import { VaultKeyRollbackError, isVaultKeyRefusal } from '../../services/auth/unlockFailures';
 import { useAuthStore } from '../../stores/authStore';
 import { noteStaleVaultKey, useUIStore } from '../../stores/uiStore';
 import { checkHeldVaultKey } from '../../stores/heldVaultKey';
@@ -138,6 +139,11 @@ export function UnreadableEntriesCard({
       }
       setCheck({ kind: 'checked', scan: outcome.scan });
     } catch (err) {
+      // As above: a session that ended has no check to report on.
+      if (useAuthStore.getState().vaultKey !== heldKey) {
+        setCheck({ kind: 'idle' });
+        return;
+      }
       setCheck({
         kind: 'failed',
         message: getApiErrorMessage(err, 'The check could not finish. Nothing was changed.'),
@@ -244,10 +250,17 @@ export function UnreadableEntriesCard({
       });
       closeDelete();
     } catch (err) {
+      if (err instanceof VaultKeyRollbackError) {
+        // Said of the wrapper this result was judged under, which another tab may have
+        // replaced since. Checking again reads the account's own and says which it is.
+        closeDelete();
+        void runCheck();
+        return;
+      }
       const status = isAxiosError(err) ? err.response?.status : undefined;
       const fallback = 'The entries could not be deleted.';
       setDeleteError(
-        status !== undefined && status >= 400 && status < 500
+        isVaultKeyRefusal(err) || (status !== undefined && status >= 400 && status < 500)
           ? getApiErrorMessage(err, fallback)
           : fallback,
       );

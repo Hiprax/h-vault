@@ -215,7 +215,7 @@ describe('sandboxManualChunks (the document sandbox build)', () => {
   });
 
   it('gives the HTML parser both markup renderers share a chunk of its own', () => {
-    // `rehype-parse` (a stored `.html`) and `rehype-raw` (raw HTML inside
+    // `html.ts` (a stored `.html`) and `rehype-raw` (raw HTML inside
     // markdown) resolve to ONE copy of parse5. Unnamed, the bundler hoists it into
     // `pipeline`, the small tail whose 48 KiB ceiling is there to notice growth.
     expect(sandboxManualChunks('/repo/node_modules/parse5/dist/index.js')).toBe('vendor-parse5');
@@ -699,6 +699,22 @@ describe('the dev server answers the sandbox frame', () => {
     expect(matches('/vault')).toBe(false);
     expect(matches('/documents/abc')).toBe(false);
     expect(matches('/sandbox.html.bak')).toBe(false);
+  });
+
+  it('leaves every address under /api/ to the server, never to the cached app shell', () => {
+    // An installed application answers a navigation from its worker. `/api/docs` is a
+    // page the SERVER renders, and opened there it showed the application instead.
+    const matches = (url: string): boolean =>
+      NAVIGATE_FALLBACK_DENYLIST.some((pattern) => pattern.test(url));
+
+    expect(matches('/api/docs')).toBe(true);
+    expect(matches('/api/docs/?tag=Auth')).toBe(true);
+    expect(matches('/api/v1/docs.json')).toBe(true);
+    // The application's own routes stay with the worker, one that only begins the
+    // same way or carries the name further on included.
+    expect(matches('/apiary')).toBe(false);
+    expect(matches('/vault/api/x')).toBe(false);
+    expect(matches('/')).toBe(false);
   });
 
   it('excludes the sandbox from the precache with patterns that would match it', () => {

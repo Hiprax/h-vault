@@ -77,6 +77,7 @@ import { vaultKeyVersionOf, vaultRotationLockName } from '../src/utils/controlle
 import * as jobLock from '../src/utils/jobLock.js';
 import { JobLock } from '../src/models/JobLock.js';
 import { SESSION_INVALID_MESSAGE } from '../src/constants/index.js';
+import { WRAPPER_BINDING_FIELDS } from '../src/utils/vaultKeyWrapper.js';
 import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import {
   createTestUser,
@@ -969,7 +970,7 @@ function defineChangePasswordGuardCases(expectTransactions: boolean): void {
       expect(refusal(res)).toEqual({ status: 401, message: MOVED_MESSAGE, data: undefined });
       expect(race.ran()).toBe(true);
       // Both looks at the account, before anything is revoked and after the miss.
-      expectReadFromPrimary(reads, 'User', 'pendingEncryptedVaultKey');
+      expectReadFromPrimary(reads, 'User', `pendingEncryptedVaultKey ${WRAPPER_BINDING_FIELDS}`);
       expectReadFromPrimary(reads, 'User', 'authHash deletionPending vaultKeyVersion');
       const after = await User.findById(user.id).select('+authHash').lean();
       expect(after?.authHash).toBe('moved-by-another-request');

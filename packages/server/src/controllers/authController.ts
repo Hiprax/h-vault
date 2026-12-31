@@ -12,6 +12,7 @@ import { RefreshToken } from '../models/RefreshToken.js';
 import { TrustedDevice } from '../models/TrustedDevice.js';
 import { revokeTrustedDevices } from '../utils/trustedDevices.js';
 import {
+  chargeProofFailure,
   clearDeviceProofCookie,
   consumeDeviceProof,
   extendPresentedDeviceProof,
@@ -19,7 +20,8 @@ import {
   issueDeviceProof,
   issueUnlockProof,
   provesAccount,
-  recordProofFailure,
+  refundProofAttempt,
+  reserveProofAttempt,
   revokeDeviceProofs,
 } from '../utils/deviceProofs.js';
 import { suspendThirdPartyRecipients } from '../utils/backupRecipients.js';
@@ -37,12 +39,13 @@ import {
   sendRegistrationAttemptEmail,
 } from '../utils/email.js';
 import { createAuditLog, recordLockedAttempt, recordNothing } from '../services/auditService.js';
-import { recordFailedLoginAttempt, resetLoginAttempts } from '../utils/loginThrottle.js';
+import { recordFailedLoginAttempt } from '../utils/loginThrottle.js';
 import {
   getRequestContext,
-  isVaultRotationLockHeld,
   MAX_USER_AGENT_LENGTH,
   pickAllowedFields,
+  releaseVaultRotationLock,
+  tryAcquireVaultRotationLock,
   vaultKeyVersionOf,
 } from '../utils/controllerHelpers.js';
 import { readStringCookie } from '../utils/cookies.js';
@@ -50,15 +53,17 @@ import { liveAt, liveSessionFilter } from '../utils/liveRefreshSessions.js';
 import { evaluateAccountStatus } from '../utils/accountStatus.js';
 import {
   LOCKOUT_FACTORS,
+  announceLock,
   clearLockoutStateOnDocument,
   dischargeOnCompletion,
   dischargeUnlockedEpisode,
-  extendNothing,
-  extendPasswordLockout,
   lockoutClearUpdate,
-  registerFailedAuthAttempt,
+  refundAttempt,
+  reserveAttempt,
+  reserveNothing,
   unlockEpisodeOf,
   unlockTokenNamesEpisode,
+  type AttemptReservation,
   type JwtUnlockPayload,
   type LockoutFactor,
 } from '../utils/lockout.js';
@@ -77,12 +82,27 @@ import {
   isAllowedRegistrationDomain,
   returnInvitationClaim,
 } from '../utils/invitations.js';
+import {
+  OUTDATED_CLIENT_MESSAGE,
+  OUTDATED_RESET_CLIENT_MESSAGE,
+  PENDING_WRAPPER_DROPPED,
+  WRAPPER_BINDING_FIELDS,
+  assertBindingKept,
+  bindingKeptFilter,
+  holdsBoundWrapper,
+  isOutdatedClient,
+  liveWrapperAnswer,
+  newLiveWrapper,
+  refuseOutdatedClient,
+  wrapperWrite,
+} from '../utils/vaultKeyWrapper.js';
 import { clearCsrfCookie } from '../middleware/csrf.js';
 import {
   clearRefreshCookie,
   clearSessionCookies,
   isAnothersSession,
 } from '../utils/sessionCookies.js';
+import { endAllSessions, endOtherSessions, endSessionFamily } from '../utils/sessionRevocation.js';
 import {
   APP_VERSION,
   ERROR_CODES,
@@ -147,18 +167,24 @@ function sleep(ms: number): Promise<void> {
  * of account lockout; this counter drives nothing but the sleep.
  *
  * EVERY branch of `login` that returns the generic "Invalid email or password"
- * 401 must call this exactly once, immediately before throwing. Routing all of
- * them through one helper makes their latency identical by construction instead
- * of by three hand-audited call sites. Calling it twice on one branch, or
- * skipping it on one, reopens the oracle.
+ * 401 to a browser that has NOT proven itself must call this exactly once,
+ * immediately before throwing. Routing all of them through one helper makes their
+ * latency identical by construction instead of by hand-audited call sites. Calling
+ * it twice on one branch, or skipping it on one, reopens the oracle.
+ *
+ * The one branch that does not call it is a wrong password from a browser whose live
+ * device proof is for this account: it neither waits nor is counted. And nothing
+ * clears the count when a password is right. Either would let the account owner's
+ * own sign-ins and typing errors move the delay a stranger measures on the next try,
+ * which an address nobody registered never does.
  *
  * The awaited DATABASE work is equalised separately, and only where it is
- * unbounded: a locked account answers every unproven attempt with one
- * conditional User update and one coalesced audit upsert, and an unknown address
- * (or an account mid-erasure) makes the same two round trips with filters that
- * match nothing, so no row is ever created for an address nobody registered.
- * The unlocked wrong-password branch still does its own counting (a few
- * milliseconds), which at most ten attempts per lock episode can sample.
+ * unbounded: a locked account answers every unproven attempt with one User update
+ * and one coalesced audit upsert, and an unknown address (or an account mid-erasure)
+ * makes the same two round trips with filters that match nothing, so no row is ever
+ * created for an address nobody registered. The unlocked wrong-password branch does
+ * its own auditing and, at the threshold, its own mailing (a few milliseconds),
+ * which at most ten attempts per lock episode can sample.
  */
 async function applyFailedLoginDelay(email: string): Promise<void> {
   await applyProgressiveDelay(recordFailedLoginAttempt(email));
@@ -442,6 +468,7 @@ const ALLOWED_REGISTER_FIELDS = new Set([
   'encryptedVaultKey',
   'vaultKeyIv',
   'vaultKeyTag',
+  'vaultKeyBinding',
   'kdfIterations',
   'kdfAlgorithm',
   'encryptionVersion',
@@ -458,6 +485,12 @@ function sendGenericRegistrationSuccess(res: Response): void {
     message: 'Registration successful. Please check your email to verify your account.',
     data: { emailSent: true },
   });
+}
+
+/** Whether a create failed because the address is already registered (its unique index). */
+function isDuplicateEmailError(err: unknown): boolean {
+  const { code, keyPattern } = err as { code?: unknown; keyPattern?: Record<string, unknown> };
+  return code === 11000 && keyPattern?.email !== undefined;
 }
 
 export const register = catchAsync(async (req: Request, res: Response): Promise<void> => {
@@ -539,6 +572,8 @@ export const register = catchAsync(async (req: Request, res: Response): Promise<
   try {
     user = await User.create({
       ...sanitized,
+      // A bound wrapper brings its IV inside the binding; it is stored in both places.
+      ...(body.vaultKeyBinding ? { vaultKeyIv: body.vaultKeyBinding.iv } : {}),
       authHash: hashedAuth,
       // A new account starts caught up: the release notes are for what changed
       // since someone last used the app, and this account has not used it yet.
@@ -550,6 +585,13 @@ export const register = catchAsync(async (req: Request, res: Response): Promise<
     // The account was not created, so the invitation it spent is handed back.
     if (invitationToken !== undefined && claimedAt !== null) {
       await returnInvitationClaim(invitationToken, email, claimedAt);
+    }
+    // Another registration of this address was stored between the read above and this
+    // write: answered like any registered address. Without the attempt mail, because
+    // the person who won the race has their verification mail already.
+    if (isDuplicateEmailError(err)) {
+      sendGenericRegistrationSuccess(res);
+      return;
     }
     throw err;
   }
@@ -604,9 +646,99 @@ export const register = catchAsync(async (req: Request, res: Response): Promise<
 
 // ─── Login ───────────────────────────────────────────────────────────────────
 
+/**
+ * The refusal of a sign-in that named no account, or one that is being erased: the
+ * audit round trip a locked account makes, with a filter that matches nothing, the
+ * shared delay, and the generic 401.
+ */
+async function refuseAsUnknownAddress(email: string): Promise<never> {
+  await recordNothing();
+  await applyFailedLoginDelay(email);
+  throw httpErrors.unauthorized('Invalid email or password');
+}
+
+/**
+ * Lowers the write fence a CRASHED vault-key rotation left raised, so the account can
+ * write again. Called by a sign-in that found `rotationInProgress` set.
+ *
+ * The FLAG is all that is cleared, and that is the whole point. The sequential
+ * rotation path commits `rotationInProgress: true` in the same update as the new
+ * vault key wrapped under the account's MEK (`pendingEncryptedVaultKey` and its
+ * IV/tag), expressly so a crash is recoverable: rows written before the crash are
+ * sealed under THAT key and no other copy of it exists anywhere, not on the client,
+ * which minted it in memory and has long since navigated away, and not in a backup,
+ * which stores ciphertext rather than the key. Destroying the wrapper here would be
+ * the one irreversible act available: a flag can be recomputed, a key cannot. It is
+ * kept, reported by `GET /user/profile` as `interruptedRotation`, and cleared by the
+ * next rotation that COMMITS (both commit paths `$unset` it; `lowerRotationFence`,
+ * which runs on every ABORT, deliberately does not). The transactional path never
+ * writes the wrapper, so whether it is present is exactly whether something is
+ * outstanding, which is why that is derived rather than stored as a second flag.
+ *
+ * `rotationInProgress` doubles as the LIVE write fence read by
+ * `assertVaultNotRotating`, and clearing it under a rotation in flight would readmit
+ * a second session's stale-key write that the rotation's enumerated set does not
+ * cover, stranding that row under the superseded key. So the flag is read again and
+ * lowered UNDER the lock every rotation holds from before it raises the flag until
+ * after it clears it. Asking whether the lock was held and then writing left a gap a
+ * new rotation could start in; holding it leaves none.
+ *
+ * When somebody holds it (a rotation, or one of the other holders named at
+ * `vaultRotationLockName`), nothing is done: a live rotation clears its own flag, a
+ * crashed one's lock expires, and the next sign-in tries again. Nor does a failure
+ * here fail the sign-in, which has already been decided.
+ */
+async function recoverInterruptedRotation(
+  userId: mongoose.Types.ObjectId,
+  email: string,
+  { ip, userAgent }: { ip: string; userAgent: string },
+): Promise<void> {
+  try {
+    const lockId = await tryAcquireVaultRotationLock(userId.toString());
+    if (lockId === null) return;
+    try {
+      const found = await User.findOneAndUpdate(
+        { _id: userId, rotationInProgress: true },
+        { $set: { rotationInProgress: false } },
+        { returnDocument: 'before' },
+      ).select('pendingEncryptedVaultKey');
+      if (!found) return;
+
+      const rotationOutstanding = Boolean(found.pendingEncryptedVaultKey);
+      logger.warn('Interrupted vault key rotation detected during login: write fence lowered', {
+        userId: userId.toString(),
+        email: maskEmail(email),
+        // The wrapper itself is never logged; only whether one is outstanding.
+        interruptedRotation: rotationOutstanding,
+      });
+      await createAuditLog(
+        userId.toString(),
+        'rotation_recovery',
+        {
+          detail: rotationOutstanding
+            ? 'Interrupted vault key rotation detected during login: the write fence was lowered and the pending vault key was retained so the rotation can be finished'
+            : 'Interrupted vault key rotation detected during login: the write fence was lowered; no pending vault key was stored, so nothing is outstanding',
+          // The same fact `GET /user/profile` reports, under the same name, so the
+          // audit trail and the profile can never be read as saying different things.
+          interruptedRotation: rotationOutstanding,
+        },
+        ip,
+        userAgent,
+      );
+    } finally {
+      await releaseVaultRotationLock(userId.toString(), lockId);
+    }
+  } catch (err: unknown) {
+    logger.error('Failed to recover an interrupted vault key rotation during login', {
+      userId: userId.toString(),
+      error: errorMessage(err),
+    });
+  }
+}
+
 export const login = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as LoginInput;
-  const { email, authHash, deviceInfo, rememberMe } = body;
+  const { email, authHash, deviceInfo, rememberMe, vaultKeyFormat } = body;
   const { ip, userAgent } = getRequestContext(req);
 
   // The device proof the browser presented, looked up by its hash alone BEFORE
@@ -627,86 +759,100 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     .read('primary')
     .select('+authHash +twoFactorSecret +backupCodes +secondFactorLockout');
   if (!user) {
-    // Perform a dummy bcrypt compare to equalize response time with the
-    // existing-user path, preventing email enumeration via timing side-channel,
-    // and the same two awaited round trips a locked account makes, with filters
-    // that match nothing: an unregistered address costs what a locked one does,
-    // however long a stranger keeps asking, and writes nothing.
+    // The same awaited steps a locked account takes, in the same order, with filters
+    // that match nothing and a dummy hash to compare: an unregistered address costs
+    // what a locked one does, however long a stranger keeps asking, and writes nothing.
+    await reserveNothing();
     await bcrypt.compare(authHash, DUMMY_BCRYPT_HASH);
-    await extendNothing();
-    await recordNothing();
-    await applyFailedLoginDelay(email);
-    throw httpErrors.unauthorized('Invalid email or password');
+    return refuseAsUnknownAddress(email);
   }
+
+  // The account-level facts, evaluated once against one instant. The ORDER they are
+  // applied in below is this handler's own and differs from the refresh handler's
+  // deliberately; only the predicates are shared (`utils/accountStatus.ts`). Whether
+  // the password lockout refuses THIS attempt is not among them: the reservation
+  // below answers that, from the stored row.
+  const status = evaluateAccountStatus(user);
+
+  // THE ATTEMPT IS COUNTED BEFORE THE PASSWORD IS COMPARED, and taken back below when
+  // it was right. Counted afterwards, every request that had read the account before
+  // the lockout was stored still had its guess compared, however many there were.
+  //
+  // On which counter depends on the browser. One that completed an authentication for
+  // THIS account before is not guessing, so a password lockout does not brake it and
+  // its attempts count on its device proof (the OWASP device-cookie protocol: lock
+  // the device cookie, not the account), so the owner's typo never locks out the
+  // owner's other new devices. A proof for another account proves nothing here and is
+  // not charged or deleted (its row lapses at its own expiry; the browser's cookie is
+  // replaced if this sign-in completes). Every other browser, and one whose proof has
+  // no attempt left, counts on the account's password factor.
+  //
+  // An account whose cascade delete is still outstanding counts nothing: nothing may
+  // be written under an account mid-erasure.
+  const countedProof =
+    !status.deletionPending && provesAccount(presented, user._id)
+      ? await reserveProofAttempt(presented.proof)
+      : null;
+  let slot: AttemptReservation | null = null;
+  if (status.deletionPending) slot = await reserveNothing();
+  else if (countedProof === null) slot = await reserveAttempt(user._id, 'password');
 
   const isMatch = await bcrypt.compare(authHash, user.authHash);
 
-  // The three account-level refusals, evaluated once against one instant. The
-  // ORDER they are applied in below is this handler's own and differs from the
-  // refresh handler's deliberately; only the predicates are shared
-  // (`utils/accountStatus.ts`).
-  const status = evaluateAccountStatus(user);
-
-  // PROVEN: this browser completed an authentication for THIS account before, so
-  // it is not guessing and a password lockout does not brake it. A proof for
-  // another account proves nothing here and is not charged or deleted (its row
-  // lapses at its own expiry; the browser's cookie is replaced if this sign-in
-  // completes).
-  const proof = provesAccount(presented, user._id) ? presented.proof : null;
-
-  // An account whose cascade delete is still outstanding is served nothing, and
-  // is served it identically whether or not the password was right. `deletionPending`
-  // survives only a FAILED cascade, so such a record is a zombie mid-erasure: the
-  // Passport strategy and the refresh handler already refuse it, and this door did
-  // not, which let one complete a full sign-in — writing a `RefreshToken` row and
-  // an audit row under an account being deleted — for the whole six-hour
-  // `tokenCleanup` window. The refusal is the generic 401 with the shared delay
-  // rather than anything specific, because a distinguishable answer here would tell
-  // an attacker that the address is registered AND being closed, and it costs the
-  // same round trips as an unknown address. Nothing is written, deliberately: the
-  // point is that no row is created under an account mid-erasure.
-  if (status.deletionPending) {
-    await extendNothing();
-    await recordNothing();
-    await applyFailedLoginDelay(email);
-    throw httpErrors.unauthorized('Invalid email or password');
+  // A single-use proof (the unlock link's) is SPENT by the first correct password it
+  // accompanies, even when a second factor is still owed, and spending it is an
+  // atomic claim: of two requests racing with it, only the one whose delete landed is
+  // proven, so it cannot carry a browser past the password lockout twice. The other
+  // goes on as the unproven browser it now is.
+  //
+  // Not for a client that cannot open this account's vault key: it is refused below, once
+  // its browser has counted as proven, so the proof stays for the client that can use it.
+  const outdatedClient = isOutdatedClient(user, vaultKeyFormat);
+  if (
+    isMatch &&
+    !outdatedClient &&
+    countedProof?.singleUse &&
+    !(await consumeDeviceProof(countedProof))
+  ) {
+    slot = await reserveAttempt(user._id, 'password');
   }
 
-  // A single-use proof (the unlock link's) is SPENT by the first correct password
-  // it accompanies, even when a second factor is still owed, and spending it is an
-  // atomic claim: of two requests racing with it, only the one whose delete landed
-  // is proven, so it cannot carry a browser past the password lockout twice. It is
-  // decided here, after the mid-erasure refusal, so an account being deleted does
-  // not spend it (the unverified-address refusal below still can: no proof exists
-  // for an account that never signed in, except an unlock link's).
-  const proven =
-    proof !== null && (!proof.singleUse || !isMatch || (await consumeDeviceProof(proof)));
+  // From here on `slot` is null for a PROVEN browser and only for one.
+
+  // An account mid-erasure is served nothing, and is served it identically whether or
+  // not the password was right. `deletionPending` survives only a FAILED cascade, so
+  // such a record is a zombie: the Passport strategy and the refresh handler refuse
+  // it too. The refusal is the generic 401 with the shared delay rather than anything
+  // specific, because a distinguishable answer here would tell an attacker that the
+  // address is registered AND being closed. The reservation says the same for an
+  // account marked, or gone, since it was read above.
+  if (slot?.kind === 'gone') return refuseAsUnknownAddress(email);
 
   // A running PASSWORD lockout, for a browser that has not proven itself.
   //
   // The answer is EXACTLY the wrong-password answer, whether or not the password
   // was right: same 401, same message, same delay, and the same awaited writes
-  // (one conditional User update, one coalesced audit upsert) on both branches. The
-  // bcrypt compare above still runs, so the time is the same too. A distinct answer
-  // for the correct password — the `403 ACCOUNT_LOCKED` this used to send — turned
-  // every lockout into an oracle that confirmed a guessed password to whoever made
-  // it, and a correct-password-only write would have been the same oracle in time.
+  // (one User update, one coalesced audit upsert) on both branches. The bcrypt compare
+  // above still runs, so the time is the same too. A distinct answer for the correct
+  // password — the `403 ACCOUNT_LOCKED` this used to send — turned every lockout into
+  // an oracle that confirmed a guessed password to whoever made it, and a
+  // correct-password-only write would have been the same oracle in time.
   //
   // The accounting is bounded, because a stranger can send these forever: the
   // counter is not incremented (it already sits at the threshold), the deadline is
-  // pushed out at most once a minute while attempts continue (so the lockout lasts
-  // as long as the guessing, at one modified User write a minute, which is also
-  // what keeps an owner's vault-key rotation, whose transaction writes the User
-  // document last, from being aborted by the flood), and the audit row is one per
-  // account per minute with a count. The row says `reason: 'locked'` and nothing
+  // pushed out, by the reservation, at most once a minute while attempts continue (so
+  // the lockout lasts as long as the guessing, at one modified User write a minute,
+  // which is also what keeps an owner's vault-key rotation, whose transaction writes
+  // the User document last, from being aborted by the flood), and the audit row is one
+  // per account per minute with a count. The row says `reason: 'locked'` and nothing
   // else: `GET /user/audit-log` returns whole rows to any session holder, so a
   // field that differed by correctness would hand the oracle to anyone who could
   // lock the account and read the log.
   //
-  // A PROVEN browser never reaches this branch (see `proven` above), and nothing
-  // here clears the lockout: only the deadline passing, the unlock link, or a
-  // completed sign-in outside a running lockout does.
-  if (status.passwordLocked && !proven) {
+  // A PROVEN browser never reaches this branch (it has no `slot`), and nothing here
+  // clears the lockout: only the deadline passing, the unlock link, or a completed
+  // sign-in outside a running lockout does.
+  if (slot?.kind === 'locked') {
     // The ONE out-of-band signal that the guessing found the password (F-26): a
     // mail to the owner, sent once the response is gone. The listener is added on
     // BOTH branches and decides inside, so nothing done before the response differs
@@ -720,19 +866,58 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     // and its `close` has already fired.
     if (res.destroyed) signal();
     else res.once('close', signal);
-    await extendPasswordLockout(user._id, email);
+    // Only when this attempt pushed the deadline out: the link in the owner's inbox may
+    // no longer outlive the lockout.
+    await announceLock(user._id, email, 'password', slot);
     await recordLockedAttempt(user._id.toString(), ip, userAgent);
     await applyFailedLoginDelay(email);
     throw httpErrors.unauthorized('Invalid email or password');
+  }
+
+  if (!isMatch) {
+    // The attempt stays counted, on the proof or on the account. Five in the window
+    // revoke the proof, and the browser is then an ordinary unrecognised one; ten on
+    // the account lock its PASSWORD factor, and the attempt that did so mails the
+    // unlock link here, now that its password is known to be wrong. The second factor
+    // has a state of its own and is never written here.
+    if (slot !== null) await announceLock(user._id, email, 'password', slot);
+    else if (countedProof !== null) await chargeProofFailure(res, countedProof, { ip, userAgent });
+
+    await createAuditLog(
+      user._id.toString(),
+      'login_failed',
+      { reason: 'invalid_password' },
+      ip,
+      userAgent,
+    );
+
+    // Same row and same 401 either way. Only the unproven browser waits: driven by the
+    // shared per-email throttle, NOT by the durable counter, so an unknown address is
+    // delayed identically (see applyFailedLoginDelay). Exactly one delay.
+    if (slot !== null) await applyFailedLoginDelay(email);
+    throw httpErrors.unauthorized('Invalid email or password');
+  }
+
+  // The password was right, so this was not a guess: exactly the attempt counted above
+  // is taken back, before anything else is decided, the unverified refusal and the
+  // hand-off to the second factor included. The counter is otherwise left alone: it
+  // belongs to a COMPLETED authentication (`finishLogin`, and the end of `login2fa`).
+  if (slot !== null) {
+    await refundAttempt(user._id, 'password', slot);
+    // The one case in which a password alone clears the password factor: the attempt
+    // found a lockout that had been SERVED. The budget that restores is ten guesses per
+    // half hour, which is the designed rate, not a bypass of it. The copy loaded above
+    // is corrected with it, so nothing below repeats the write.
+    if (slot.endedUntil !== null) clearLockoutStateOnDocument(user, 'password');
+  } else if (countedProof !== null) {
+    await refundProofAttempt(countedProof);
   }
 
   // Check email verification after bcrypt compare to avoid disclosing whether
   // an email is registered and unverified. Return the same 401 status and
   // message as invalid credentials, with a hint in the data field so the
   // client can show a helpful message without exposing this in the error code.
-  if (isMatch && status.emailUnverified) {
-    // The password was correct, so this is not a brute-force attempt.
-    resetLoginAttempts(email);
+  if (status.emailUnverified) {
     res.status(401).json({
       success: false,
       message: 'Invalid email or password',
@@ -741,85 +926,18 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     return;
   }
 
-  if (!isMatch && proof !== null) {
-    // A wrong password from a PROVEN browser counts against the proof, not the
-    // account (the OWASP device-cookie protocol: lock the device cookie, not the
-    // account), so the owner's typo never locks out the owner's other new
-    // devices. Five in the window revoke the proof, and the browser is then an
-    // ordinary unrecognised one. Same row, same delay and same 401 as any other
-    // wrong password.
-    await recordProofFailure(res, proof, { ip, userAgent });
-    await createAuditLog(
-      user._id.toString(),
-      'login_failed',
-      { reason: 'invalid_password' },
-      ip,
-      userAgent,
-    );
-    await applyFailedLoginDelay(email);
-    throw httpErrors.unauthorized('Invalid email or password');
-  }
+  // An outdated client on an account whose vault key it cannot open. Here, where the
+  // password is proven and its attempt taken back, and before a trusted device, a
+  // challenge or a session is spent on a sign-in that would open nothing.
+  if (outdatedClient) throw httpErrors.conflict(OUTDATED_CLIENT_MESSAGE);
 
-  if (!isMatch) {
-    // Counts the attempt on the PASSWORD factor's own state, locks that factor at
-    // the threshold, and keeps a usable unlock link outstanding for its episode.
-    // The second factor has a state of its own and is never written here. The
-    // returned count is unused: this step's progressive delay comes from the
-    // per-email throttle, not the durable counter, so that a non-existent email
-    // is delayed identically.
-    await registerFailedAuthAttempt(user._id, email, 'password');
-
-    await createAuditLog(
-      user._id.toString(),
-      'login_failed',
-      { reason: 'invalid_password' },
-      ip,
-      userAgent,
-    );
-
-    // Progressive delay: slow down brute-force attempts. Driven by the shared
-    // per-email throttle, NOT by `newAttempts`, so an unknown email is delayed
-    // identically (see applyFailedLoginDelay). Exactly one delay per branch.
-    await applyFailedLoginDelay(email);
-
-    throw httpErrors.unauthorized('Invalid email or password');
-  }
-
-  // The process-local throttle drives ONLY the progressive sleep on THIS step —
-  // `login2fa` never reads it, taking its own delay from the durable counter
-  // instead — so a verified password clears it here even when a second factor is
-  // still owed: a correct password is proof that the password guessing this
-  // counter exists to slow has ended, and clearing it hands a password-holding
-  // attacker nothing at the second step. It is emphatically NOT the durable
-  // lockout counter, which is handled separately below and in `finishLogin`.
-  // The reset is also UNCONDITIONAL: attempts recorded while the account was
-  // locked never touched `failedLoginAttempts`, so gating it on the database
-  // counter would let a stale in-memory count survive a successful login and
-  // delay the next typo.
-  resetLoginAttempts(email);
-
-  // A PASSWORD lockout that was actually SERVED is discharged here, before the
-  // `twoFactorEnabled` branch — the one case in which a password alone clears the
-  // password factor's counter.
+  // The same served discharge for a PROVEN browser, which reserved nothing on the
+  // account. Without it the counter would sit at the threshold, and the first typo from
+  // an unrecognised browser would re-lock the account for another half hour.
   //
-  // It is reachable only after the deadline passed: `lockoutUntil` is written
-  // solely by `utils/lockout.ts`, and while it is in the FUTURE this handler
-  // refuses above. So the budget it restores is ten guesses per half hour, which
-  // is the designed lockout rate, not a bypass of it. Without it the counter
-  // would sit at the threshold for ever (a failure only ever caps it), and the
-  // first typo after any lockout would re-lock the account for another half hour.
-  // The second factor has its own served discharge, inside the one verifier in
-  // `utils/secondFactor.ts`, and this one never touches it.
-  //
-  // Atomic update rather than `user.save()` on the document loaded before the
-  // bcrypt compare: a concurrent `$inc` must not be clobbered by a stale
-  // in-memory zero. The in-memory copy is corrected through the SAME helper pair,
-  // so `finishLogin`'s own guarded reset below does not repeat the write.
-  //
-  // Only a lockout that is NOT running: a proven browser reaches this line during
-  // a running lockout, and signing in must not clear what strangers built. No
-  // second clock read: `status` was evaluated against one instant, and asking
-  // `new Date()` again could only disagree with the branch that let this through.
+  // Only a lockout that is NOT running: a proven browser reaches this line during a
+  // running lockout, and signing in must not clear what strangers built. No second
+  // clock read: `status` was evaluated against one instant.
   if (user.lockoutUntil && !status.passwordLocked) {
     // Conditioned on the stored deadline still being the served one, so a
     // lockout written by a concurrent failure in the meantime is not wiped.
@@ -830,84 +948,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     clearLockoutStateOnDocument(user, 'password');
   }
 
-  // Detect and recover from interrupted vault key rotation. If rotationInProgress
-  // is true, the server crashed mid-rotation; lowering the flag lets the account
-  // write again.
-  //
-  // The FLAG is all that is cleared, and that is the whole point. The sequential
-  // rotation path commits `rotationInProgress: true` in the same update as the new
-  // vault key wrapped under the account's MEK (`pendingEncryptedVaultKey` and its
-  // IV/tag), expressly so a crash is recoverable: rows written before the crash are
-  // sealed under THAT key and no other copy of it exists anywhere — not on the
-  // client, which minted it in memory and has long since navigated away, and not in
-  // a backup, which stores ciphertext rather than the key. Destroying the wrapper
-  // here, as this handler used to, is therefore the one irreversible act available
-  // at this point: a flag can be recomputed, a key cannot. It is kept, reported by
-  // `GET /user/profile` as `interruptedRotation`, and cleared by the next rotation
-  // that COMMITS (both commit paths `$unset` it; `lowerRotationFence`, which runs on
-  // every ABORT, deliberately does not),
-  // which is the only event that makes it redundant.
-  //
-  // The transactional path never writes the wrapper at all: it rolls back atomically,
-  // so a crash there leaves nothing half-done to finish and nothing outstanding to
-  // report. Whether the wrapper is present is exactly the discriminator, which is
-  // why it is derived rather than stored as a second flag.
-  //
-  // `rotationInProgress` doubles as the LIVE write-fence read by
-  // `assertVaultNotRotating`, raised at the start of `bulkReEncrypt` and cleared
-  // at its end. So this recovery must fire ONLY for a genuinely crashed rotation,
-  // never for one still in flight: a rotation that is actively processing holds
-  // the `vault-rotation:<userId>` JobLock for its whole flag-true window
-  // (acquired before the flag is set, released after it is cleared), whereas a
-  // crashed one leaves no live lock. Clearing the flag while a rotation is live
-  // would lower the fence mid-run and readmit a second session's stale-key write
-  // that the rotation's client-enumerated set does not cover — stranding that row
-  // under the superseded key, the exact data loss the fence prevents. A crashed
-  // rotation's lock TTL-expires (VAULT_ROTATION_LOCK_TTL_MS), after which the
-  // next login clears the stuck flag; a live rotation clears it itself on
-  // commit/abort, so nothing is left wedged either way.
-  //
-  // That lock now has four holders besides the rotation — the import, the
-  // restore, the document completion and the master-password change all take it
-  // across their own check-to-commit spans — so a `true` answer no longer means
-  // "a rotation is live". It means "somebody is mid-span", and the effect here is
-  // that the cleanup of a stuck flag is DEFERRED to the next login rather than
-  // performed during someone else's span. Deferring costs nothing: every one of
-  // those holders is itself refused by the stuck flag it would be racing, so none
-  // can hold the lock for more than the round trip it takes to be told so, and
-  // lowering a fence has never been urgent. The error in the other direction —
-  // clearing the flag out from under a live rotation — is the one that strands a
-  // row, and this predicate still cannot make it.
-  if (user.rotationInProgress && !(await isVaultRotationLockHeld(user._id.toString()))) {
-    // Read from the document this handler already loaded rather than re-reading:
-    // the fence is down only for a rotation with no live lock, so nothing can be
-    // writing this field concurrently.
-    const rotationOutstanding = Boolean(user.pendingEncryptedVaultKey);
-
-    logger.warn('Interrupted vault key rotation detected during login — lowering the write fence', {
-      userId: user._id.toString(),
-      email: maskEmail(email),
-      // The wrapper itself is never logged; only whether one is outstanding.
-      interruptedRotation: rotationOutstanding,
-    });
-
-    await User.updateOne({ _id: user._id }, { $set: { rotationInProgress: false } });
-
-    await createAuditLog(
-      user._id.toString(),
-      'rotation_recovery',
-      {
-        detail: rotationOutstanding
-          ? 'Interrupted vault key rotation detected during login: the write fence was lowered and the pending vault key was retained so the rotation can be finished'
-          : 'Interrupted vault key rotation detected during login: the write fence was lowered; no pending vault key was stored, so nothing is outstanding',
-        // The same fact `GET /user/profile` reports, under the same name, so the
-        // audit trail and the profile can never be read as saying different things.
-        interruptedRotation: rotationOutstanding,
-      },
-      ip,
-      userAgent,
-    );
-  }
+  if (user.rotationInProgress) await recoverInterruptedRotation(user._id, email, { ip, userAgent });
 
   // Completes an authenticated (non-2FA-challenge) login: issues the access +
   // refresh tokens, persists the refresh row honouring the request's `rememberMe`
@@ -937,7 +978,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
     // that built that lockout were somebody else's (`dischargeOnCompletion`).
     //
     // Atomic update rather than `user.save()` on the document loaded before the
-    // bcrypt compare: a concurrent `$inc` must not be clobbered by a stale zero.
+    // bcrypt compare: a concurrent count must not be clobbered by a stale zero.
     await dischargeOnCompletion(user, status);
 
     const accessToken = generateAccessToken(user._id.toString());
@@ -970,9 +1011,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
       success: true,
       data: {
         accessToken,
-        encryptedVaultKey: user.encryptedVaultKey,
-        vaultKeyIv: user.vaultKeyIv,
-        vaultKeyTag: user.vaultKeyTag,
+        ...liveWrapperAnswer(user),
         kdfIterations: user.kdfIterations,
         kdfAlgorithm: user.kdfAlgorithm,
         // Which vault key the wrapped key above IS. A rotation revokes nothing
@@ -1084,7 +1123,7 @@ export const login = catchAsync(async (req: Request, res: Response): Promise<voi
 
 export const login2fa = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as Login2faInput;
-  const { tempToken, code, deviceInfo } = body;
+  const { tempToken, code, deviceInfo, vaultKeyFormat } = body;
   const { ip, userAgent } = getRequestContext(req);
 
   let payload: JwtTempPayload;
@@ -1160,6 +1199,10 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
     throw httpErrors.badRequest(ERROR_CODES.TWO_FA_NOT_ENABLED);
   }
 
+  // Asked again here, because the wrapper may have been bound since the password step.
+  // Before the code is read: neither it nor the challenge is spent on this refusal.
+  refuseOutdatedClient(user, vaultKeyFormat);
+
   // The browser's device proof, read now, before the code is checked, so a read
   // failure is a 500 that has spent nothing rather than one after a TOTP step or a
   // backup code was consumed. It is only used to rotate the proof on completion.
@@ -1167,12 +1210,13 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
 
   // The ONE verifier reads only the SECOND factor's state: it refuses while that
   // factor is locked (the password is already proven at this step, so the
-  // distinct `ACCOUNT_LOCKED` below is no oracle), discharges a served lockout,
-  // counts a wrong code on that factor alone, and hands back the compare-and-set
-  // that consumes a right one. A PASSWORD lockout is deliberately not consulted:
-  // this client proved the password before it was locked (or with a device
-  // proof), and refusing it here would lock the owner out of the very sign-in a
-  // proven client is allowed to complete.
+  // distinct `ACCOUNT_LOCKED` below is no oracle), starts a fresh budget after a
+  // served lockout, counts the attempt on that factor alone (taking it back when the
+  // code was right or could not be checked), and hands back the compare-and-set that
+  // consumes a right one. A PASSWORD lockout is deliberately not consulted: this client
+  // proved the password before it was locked (or with a device proof), and refusing it
+  // here would lock the owner out of the very sign-in a proven client is allowed to
+  // complete.
   const verdict = await verifySecondFactor(user, code, {
     site: 'login2fa',
     acceptBackupCodes: true,
@@ -1336,9 +1380,7 @@ export const login2fa = catchAsync(async (req: Request, res: Response): Promise<
     success: true,
     data: {
       accessToken,
-      encryptedVaultKey: user.encryptedVaultKey,
-      vaultKeyIv: user.vaultKeyIv,
-      vaultKeyTag: user.vaultKeyTag,
+      ...liveWrapperAnswer(user),
       kdfIterations: user.kdfIterations,
       kdfAlgorithm: user.kdfAlgorithm,
       // The 2FA leg completes a sign-in exactly as the direct one does, so it
@@ -1564,6 +1606,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       const lifetime = resolveRefreshLifetime({
         absoluteExpiresAt: storedToken.absoluteExpiresAt,
       });
+      let ended: boolean;
       try {
         await RefreshToken.create({
           userId: storedToken.userId,
@@ -1573,12 +1616,16 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
           expiresAt: lifetime.expiresAt,
           ...(lifetime.absoluteExpiresAt ? { absoluteExpiresAt: lifetime.absoluteExpiresAt } : {}),
         });
-        claimed = {
-          userId: storedToken.userId,
-          familyId: storedToken.familyId,
-          deviceInfo: storedToken.deviceInfo,
-          maxAgeMs: lifetime.maxAgeMs,
-        };
+        // Nothing here conflicts with a request that ends this session: its delete may
+        // have run between the claim and the line above, and then it has removed the
+        // claimed row and missed the successor. Whatever ends a session deletes that
+        // row, and nothing else does so soon, so its absence is the answer. The one
+        // exception is the caller's own spent row, which `endOtherSessions` and
+        // `revokeSession` keep: a renewal that holds it goes on until the owner's
+        // next refresh reports it. A delete that comes after this read finds the
+        // successor by itself.
+        ended = !(await RefreshToken.exists({ _id: storedToken._id }).read('primary'));
+        if (ended) await RefreshToken.deleteOne({ tokenHash: newRefreshTokenHash });
       } catch (createErr: unknown) {
         // New token creation failed after claim; log loudly. The user must
         // log in again, but reuse detection still guards the old token.
@@ -1589,6 +1636,13 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
         clearRefreshCookie(res);
         throw httpErrors.internalServerError('Failed to issue new refresh token');
       }
+      if (ended) throwRefreshRefusal(res);
+      claimed = {
+        userId: storedToken.userId,
+        familyId: storedToken.familyId,
+        deviceInfo: storedToken.deviceInfo,
+        maxAgeMs: lifetime.maxAgeMs,
+      };
     }
   }
 
@@ -1622,7 +1676,8 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       // replay that found its row claims it, unless another replay's sweep below
       // (which runs only after that replay's own claim) took it first: a reuse is
       // recorded at least once, unless the audit write itself fails (it is logged)
-      // or another request ends every session of the account at that moment. And a failure before the claim leaves the
+      // or the session was ended first, which takes its spent rows along
+      // (`utils/sessionRevocation.ts`). And a failure before the claim leaves the
       // replayed row, and the rest of the family, where the next replay finds them
       // and runs all of this again.
       const unspentRows = await RefreshToken.deleteMany({
@@ -1674,10 +1729,7 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
       // spent row to disappear among racing replays is always taken by a claim, and
       // a claim that lands records: a replay whose row another replay's sweep took
       // first records nothing, and the other one already did.
-      await RefreshToken.deleteMany({
-        userId: existingToken.userId,
-        familyId: existingToken.familyId,
-      });
+      await endSessionFamily(existingToken.userId, existingToken.familyId);
       clearRefreshCookie(res);
       throw httpErrors.unauthorized(ERROR_CODES.TOKEN_REUSE_DETECTED);
     }
@@ -1712,13 +1764,16 @@ export const refresh = catchAsync(async (req: Request, res: Response): Promise<v
 /**
  * POST /auth/logout
  *
- * Ends the CALLER's session: the row the refresh cookie names goes only when it is
- * the caller's own. The bearer belongs to one tab and the cookie to the whole
- * browser, so after another tab signed in to a second account the cookie is that
- * account's session, and deleting its row, or clearing the cookies, would sign the
- * other tab out. Both are then left alone, whatever state that row is in: a spent
- * one means the other tab has just rotated, and its new cookie may already be the
- * one a `Set-Cookie` sent from here would wipe.
+ * Ends the CALLER's session, whole: the family of the row the refresh cookie names,
+ * whatever state that row is in, because a spent one means that the session has
+ * renewed since, here or in a copy of the cookie.
+ *
+ * Only when that row is the caller's own. The bearer belongs to one tab and the cookie
+ * to the whole browser, so after another tab signed in to a second account the cookie
+ * is that account's session, and ending it, or clearing the cookies, would sign the
+ * other tab out. Both are then left alone, whatever state that row is in: a spent one
+ * means the other tab has just rotated, and its new cookie may already be the one a
+ * `Set-Cookie` sent from here would wipe.
  *
  * Always 200 and always audited: the caller did sign out, and its own keys and
  * access token are gone from the tab either way.
@@ -1730,8 +1785,12 @@ export const logout = catchAsync(async (req: Request, res: Response): Promise<vo
   let cookieIsAnothers = false;
   if (token) {
     const tokenHash = hashToken(token);
-    const own = await RefreshToken.deleteOne({ tokenHash, userId });
-    cookieIsAnothers = own.deletedCount === 0 && (await isAnothersSession(tokenHash, userId));
+    const own = await RefreshToken.findOne({ tokenHash, userId })
+      .read('primary')
+      .select('familyId')
+      .lean();
+    if (own) await endSessionFamily(userId, own.familyId);
+    else cookieIsAnothers = await isAnothersSession(tokenHash, userId);
   }
 
   if (!cookieIsAnothers) clearSessionCookies(res);
@@ -1774,16 +1833,13 @@ export const lock = catchAsync(async (req: Request, res: Response): Promise<void
 export const logoutAll = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = (req as AuthenticatedRequest).user._id;
 
-  // Exclude the current session's refresh token so the caller stays logged in
+  // The caller stays signed in, as long as the cookie they present is still theirs
+  // alone (`endOtherSessions`).
   const currentToken = readStringCookie(req, REFRESH_COOKIE_NAME);
-  const filter: Record<string, unknown> = { userId };
-
-  if (currentToken) {
-    const currentTokenHash = hashToken(currentToken);
-    filter.tokenHash = { $ne: currentTokenHash };
-  }
-
-  const result = await RefreshToken.deleteMany(filter);
+  const sessionsRevoked = await endOtherSessions(
+    userId,
+    currentToken ? hashToken(currentToken) : null,
+  );
 
   // "Log out everywhere" is an explicit user request to drop every other
   // session, so the second-factor trust granted to those devices must drop with
@@ -1825,7 +1881,7 @@ export const logoutAll = catchAsync(async (req: Request, res: Response): Promise
   await createAuditLog(
     userId,
     'session_revoke',
-    { sessionsRevoked: result.deletedCount, trustedDevicesRevoked },
+    { sessionsRevoked, trustedDevicesRevoked },
     logoutAllCtx.ip,
     logoutAllCtx.userAgent,
   );
@@ -1844,7 +1900,7 @@ export const logoutAll = catchAsync(async (req: Request, res: Response): Promise
     });
   }
 
-  logger.info('All other sessions revoked', { userId, count: result.deletedCount });
+  logger.info('All other sessions revoked', { userId, count: sessionsRevoked });
 
   res.status(200).json({
     success: true,
@@ -1993,9 +2049,22 @@ export const forgotPassword = catchAsync(async (req: Request, res: Response): Pr
 
 // ─── Reset Password ─────────────────────────────────────────────────────────
 
+/**
+ * Thrown inside a reset when the condition its credential write depends on no longer
+ * holds. Answered only after the transaction has ended, where one read of the account
+ * says which part of the condition it was.
+ */
+class ProvenCredentialMoved extends Error {
+  constructor() {
+    super('the account moved between the proof of the link and the write');
+    this.name = 'ProvenCredentialMoved';
+  }
+}
+
 export const resetPassword = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const body = req.body as ResetPasswordInput;
-  const { token, email, newAuthHash, newEncryptedVaultKey, newVaultKeyIv, newVaultKeyTag } = body;
+  const { token, email, newAuthHash } = body;
+  const newWrapper = newLiveWrapper(body);
 
   let payload: JwtResetPayload;
   try {
@@ -2037,6 +2106,10 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
     throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   }
 
+  // An outdated page would replace a bound vault key by an unbound one. Refused before
+  // anything is spent or revoked: the link still works for the updated page.
+  assertBindingKept(user, [newWrapper], OUTDATED_RESET_CLIENT_MESSAGE);
+
   const hashedAuth = await bcrypt.hash(newAuthHash, config.BCRYPT_ROUNDS);
 
   // The link is good for the credential it names and nothing else, and hashing the
@@ -2045,10 +2118,15 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
   // requests that proved one credential, exactly one replaces it. `authHash` alone
   // decides that: bcrypt salts every hash afresh, so a change always moves it, even
   // one back to the same password.
+  //
+  // A rotation or a password change on another device may also have bound the vault key
+  // since the check above, and a rotation leaves `authHash` alone, so that check is part
+  // of the condition as well.
   const provenCredential = {
     _id: user._id,
     authHash: user.authHash,
     deletionPending: { $ne: true },
+    ...bindingKeptFilter(newWrapper),
   };
 
   /**
@@ -2059,7 +2137,7 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
    */
   const revokeOldFooting = async (session?: mongoose.ClientSession) => {
     const scope = session ? { session } : {};
-    await RefreshToken.deleteMany({ userId: user._id }, scope);
+    await endAllSessions(user._id, session);
     // The second-factor trust that let devices skip 2FA drops with the sessions
     // (§1.5 site 1), or a device trusted under the old password would still bypass
     // 2FA after the reset. How many went is recorded on the audit row (F-16).
@@ -2077,21 +2155,20 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
     return { trustedDevices, recipients };
   };
 
-  /** The one write that replaces the credential, or the answer a dead link gets. */
+  /** The one write that replaces the credential; it throws when the condition missed. */
   const storeNewCredential = async (session?: mongoose.ClientSession): Promise<void> => {
     // Built per attempt: the driver may run a transaction again, and a
     // `passwordChangedAt` from the first attempt would let an access token issued
     // in between outlive the password.
     const lockoutCleared = lockoutClearUpdate('password');
+    const wrapper = wrapperWrite('live', newWrapper);
     const written = await User.updateOne(
       provenCredential,
       {
         $set: {
           ...lockoutCleared.$set,
           authHash: hashedAuth,
-          encryptedVaultKey: newEncryptedVaultKey,
-          vaultKeyIv: newVaultKeyIv,
-          vaultKeyTag: newVaultKeyTag,
+          ...wrapper.$set,
           passwordChangedAt: new Date(),
           // The write fence, for the same reason as the pending wrapper below: a
           // reset that lands while a rotation was still flagged would otherwise leave
@@ -2101,6 +2178,7 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
         },
         $unset: {
           ...lockoutCleared.$unset,
+          ...wrapper.$unset,
           // An interrupted rotation's wrapper is dropped HERE, and this is the one
           // place dropping it is correct rather than destructive.
           //
@@ -2122,42 +2200,57 @@ export const resetPassword = catchAsync(async (req: Request, res: Response): Pro
           // can never be finished, for ever; and `bulkReEncrypt`'s outstanding-rotation
           // guard reads the same field, so every future rotation on the account would
           // be refused until the user discarded a wrapper nothing had told them about.
-          pendingEncryptedVaultKey: 1,
-          pendingVaultKeyIv: 1,
-          pendingVaultKeyTag: 1,
+          ...PENDING_WRAPPER_DROPPED,
         },
       },
       session ? { session } : {},
     );
-    if (written.matchedCount === 0) {
-      throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
-    }
+    if (written.matchedCount === 0) throw new ProvenCredentialMoved();
+  };
+
+  /** Why the condition missed, read once more after whatever it stopped has ended. */
+  const refusalForMovedCredential = async (): Promise<Error> => {
+    const current = await User.findOne({
+      _id: user._id,
+      authHash: user.authHash,
+      deletionPending: { $ne: true },
+    })
+      .read('primary')
+      .select(WRAPPER_BINDING_FIELDS)
+      .lean();
+    // Still the credential the link names, and a wrapper is bound now: another device
+    // bound it meanwhile, and the link is not dead.
+    return current !== null && holdsBoundWrapper(current)
+      ? httpErrors.conflict(OUTDATED_RESET_CLIENT_MESSAGE)
+      : httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
   };
 
   const transactional = supportsTransactions(mongoose.connection);
   let revoked = { trustedDevices: 0, recipients: 0 };
-  if (transactional) {
-    const session = await mongoose.startSession();
-    try {
-      // Assigned, never added to: the driver may run the callback again. A link that
-      // turns out to be dead throws, which takes every revocation back.
-      await session.withTransaction(async () => {
-        revoked = await revokeOldFooting(session);
-        await storeNewCredential(session);
-      });
-    } finally {
-      await session.endSession();
+  try {
+    if (transactional) {
+      const session = await mongoose.startSession();
+      try {
+        // Assigned, never added to: the driver may run the callback again. A condition
+        // that missed throws, which takes every revocation back.
+        await session.withTransaction(async () => {
+          revoked = await revokeOldFooting(session);
+          await storeNewCredential(session);
+        });
+      } finally {
+        await session.endSession();
+      }
+    } else {
+      // No transaction to take the revocations back, so the credential is looked at
+      // once more before the first of them. A loser that passes this look and then
+      // misses its write has still ended every session, the winner's new one included:
+      // the owner signs in again.
+      if (!(await User.exists(provenCredential).read('primary'))) throw new ProvenCredentialMoved();
+      revoked = await revokeOldFooting();
+      await storeNewCredential();
     }
-  } else {
-    // No transaction to take the revocations back, so the credential is looked at
-    // once more before the first of them. A loser that passes this look and then
-    // misses its write has still ended every session, the winner's new one included:
-    // the owner signs in again.
-    if (!(await User.exists(provenCredential).read('primary'))) {
-      throw httpErrors.badRequest(ERROR_CODES.TOKEN_INVALID);
-    }
-    revoked = await revokeOldFooting();
-    await storeNewCredential();
+  } catch (error) {
+    throw error instanceof ProvenCredentialMoved ? await refusalForMovedCredential() : error;
   }
   // An erasure that claims the account right AFTER the write: nothing more is written
   // for it (no opt-out change, no audit row, no notice) and the link is answered as
@@ -2414,7 +2507,7 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
     throw httpErrors.unauthorized('Authentication required');
   }
 
-  const { authHash } = req.body as VerifyUnlockInput;
+  const { authHash, vaultKeyFormat } = req.body as VerifyUnlockInput;
 
   const fullUser = await User.findById(user._id).select('+authHash').read('primary');
   if (!fullUser) {
@@ -2435,6 +2528,9 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
     throw httpErrors.unauthorized('Invalid credentials');
   }
 
+  // Before the audit row: nothing was unlocked.
+  refuseOutdatedClient(fullUser, vaultKeyFormat);
+
   await createAuditLog(
     user._id,
     'vault_unlock',
@@ -2449,9 +2545,7 @@ export const verifyUnlock = catchAsync(async (req: Request, res: Response): Prom
   // credential this request just proved nor an interrupted rotation's wrapper can
   // ever ride along with it.
   const data: VerifyUnlockResult = {
-    encryptedVaultKey: fullUser.encryptedVaultKey,
-    vaultKeyIv: fullUser.vaultKeyIv,
-    vaultKeyTag: fullUser.vaultKeyTag,
+    ...liveWrapperAnswer(fullUser),
     vaultKeyVersion: vaultKeyVersionOf(fullUser),
   };
 

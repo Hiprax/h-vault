@@ -226,8 +226,8 @@ describe('the route table matches the real Express router stack', () => {
       );
       expect(paired.length, `${holder} paired with ${wrapper}`).toBeGreaterThan(0);
     }
-    // Vacuity guard: the rule examined the three routes that carry a parser.
-    expect(observed.routes.filter((route) => route.chain.some(isBodyParser))).toHaveLength(3);
+    // Vacuity guard: the rule examined the seven routes that carry a parser.
+    expect(observed.routes.filter((route) => route.chain.some(isBodyParser))).toHaveLength(7);
   });
 
   it('sanitizes the body straight after every route-level parser that produces an object', () => {
@@ -252,13 +252,20 @@ describe('the route table matches the real Express router stack', () => {
       });
     }
     expect(violations).toEqual([]);
-    // Vacuity guard: the two routes that parse a JSON body of their own.
+    // Vacuity guard: the six routes that parse a JSON body of their own.
     expect(
       observed.routes
         .filter((route) => route.chain.some(isStructuredBodyParser))
         .map(rowKey)
         .sort(),
-    ).toEqual(['POST /api/v1/backup/restore', 'POST /api/v1/vault/items/bulk-reencrypt']);
+    ).toEqual([
+      'POST /api/v1/backup/restore',
+      'POST /api/v1/tools/import',
+      'POST /api/v1/vault/items',
+      'POST /api/v1/vault/items/bulk-reencrypt',
+      'POST /api/v1/vault/items/purge-unreadable',
+      'PUT /api/v1/vault/items/:id',
+    ]);
   });
 
   it('mounts no body parser at router level', () => {

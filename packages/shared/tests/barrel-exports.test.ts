@@ -360,7 +360,7 @@ describe('barrel exports (src/index.ts)', () => {
     expect(MAX_PREVIEW_BYTES).toBe(26_214_400);
     expect(MAX_PREVIEW_TEXT_LINES).toBe(50_000);
     expect(MAX_PREVIEW_TABLE_COLUMNS).toBe(1_000);
-    expect(MAX_PREVIEW_TABLE_CELLS).toBe(250_000);
+    expect(MAX_PREVIEW_TABLE_CELLS).toBe(100_000);
   });
 
   it('exports the sandbox message types, which the two graphs share with no runtime schema', () => {

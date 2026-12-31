@@ -371,6 +371,8 @@ const defaultProfile = {
   email: 'test@example.com',
   emailVerified: true,
   twoFactorEnabled: false,
+  // The version this session holds: the account was not rotated anywhere else.
+  vaultKeyVersion: 2,
   settings: {
     autoLockTimeout: 15,
     clipboardClearTimeout: 30,
@@ -392,6 +394,8 @@ const COMMITTED_WRAPPER = {
   encryptedVaultKey: 'newEnc',
   vaultKeyIv: 'newIv',
   vaultKeyTag: 'newTag',
+  // The first generation above an account that has stored no binding.
+  vaultKeyBinding: { epochId: 'legacy', generation: 1 },
 };
 
 function setupDefaultProfileMock(overrides: Record<string, unknown> = {}) {
@@ -474,6 +478,8 @@ loadBeforeTests(
 describe('SettingsPage', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    // What this device remembers of the account numbers the keys it seals.
+    localStorage.clear();
     resetCryptoServiceStub();
     setupDefaultProfileMock();
     // Import resolves conflicts client-side against the WHOLE vault, so it loads
@@ -608,6 +614,59 @@ describe('SettingsPage', () => {
     expect(screen.queryByText('Invite someone')).toBeNull();
   });
 
+  // ---- The address the account cards derive with (CRY-3) ----
+
+  describe('the account cards derive with the address typed at sign-in', () => {
+    // The address is the salt of the master password. One a profile reply could
+    // choose would have the password hashed under a salt the server picked.
+    beforeEach(() => {
+      useAuthStore.setState({ user: { userId: USER_ID, email: 'typed@example.com' } });
+      setupDefaultProfileMock({ canInvite: true, email: 'profile@example.com' });
+    });
+
+    it('when minting an invitation', async () => {
+      await renderSettings();
+      fireEvent.change(await screen.findByLabelText('Invitee email'), {
+        target: { value: 'friend@example.org' },
+      });
+      fireEvent.change(screen.getByLabelText('Your master password'), {
+        target: { value: 'my master password' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create invitation' }));
+      });
+
+      expect(vi.mocked(cryptoService.deriveKeys).mock.calls).toEqual([
+        ['my master password', 'typed@example.com'],
+      ]);
+    });
+
+    it('when turning off a critical security email', async () => {
+      setupDefaultProfileMock({ email: 'profile@example.com' });
+      await renderSettings();
+      fireEvent.click(await screen.findByRole('checkbox', { name: /^Master password changed/ }));
+      fireEvent.change(screen.getByLabelText(/Your master password/), {
+        target: { value: 'my master password' },
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Turn off/ }));
+      });
+
+      expect(vi.mocked(cryptoService.deriveKeys).mock.calls).toEqual([
+        ['my master password', 'typed@example.com'],
+      ]);
+    });
+
+    it('and are not shown at all without a signed-in user, rather than fall back to the reply', async () => {
+      useAuthStore.setState({ user: null });
+      await renderSettings();
+      await waitFor(() => screen.getByText('Master Password'));
+
+      expect(screen.queryByText('Invite someone')).toBeNull();
+      expect(screen.queryByRole('checkbox', { name: /^Master password changed/ })).toBeNull();
+    });
+  });
+
   // ---- Security Section: Change Password ----
 
   it('reveals the change password form when Change is clicked', async () => {
@@ -637,6 +696,7 @@ describe('SettingsPage', () => {
 
   it('calls changePasswordApi with the correctly-derived payload on successful password change', async () => {
     mockChangePasswordApi.mockResolvedValue({ data: { success: true } });
+    setupDefaultProfileMock({ vaultKeyVersion: 5 });
 
     // Make key derivation password/MEK-dependent (the shared mock otherwise
     // returns identical fixed values for every call, so current vs new authHash
@@ -692,13 +752,14 @@ describe('SettingsPage', () => {
       currentAuthHash: 'hash-old',
       newAuthHash: 'hash-new',
       newEncryptedVaultKey: 'enc-mek-new',
-      newVaultKeyIv: 'new-iv',
+      newVaultKeyBinding: { epochId: 'legacy', generation: 1, iv: 'new-iv' },
       newVaultKeyTag: 'new-tag',
       // And it MUST say which vault key that wrapper was built from. Without it
       // the server cannot tell a wrapper for the live key from one for a key a
       // rotation elsewhere has already replaced, and storing the latter destroys
-      // the only copy of the live one.
-      vaultKeyVersion: 2,
+      // the only copy of the live one. The account's number, from the same answer as the
+      // wrapper that was just checked, and not this session's (2).
+      vaultKeyVersion: 5,
     });
   });
 
@@ -869,30 +930,26 @@ describe('SettingsPage', () => {
     });
   });
 
-  it('verifies 2FA code successfully', async () => {
+  const issuedCodes = [
+    'code1111',
+    'code2222',
+    'code3333',
+    'code4444',
+    'code5555',
+    'code6666',
+    'code7777',
+    'code8888',
+  ];
+
+  /** Turns 2FA on through the page, up to the server's `answer` to the code. */
+  async function turnOn2fa(answer: Record<string, unknown>): Promise<void> {
     mockSetup2faApi.mockResolvedValue({
       data: {
         success: true,
         data: { secret: 'JBSWY3DPEHPK3PXP', qrCodeDataUrl: 'otpauth://totp/test' },
       },
     });
-    mockVerify2faApi.mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          backupCodes: [
-            'code1111',
-            'code2222',
-            'code3333',
-            'code4444',
-            'code5555',
-            'code6666',
-            'code7777',
-            'code8888',
-          ],
-        },
-      },
-    });
+    mockVerify2faApi.mockResolvedValue({ data: { success: true, ...answer } });
     // After verification, profile is reloaded with 2FA enabled
     const reloadProfile = { ...defaultProfile, twoFactorEnabled: true };
     mockGetProfileApi
@@ -917,6 +974,8 @@ describe('SettingsPage', () => {
     });
 
     await waitFor(() => screen.getByPlaceholderText('6-digit code'));
+    // Said before the code is sent, not after the other devices are out.
+    expect(screen.getByText(/This signs out your other devices\./)).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText('6-digit code'), {
       target: { value: '123456' },
@@ -925,6 +984,18 @@ describe('SettingsPage', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('Verify'));
     });
+  }
+
+  async function expectCodesShown(): Promise<void> {
+    await waitFor(() => {
+      expect(screen.getByText('Save Your Backup Codes')).toBeInTheDocument();
+      expect(screen.getByText('code1111')).toBeInTheDocument();
+      expect(screen.getByText('code8888')).toBeInTheDocument();
+    });
+  }
+
+  it('verifies 2FA code successfully', async () => {
+    await turnOn2fa({ data: { backupCodes: issuedCodes } });
 
     await waitFor(() => {
       expect(mockVerify2faApi).toHaveBeenCalledWith({ code: '123456' });
@@ -934,11 +1005,25 @@ describe('SettingsPage', () => {
     });
 
     // Backup codes dialog should be displayed
-    await waitFor(() => {
-      expect(screen.getByText('Save Your Backup Codes')).toBeInTheDocument();
-      expect(screen.getByText('code1111')).toBeInTheDocument();
-      expect(screen.getByText('code8888')).toBeInTheDocument();
+    await expectCodesShown();
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'warning' }));
+  });
+
+  it('shows the backup codes and a warning when the other devices could not be signed out', async () => {
+    await turnOn2fa({
+      message: 'Two-factor authentication enabled, but your other devices could not be signed out',
+      data: { backupCodes: issuedCodes, otherSessionsEnded: false },
     });
+
+    await expectCodesShown();
+    expect(mockToast).toHaveBeenCalledWith({
+      title: '2FA enabled, but your other devices could not be signed out',
+      description: 'End their sessions on the Active Sessions page.',
+      type: 'warning',
+      duration: 15_000,
+    });
+    // Never both: the plain success is what used to hide it.
+    expect(mockToast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }));
   });
 
   it('shows disable 2FA form when Disable is clicked', async () => {

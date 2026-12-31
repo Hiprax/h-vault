@@ -13,6 +13,12 @@ import {
   holdingHeavyResponseSlot,
 } from '../middleware/heavyResponseAdmission.js';
 import {
+  holdAccountBodySlot,
+  holdingAccountBodySlot,
+  parseAccountJsonBody,
+} from '../middleware/accountBodyAdmission.js';
+import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
+import {
   checkBreachSchema,
   checkBreachBatchSchema,
   exportSchema,
@@ -52,6 +58,16 @@ router.post(
   validate(exportSchema, 'body'),
   holdingHeavyResponseSlot(exportVault),
 );
-router.post('/import', importLimiter, validate(importSchema, 'body'), importVault);
+// A batch may be up to 2 MB, so it is parsed here, after the limiter and an admission
+// slot (`middleware/accountBodyAdmission.ts`), never by the default parser.
+router.post(
+  '/import',
+  importLimiter,
+  holdAccountBodySlot,
+  parseAccountJsonBody,
+  sanitizeRequestBody,
+  validate(importSchema, 'body'),
+  holdingAccountBodySlot(importVault),
+);
 
 export default router;

@@ -101,15 +101,16 @@ describe('the document sandbox policy', () => {
     });
   });
 
-  it('leaves the sandbox no host but this one and no readable answer, which is what containment means', () => {
+  it('names no host but this one, and allows no fetch and no worker', () => {
     // Named separately from the whole-policy comparison above because these
     // three are the reason the design is affordable at all, and because a
     // future change is likeliest to arrive here: a renderer that "just needs to
     // fetch one thing" widens `connect-src`, and a parser moved off the main
     // thread widens `worker-src`. The bound is stated exactly rather than as a
     // slogan, because the slogan is false and `config/sandboxCsp.ts` says so: the
-    // sandbox can READ no response at all, and the loop below proves no directive
-    // names an external host. What it is NOT is "no request of any kind" —
+    // sandbox can `fetch` nothing, and the loop below proves no directive names an
+    // external host. What it is NOT is "no request of any kind": WebRTC is not
+    // covered by any directive a browser implements, and
     // `script-src` and `style-src` keep `'self'` (the frame's own bundle needs
     // it), which a sandboxed document resolves from the response URL, so the API
     // refuses a cross-site request itself (`middleware/fetchMetadata.ts`).

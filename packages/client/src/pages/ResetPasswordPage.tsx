@@ -18,6 +18,7 @@ import { resetPasswordApi } from '../services/api/authApi';
 import { cn, getApiErrorMessage } from '../lib/utils';
 import { useLinkToken } from '../lib/linkToken';
 import { accountEmailSchema } from '../lib/accountEmail';
+import { newEpoch, newWrapperFields, wrapVaultKey } from '../services/crypto/accountVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -75,9 +76,8 @@ const strengthColors: Record<number, string> = {
 /* -------------------------------------------------------------------------- */
 
 export default function ResetPasswordPage() {
-  // From the link's fragment (or, for one release, a query from an older email),
-  // and removed from the address bar once read. `lib/linkToken.ts`.
-  const token = useLinkToken({ acceptQuery: true });
+  // From the link's fragment, and removed from the address bar once read. `lib/linkToken.ts`.
+  const token = useLinkToken();
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
@@ -135,15 +135,13 @@ export default function ResetPasswordPage() {
       newVaultKeyCK = await cryptoService.importVaultKey(newVaultKeyRaw);
       cryptoService.clearKey(newVaultKeyRaw);
       newVaultKeyRaw = null;
-      const encryptedVaultKeyData = await cryptoService.encryptVaultKey(newVaultKeyCK, newMek);
+      const wrapper = await wrapVaultKey(newVaultKeyCK, newMek, newEpoch());
 
       await resetPasswordApi({
         token,
         email: values.email,
         newAuthHash,
-        newEncryptedVaultKey: encryptedVaultKeyData.encrypted,
-        newVaultKeyIv: encryptedVaultKeyData.iv,
-        newVaultKeyTag: encryptedVaultKeyData.tag,
+        ...newWrapperFields(wrapper),
       });
 
       setIsSuccess(true);

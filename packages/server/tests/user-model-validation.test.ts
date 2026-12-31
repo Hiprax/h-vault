@@ -87,6 +87,36 @@ describe('User model maxlength validators', () => {
   });
 });
 
+describe.each(['vaultKeyBinding', 'pendingVaultKeyBinding'] as const)(
+  'User model %s, what a wrapped vault key was sealed with',
+  (field) => {
+    const atBounds = { epochId: 'e'.repeat(22), generation: 0, iv: 'i'.repeat(24) };
+
+    it('holds a binding at its bounds and nothing it does not declare', async () => {
+      const user = new User({ ...validUserData, [field]: { ...atBounds, claimed: 'extra' } });
+      expect(await getValidationError(user)).toBeUndefined();
+      expect(user.toObject()[field]).toEqual(atBounds);
+    });
+
+    it.each([
+      ['epochId', 'e'.repeat(23), 'maxlength'],
+      ['generation', -1, 'min'],
+      ['generation', 'newest', 'Number'],
+      ['iv', 'i'.repeat(25), 'maxlength'],
+    ] as const)('refuses %s %j, naming that part', async (part, value, kind) => {
+      const user = new User({ ...validUserData, [field]: { ...atBounds, [part]: value } });
+      const err = await getValidationError(user);
+      expect(err?.errors[`${field}.${part}`]?.kind).toBe(kind);
+    });
+
+    it('is absent from an account that has none, never an empty object', () => {
+      // On the document itself: `toObject()` drops an empty object, and code that asks
+      // whether a binding is there reads the document.
+      expect(new User(validUserData)[field]).toBeUndefined();
+    });
+  },
+);
+
 describe('Backup settings maxlength validators', () => {
   it('should reject encryptedBWK exceeding 500 characters', async () => {
     const user = new User({

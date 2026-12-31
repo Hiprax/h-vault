@@ -1,13 +1,15 @@
-import express from 'express';
 import type { RequestHandler } from 'express';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER,
 } from '@hvault/shared';
 import { createModuleLogger } from '../utils/logger.js';
 import { createKeyedQuota, createSemaphore } from '../utils/partSemaphore.js';
 import type { KeyedQuota, Semaphore } from '../utils/partSemaphore.js';
+import { LARGE_JSON_LIMITS } from '../utils/jsonStructure.js';
 import { createSlotHolder } from './admission.js';
+import { createJsonBodyParser } from './jsonStructureGuard.js';
 
 const logger = createModuleLogger('large-body-admission');
 
@@ -19,7 +21,8 @@ const logger = createModuleLogger('large-body-admission');
  *      the router-level `authenticate` has already set and so needs nothing from
  *      the body;
  *   2. {@link holdLargeBodySlot}, this account's share and one process-wide slot;
- *   3. {@link parseLargeJsonBody}, which buffers and parses the body, followed
+ *   3. {@link parseLargeJsonBody}, which buffers the body, judges its structure
+ *      (`middleware/jsonStructureGuard.ts`) and parses it, followed
  *      IMMEDIATELY by `sanitizeRequestBody` (`middleware/sanitizeBody.ts`): the
  *      app-level sanitizer ran before this body existed and filtered only the query;
  *   4. validation, then the handler, wrapped by {@link holdingLargeBodySlot} so the
@@ -40,32 +43,15 @@ const logger = createModuleLogger('large-body-admission');
  */
 
 /**
- * The parser ceiling on both routes.
- *
- * NOT `MAX_RESTORE_DATA_LENGTH` (25 MiB) rounded up. A restore posts
- * `{ conflictStrategy, data: JSON.stringify(backupData) }`, so the backup document
- * travels as a JSON STRING value and every `"` inside it is escaped to `\"` on the
- * wire. A quote-dense backup (thousands of small items, each carrying a full
- * password history) is ~6-7% quotes, which inflates a body whose inner `data` is
- * still within the 25 MiB schema cap to well over 26 MB — a 413 from the parser
- * before Zod ever sees it, i.e. a backup the app produced but could not restore.
- * 30 MB keeps ~20% headroom over the inner cap and still sits below nginx's
- * `client_max_body_size 32m`, so a genuinely oversized payload is refused by the app
- * with a structured JSON error rather than by the proxy with an opaque one. A full
- * key rotation re-encrypts every item and folder in one request and is comparable
- * in size to a full backup, so it shares the number.
- */
-export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
-
-/**
  * Buffers and parses a large JSON body. ONE instance, mounted on both routes, so
- * the route table can find it by identity. Both paths are exempted from the global
- * 2 MB parser in `app.ts` (`CUSTOM_BODY_LIMIT_PATHS`), so the app-level sanitizer
+ * the route table can find it by identity. Both paths are exempted from the default
+ * parser in `app.ts` (`parsesItsOwnJson`), so the app-level sanitizer
  * filters only their query, which is why each route mounts `sanitizeRequestBody`
  * straight after this parser.
  */
-export const parseLargeJsonBody: RequestHandler = express.json({
-  limit: LARGE_JSON_BODY_LIMIT_BYTES,
+export const parseLargeJsonBody: RequestHandler = createJsonBodyParser({
+  limitBytes: LARGE_JSON_BODY_LIMIT_BYTES,
+  structure: LARGE_JSON_LIMITS,
 });
 
 /**

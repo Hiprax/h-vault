@@ -63,6 +63,7 @@ import type {
   ParsedImportItem,
 } from '../../src/services/import';
 import { parseBitwarden } from '../../src/services/import/parsers/bitwarden';
+import { parseCsv } from '../../src/services/import/csv';
 import { BITWARDEN_CSV_HEADER } from '../../src/services/export/formats/bitwardenCsv';
 import { CHROME_CSV_HEADER } from '../../src/services/export/formats/chromeCsv';
 import { toCsv } from '../../src/services/export/csvWriter';
@@ -489,52 +490,31 @@ describe('structurally valid but hostile documents', () => {
  *
  * The claim worth gating is a complexity claim: the tokenizer is a single linear
  * pass, so ten times the input costs about ten times the time and never a
- * hundred. A bare wall-clock budget cannot state that. It was measured in one
- * regime — this file alone, 2.5-3.5 s for the million-column row — and asserted
- * in another, because the file also runs inside `test:unit` beside ~115 other
- * client files in a parallel fork pool. A red run there would be attributable to
- * machine load, not to a quadratic tokenizer, and a flaky gate is a bug report
- * about the harness.
+ * hundred. A bare wall-clock budget cannot state that: this file also runs inside
+ * `test:unit` beside the other client files in a parallel fork pool, and a red run
+ * there would be attributable to machine load, not to a quadratic tokenizer.
  *
- * So the real assertion compares TWO sizes measured back to back in the same
- * process under the same load: a 100,000-column row and a 1,000,000-column row.
- * Linear puts the ratio near 10; quadratic puts it near 100. The threshold sits
- * between them, far from both.
+ * So the assertion compares TWO sizes measured back to back in the same process
+ * under the same load: a 100,000-column row and a 1,000,000-column row. Linear
+ * puts the ratio near 10; quadratic puts it near 100. The threshold sits between
+ * them, far from both.
  *
- * The absolute ceilings stay, but only as HANG backstops — deliberately far
- * above any load a machine could plausibly add, because their job is to catch a
- * parser that has stopped making progress at all, not to referee a stopwatch.
- * Vitest's own `testTimeout` and the fuzz gate's 300 s deadline sit behind them.
- */
-const WIDE_ROW_HANG_MS = 60_000;
-const ROW_BOMB_HANG_MS = 30_000;
-
-/**
- * The ratio that separates linear from quadratic on a 10x input step.
+ * It is made on `parseCsv` itself. The seven parsers refuse a file over the import
+ * limits (1,000 columns, 10,000 rows, 1,000,000 cells) before they build a record,
+ * so none of them reaches these sizes any more; the tokenizer still reads whatever
+ * a person picks, up to the import file's size, before the limits can be judged.
  *
- * MEASURED, per parser, by forcing this assertion red once: 188ms->3644ms,
- * 181->3419, 212->3068, 168->2613, 371->2609, 341->3123, 208->2558 — a spread of
- * 7x to 20x. Not the flat 10x a pure linear pass would give, because the
- * million-column case also allocates a million-element row and a million-key
- * record, and those constants are worse at scale; that is a memory profile, not
- * a complexity class.
- *
- * Forty-five is a little over twice the worst observed value and less than half
- * of the ~100x an accidentally quadratic pass produces on a 10x step, so it sits
- * in the empty band between the two. Both halves are measured back to back in
- * the same process, so machine load moves them together and largely cancels.
+ * The threshold is well above what a linear pass with worse constants at scale gives
+ * (7x to 20x was measured when the parsers were driven at these sizes), and less than
+ * half of the ~100x an accidentally quadratic pass produces. A pass that never ends
+ * holds the worker, which no timeout inside it can interrupt: the deadline of the
+ * `fuzz` gate then ends the run as a failure, and a bare run of the file never ends.
  */
 const MAX_GROWTH_RATIO = 45;
 
-/**
- * Rows in the repeated-row bomb.
- *
- * Fifty thousand rather than a rounder hundred thousand, and the reason is
- * runtime rather than coverage: this file also runs inside `test:unit`, and the
- * invariant being proved — that the parsers cap NOTHING, so every row survives
- * — is proved exactly as well at 50,000 as at any larger number.
- */
-const ROW_BOMB_ROWS = 50_000;
+/** The import limits, as numbers: a boundary read from the code would move with it. */
+const COLUMN_LIMIT = 1_000;
+const ROW_LIMIT = 10_000;
 
 /** A CSV of `columns` columns: one header row and one data row. */
 function wideRow(columns: number): string {
@@ -544,61 +524,61 @@ function wideRow(columns: number): string {
 }
 
 describe('size classes terminate', () => {
+  it('the tokenizer stays linear from 100,000 to 1,000,000 columns', () => {
+    // The best of three: one pause of the machine must not decide a ratio.
+    const measure = (columns: number): number => {
+      const text = wideRow(columns);
+      const elapsed = [0, 1, 2].map(() => {
+        const started = Date.now();
+        const rows = parseCsv(text);
+        const took = Date.now() - started;
+        expect(rows.map((row) => row.length)).toEqual([columns, columns]);
+        return took;
+      });
+      return Math.max(Math.min(...elapsed), 1);
+    };
+    const smallMs = measure(100_000);
+    const largeMs = measure(1_000_000);
+
+    expect(
+      largeMs / smallMs,
+      `parseCsv took ${String(smallMs)}ms on 100,000 columns and ${String(largeMs)}ms on ` +
+        `1,000,000 — a 10x input step. A single linear pass lands near 10x; a quadratic one ` +
+        `lands near 100x.`,
+    ).toBeLessThan(MAX_GROWTH_RATIO);
+  }, 180_000);
+
   it.each(FUZZ_FORMATS)(
-    '%s stays linear from 100,000 to 1,000,000 columns',
+    '%s reads the widest header an import may have, and refuses one column more',
     (format) => {
-      const small = Date.now();
-      assertParserContract(format, wideRow(100_000), 'a 100,000-column row', mappingFor(format));
-      const smallMs = Math.max(Date.now() - small, 1);
-
-      const large = Date.now();
-      assertParserContract(
-        format,
-        wideRow(1_000_000),
-        'a 1,000,000-column row',
-        mappingFor(format),
-      );
-      const largeMs = Date.now() - large;
-
+      const mapping = mappingFor(format);
       expect(
-        largeMs / smallMs,
-        `${format} took ${String(smallMs)}ms on 100,000 columns and ${String(largeMs)}ms on ` +
-          `1,000,000 — a 10x input step. A single linear pass lands near 10x; a quadratic one ` +
-          `lands near 100x.`,
-      ).toBeLessThan(MAX_GROWTH_RATIO);
-      expect(largeMs, `${format} did not finish a one-million-column row`).toBeLessThan(
-        WIDE_ROW_HANG_MS,
-      );
+        assertParserContract(format, wideRow(COLUMN_LIMIT), 'a header at the limit', mapping),
+      ).not.toBeNull();
+      expect(
+        assertParserContract(format, wideRow(COLUMN_LIMIT + 1), 'a header past it', mapping),
+      ).toBeNull();
     },
-    180_000,
   );
 
   it.each(FUZZ_FORMATS)(
-    '%s parses a repeated-row bomb within its budget, losing no row',
+    '%s loses no row of the longest file an import may have, and refuses one row more',
     (format) => {
       const headers = FORMAT_HEADERS[format].join(',');
       const cells = FORMAT_HEADERS[format].map(() => 'v').join(',');
-      const text = `${headers}\n${`${cells}\n`.repeat(ROW_BOMB_ROWS)}`;
-      const started = Date.now();
-      const items = assertParserContract(
-        format,
-        text,
-        `a ${String(ROW_BOMB_ROWS)}-row bomb`,
-        mappingFor(format),
-      );
-      expect(
-        Date.now() - started,
-        `${format} did not finish a ${String(ROW_BOMB_ROWS)}-row file`,
-      ).toBeLessThan(ROW_BOMB_HANG_MS);
+      const file = (rows: number) => `${headers}\n${`${cells}\n`.repeat(rows)}`;
+      const mapping = mappingFor(format);
 
-      // EVERY row, unconditionally. No parser caps the row count — the cap lives
-      // further down the pipeline, at MAX_ITEMS_PER_USER on the server — and all
-      // seven of these formats accept a row of `v` cells. Guarding this on
-      // `items.length > 0` would let the WORST truncation, to zero rows, pass:
-      // a "skip a row whose URL does not parse" filter added to any parser drops
-      // all 50,000 and the test would still be green.
+      // EVERY row, unconditionally: all seven formats accept a row of `v` cells.
+      // Guarding this on `items.length > 0` would let the WORST truncation, to zero
+      // rows, pass: a "skip a row whose URL does not parse" filter added to any
+      // parser drops all of them and the test would still be green.
+      const items = assertParserContract(format, file(ROW_LIMIT), 'the row limit', mapping);
       expect(items, `${format} refused a file of ordinary rows`).not.toBeNull();
-      expect(items).toHaveLength(ROW_BOMB_ROWS);
+      expect(items).toHaveLength(ROW_LIMIT);
+      expect(
+        assertParserContract(format, file(ROW_LIMIT + 1), 'one row past the limit', mapping),
+      ).toBeNull();
     },
     180_000,
   );

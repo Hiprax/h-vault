@@ -6,6 +6,7 @@ import { catchAsync, httpErrors } from '@hiprax/errors';
 import {
   DOCUMENT_FRAMING_MISMATCH_MESSAGE,
   DOCUMENT_PLAINTEXT_CHUNK_BYTES,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   MAX_CONCURRENT_DOCUMENT_UPLOADS_PER_USER,
   MAX_DOCUMENTS_PER_USER,
   documentChunkCountFor,
@@ -23,17 +24,23 @@ import type {
 } from '@hvault/shared';
 import { config } from '../config/index.js';
 import { SESSION_INVALID_MESSAGE } from '../constants/index.js';
+import { DOCUMENT_PART_RETRY_ALLOWANCE } from '../middleware/rateLimiter.js';
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
-import { Document, type IDocument } from '../models/Document.js';
+import { DOCUMENT_LIST_INDEX, Document, type IDocument } from '../models/Document.js';
 import { DocumentUpload, type IDocumentUpload } from '../models/DocumentUpload.js';
 import { DocumentUploadAbort } from '../models/DocumentUploadAbort.js';
 import { Folder } from '../models/Folder.js';
 import { User } from '../models/User.js';
 import { createAuditLog } from '../services/auditService.js';
-import { getStorage, isStorageNotFound } from '../services/storage/index.js';
+import {
+  getStorage,
+  isDefiniteStorageFailure,
+  isStorageNotFound,
+} from '../services/storage/index.js';
 import type { StoragePart, StorageRangeRead } from '../services/storage/types.js';
 import { buildObjectKey, expectedPartSize, segmentRange } from '../utils/documentObjects.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
+import { sendListPage } from '../utils/listPages.js';
 import { createStorageBreaker } from '../utils/storageBreaker.js';
 import { isDefiniteWriteFailure } from '../utils/vaultQuota.js';
 import {
@@ -103,13 +110,15 @@ const ALLOWED_INIT_FIELDS = new Set([
  *   * the wrapped DEK is not echoed back — the browser holds the DEK in memory for
  *     the life of the transfer, and the server's copy is wrapped under whatever
  *     vault key was current at init;
- *   * `parts.etag` is the engine's receipt, used only by the completion check.
+ *   * `parts.etag` is the engine's receipt, used only by the completion check;
+ *   * `parts.digest` and `attemptedBytes` are the server's own accounting of what it
+ *     has sent the engine, which decides a re-send and tells a client nothing.
  *
  * A `.lean()` read does NOT run a schema's `toJSON` transform, and every read here
  * is lean, so this projection is the control rather than a second line of defense.
  */
 const UPLOAD_PROJECTION =
-  '-__v -userId -objectKey -s3UploadId -encryptedDek -dekIv -dekTag -parts.etag';
+  '-__v -userId -objectKey -s3UploadId -encryptedDek -dekIv -dekTag -parts.etag -parts.digest -attemptedBytes';
 
 /**
  * The committed-document fields a client is allowed to see.
@@ -558,51 +567,34 @@ type CompletionOutcome =
     };
 
 /**
- * One page of documents and the pagination envelope that describes it, for the
- * two list endpoints.
- *
- * Shared because the two lists differ in exactly two things and both are
- * arguments: the predicate that decides whose rows they are, and the column they
- * sort by. Everything else — the projection, the skip/limit arithmetic, the
- * `_id` tiebreak, the `totalPages` calculation and the envelope's shape — is one
- * decision, and a second copy of it is a second place for a page size or a sort
- * order to drift.
+ * One page of documents, for the two list endpoints. They differ in the predicate that
+ * decides whose rows they are and the column they sort by; everything else (the
+ * two-step read, the `_id` tiebreak, the envelope) is `sendListPage`'s, shared with the
+ * vault's lists.
  *
  * `sortBy` is NOT re-checked against an allowlist here. Each route declares it as
  * a `z.enum([...])` and `validate(schema, 'query')` REPLACES `req.query` with the
  * parsed result, so the enum IS the allowlist and the two enums differ (`deletedAt`
- * is meaningless on an active row, `favorite` on a trashed one) — a mirrored array
+ * is meaningless on an active row, `favorite` on a trashed one): a mirrored array
  * here would have to be their union, which is wider than either route allows.
- *
- * The `_id` tiebreak is a correctness fix rather than tidiness. Pagination is
- * `skip`/`limit`, so the order has to be TOTAL: two documents sharing an
- * `updatedAt` — or, on `favorite`, the thousands sharing a boolean — may otherwise
- * come back in a different order on each request, and a row that moves across the
- * page boundary between two requests is one the client either sees twice or never
- * sees at all.
  */
 async function sendDocumentPage(
   res: Response,
   filter: Record<string, unknown>,
-  query: { page: number; limit: number; sortBy: string; sortOrder: string },
+  query: { page: number; limit: number; sortBy: string; sortOrder: 'asc' | 'desc' },
+  label: string,
 ): Promise<void> {
   const { page, limit, sortBy, sortOrder } = query;
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-
-  const [documents, total] = await Promise.all([
-    Document.find(filter)
-      .select(DOCUMENT_PROJECTION)
-      .sort({ [sortBy]: sortDirection, _id: sortDirection })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean(),
-    Document.countDocuments(filter),
-  ]);
-
-  res.status(200).json({
-    success: true,
-    data: documents,
-    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+  await sendListPage(res, {
+    model: Document,
+    filter,
+    sortBy,
+    sortOrder,
+    page,
+    limit,
+    projection: DOCUMENT_PROJECTION,
+    index: DOCUMENT_LIST_INDEX,
+    label,
   });
 }
 
@@ -1016,6 +1008,71 @@ export const abortUpload = catchAsync(async (req: Request, res: Response): Promi
 });
 
 /**
+ * Charges one part to its upload BEFORE the engine is asked to store it, or refuses.
+ *
+ * The engine keeps every copy of a part it is sent until the upload is completed or
+ * aborted, and neither `receivedBytes` (derived from a ledger with one entry per part
+ * number) nor any quota of its own sees the earlier copies. So the bytes are counted
+ * here, per ATTEMPT, up to the declared ciphertext times
+ * `DOCUMENT_PART_RETRY_ALLOWANCE` (SEC-06).
+ *
+ * ONE conditional update, so two sends arriving together cannot both take the last of
+ * the allowance. The same update withdraws the digest of the part's earlier entry:
+ * from here until this send is recorded, what the engine holds under that number is
+ * not known, and a digest left standing would acknowledge bytes this send replaced.
+ */
+async function chargePart(
+  upload: Pick<IDocumentUpload, '_id' | 'declaredPlaintextBytes' | 'declaredChunkCount'>,
+  partNumber: number,
+  partBytes: number,
+): Promise<void> {
+  const allowance =
+    documentCiphertextBytesFor(upload.declaredPlaintextBytes, upload.declaredChunkCount) *
+    DOCUMENT_PART_RETRY_ALLOWANCE;
+  const charged = await DocumentUpload.updateOne(
+    {
+      _id: upload._id,
+      // A row opened before the field existed has spent nothing as far as anyone knows.
+      $or: [
+        { attemptedBytes: { $exists: false } },
+        { attemptedBytes: { $lte: allowance - partBytes } },
+      ],
+    },
+    { $inc: { attemptedBytes: partBytes }, $unset: { 'parts.$[sent].digest': '' } },
+    { arrayFilters: [{ 'sent.partNumber': partNumber }] },
+  );
+  if (charged.matchedCount === 1) return;
+
+  // Nothing matched: the upload ended since it was read, or its allowance is spent.
+  // This request has stored nothing, so there is nothing of its own to clean up.
+  const remaining = await DocumentUpload.findOne({ _id: upload._id })
+    .select('_id')
+    .read('primary')
+    .lean();
+  if (!remaining) {
+    throw httpErrors.notFound('Upload not found');
+  }
+  throw httpErrors.conflict(DOCUMENT_TRANSFER_BUDGET_MESSAGE);
+}
+
+/**
+ * Gives a charge back after a failure `isDefiniteStorageFailure` names. Never throws: the
+ * caller is already reporting the engine's failure, and a charge that stays is only an
+ * upload that runs out of attempts sooner.
+ */
+async function refundPart(uploadId: IDocumentUpload['_id'], partBytes: number): Promise<void> {
+  try {
+    await DocumentUpload.updateOne({ _id: uploadId }, { $inc: { attemptedBytes: -partBytes } });
+  } catch (error) {
+    logger.error('Could not give back the bytes charged for a part that was not stored', {
+      uploadId: String(uploadId),
+      partBytes,
+      error: errorMessage(error),
+    });
+  }
+}
+
+/**
  * `PUT /documents/uploads/:id/parts/:partNumber` — store one sealed segment.
  *
  * One crypto segment is one uploaded part is one downloaded range, so this handler
@@ -1044,14 +1101,21 @@ export const abortUpload = catchAsync(async (req: Request, res: Response): Promi
  *
  * Neither size cap is re-checked here, and it need not be: every part, the final
  * one included, is held to the exact size the declaration frames, and a re-sent
- * part replaces its ledger entry rather than adding one, so the staged total can
- * never exceed the ciphertext of exactly `declaredPlaintextBytes`, which init
- * checked against both the per-document cap and the quota. (The final part used to
- * be allowed anything up to a full chunk, so a transfer declaring one byte could
- * stage 8 MiB; I-17.) Completion still re-checks BOTH against the bytes actually
- * received before anything is committed, because a part can reach the engine by
- * another route and a staging row opened by an earlier release was held to the
- * looser rule.
+ * part replaces its ledger entry rather than adding one, so the LEDGER can never
+ * exceed the ciphertext of exactly `declaredPlaintextBytes`, which init checked
+ * against both the per-document cap and the quota. (The final part used to be
+ * allowed anything up to a full chunk, so a transfer declaring one byte could stage
+ * 8 MiB; I-17.) The ENGINE is another matter: it keeps every copy of a re-sent part
+ * until the upload ends. An identical re-send is therefore acknowledged without
+ * calling it, and any other send is charged to the upload first and refused past a
+ * fixed multiple of the declared size (`chargePart`), so what this handler hands over
+ * for one unfinished upload stays within that multiple of what it declared. (One
+ * charge covers one call, which the storage SDK may itself send up to three times
+ * when it gets no answer or a server error.)
+ *
+ * Completion still re-checks BOTH against the bytes actually received before
+ * anything is committed, because a part can reach the engine by another route and a
+ * staging row opened by an earlier release was held to the looser rule.
  *
  * What completion's re-check guarantees, and on what it rests. The per-document cap
  * is measured on one transfer's own bytes, which nothing else can move, so it holds
@@ -1075,7 +1139,7 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
   const body: unknown = req.body;
 
   // `express.raw` only parses `application/octet-stream`; for anything else it
-  // leaves whatever the global JSON parser produced, or nothing. A part is raw
+  // leaves whatever the default JSON parser produced, or nothing. A part is raw
   // bytes, and there is no second representation of one.
   //
   // `instanceof Buffer` rather than `Buffer.isBuffer`, and the difference is not
@@ -1100,12 +1164,22 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
   const partBytes: number = body.length;
 
   // Projected, not the whole row: `parts` can hold one entry per segment, and this
-  // handler needs none of them — the ledger is rewritten server-side by the pipeline
-  // below rather than read, merged and written back.
+  // handler needs at most the one for THIS part, to recognise an identical re-send.
+  // The ledger itself is rewritten server-side by the pipeline below rather than read,
+  // merged and written back. From the primary, because a digest read here vouches for
+  // stored bytes, and a secondary may not have seen it withdrawn yet.
   const upload = await DocumentUpload.findOne({ _id: id, userId })
-    .select(
-      'objectKey s3UploadId declaredChunkCount declaredPlaintextBytes chunkPlaintextBytes expiresAt',
-    )
+    .select({
+      objectKey: 1,
+      s3UploadId: 1,
+      declaredChunkCount: 1,
+      declaredPlaintextBytes: 1,
+      chunkPlaintextBytes: 1,
+      expiresAt: 1,
+      receivedBytes: 1,
+      parts: { $elemMatch: { partNumber } },
+    })
+    .read('primary')
     .lean();
   // A foreign id and an id that never existed are the same answer, so neither
   // enumerates another account's transfers.
@@ -1193,16 +1267,29 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
     throw httpErrors.badRequest(`Part ${String(partNumber)} does not match its declared digest.`);
   }
 
-  // Stored BEFORE the ledger is written. A part in the bucket that no ledger names
-  // is reclaimed by the collector or overwritten by a retry; a ledger entry naming
-  // bytes that were never stored would be counted at completion and produce a
-  // document with a hole in it.
-  let etag: string | undefined;
+  // The engine already holds exactly these bytes: the ordinary retry, whose first
+  // answer was lost. Acknowledged as the first one was, with nothing stored and
+  // nothing charged. (`$elemMatch` leaves the field out when no entry matched.)
+  const held = (upload.parts as IDocumentUpload['parts'] | undefined)?.[0];
+  if (held?.digest === actualDigest) {
+    res.json({
+      success: true,
+      data: { partNumber, bytes: partBytes, receivedBytes: upload.receivedBytes },
+    });
+    return;
+  }
+
+  // How this part is stored, settled before anything is charged for it.
+  const { objectKey, s3UploadId } = upload;
+  let store: () => Promise<string | undefined>;
   if (upload.declaredChunkCount === 1) {
     // One segment is one whole object: `PutObject`, no multipart handle, no
     // engine receipt to record.
-    await getStorage().putObject(upload.objectKey, body);
-  } else if (upload.s3UploadId === undefined) {
+    store = async () => {
+      await getStorage().putObject(objectKey, body);
+      return undefined;
+    };
+  } else if (s3UploadId === undefined) {
     // A row claiming several segments while naming no engine-side upload cannot be
     // produced by `initUpload`, which opens one before it writes the row and aborts
     // it if the write fails. Reaching this means the row was corrupted or written
@@ -1215,12 +1302,24 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
     });
     throw httpErrors.internalServerError('This transfer is no longer in a usable state');
   } else {
-    ({ etag } = await getStorage().uploadPart(
-      upload.objectKey,
-      upload.s3UploadId,
-      partNumber,
-      body,
-    ));
+    store = async () => {
+      const stored = await getStorage().uploadPart(objectKey, s3UploadId, partNumber, body);
+      return stored.etag;
+    };
+  }
+
+  await chargePart(upload, partNumber, partBytes);
+
+  // Stored BEFORE the ledger is written. A part in the bucket that no ledger names
+  // is reclaimed by the collector or overwritten by a retry; a ledger entry naming
+  // bytes that were never stored would be counted at completion and produce a
+  // document with a hole in it.
+  let etag: string | undefined;
+  try {
+    etag = await store();
+  } catch (error) {
+    if (isDefiniteStorageFailure(error)) await refundPart(upload._id, partBytes);
+    throw error;
   }
 
   // One atomic update that REPLACES any existing entry for this part number and
@@ -1247,6 +1346,7 @@ export const uploadPart = catchAsync(async (req: Request, res: Response): Promis
     partNumber,
     bytes: partBytes,
     ...(etag === undefined ? {} : { etag }),
+    digest: actualDigest,
   };
   const updated = await DocumentUpload.findOneAndUpdate(
     { _id: id, userId },
@@ -1999,9 +2099,9 @@ async function completeUnderLock(
     // The account may have been erased while this completion waited on the engine:
     // the guard above is a read, the erasure takes no lock, and it sweeps only the
     // objects that were finished when it listed them. A row and an object written
-    // after it would belong to nobody and nothing would ever remove them (the
-    // clean-up of interrupted erasures needs an account row, and the orphan sweep
-    // spares every object a documents row names). Checked AFTER the insert, so the
+    // after it would belong to nobody until the hourly maintenance deletes the row
+    // (`sweepErasedAccounts`) and the orphan sweep, which spares every object a
+    // documents row names, then the object. Checked AFTER the insert, so the
     // erasure, whose first write is the account's `deletionPending`, either began
     // before this read (and the row and object are taken back here) or begins after
     // it (and finds both).
@@ -2058,10 +2158,10 @@ async function discardUnnamedObject(
 // `{ userId }` rather than by `_id` alone, so a foreign id and an id that never
 // existed produce the same 404 and neither enumerates another account.
 //
-// None of them is rate-limited beyond `generalAuthLimiter`, except the segment
-// stream, which carries `documentReadLimiter`: one download is one request per
-// segment, so it is the only read whose volume scales with the operator's own
-// size cap.
+// The JSON reads carry `generalAuthLimiter`, and the segment stream
+// `documentReadLimiter`: one download is one request per segment, so it is the only
+// read whose volume scales with the operator's own size cap. The two lists also hold
+// one of the list-read slots while a page is sent (`middleware/listReadAdmission.ts`).
 
 /**
  * `GET /documents` — the caller's active documents, paginated.
@@ -2080,10 +2180,10 @@ export const listDocuments = catchAsync(async (req: Request, res: Response): Pro
   // `vaultController.listItems` uses, so the two lists cannot come to mean
   // different things by "active".
   const filter: Record<string, unknown> = { userId, deletedAt: null };
-  if (folderId !== undefined) filter.folderId = folderId;
-  if (favorite !== undefined) filter.favorite = favorite;
+  if (folderId !== undefined) filter.folderId = { $eq: folderId };
+  if (favorite !== undefined) filter.favorite = { $eq: favorite };
 
-  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder });
+  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder }, 'Document list page');
 });
 
 /**
@@ -2102,9 +2202,13 @@ export const listDocumentTrash = catchAsync(async (req: Request, res: Response):
   const userId = getUserId(req);
   const { page, limit, sortBy, sortOrder } = req.query as unknown as ListDocumentTrashInput;
 
-  const filter = { userId, deletedAt: { $exists: true, $ne: null } };
-
-  await sendDocumentPage(res, filter, { page, limit, sortBy, sortOrder });
+  // Without `$exists`, which would have the database read every row to answer it.
+  await sendDocumentPage(
+    res,
+    { userId, deletedAt: { $ne: null } },
+    { page, limit, sortBy, sortOrder },
+    'Document trash page',
+  );
 });
 
 /**

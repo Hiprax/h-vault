@@ -43,6 +43,7 @@ import {
   deleteFolderApi,
   listTrashApi,
 } from '../services/api/vaultApi.js';
+import { requestListPage } from '../lib/listPage.js';
 import {
   vaultItemDataSchemas,
   vaultItemResponseSchema,
@@ -113,6 +114,17 @@ export interface ItemMetaUpdate {
 interface VaultState {
   items: DecryptedVaultItem[];
   trashItems: DecryptedVaultItem[];
+  /**
+   * How many rows the server's trash holds, or `null` before it was ever read: what
+   * emptying it deletes. {@link trashItems} can be shorter (a walk in progress, a
+   * row that cannot be decrypted).
+   */
+  trashTotal: number | null;
+  /**
+   * True while {@link trashTotal} may be too low: rows went into the trash and nobody
+   * said how many. The next count taken while nothing changes ends it.
+   */
+  trashTotalStale: boolean;
   folders: DecryptedFolder[];
   /** True when either items or trash are loading */
   loading: boolean;
@@ -291,6 +303,40 @@ export function getHealthGeneration(): number {
 
 const inFlightDeletedItemIds = new Set<string>();
 const inFlightDeletedTrashIds = new Set<string>();
+
+/** Requests that change the trash: how many are on their way, and how many have ended. */
+let trashRequests = 0;
+let trashChanges = 0;
+
+/**
+ * Runs a request that moves rows into or out of the trash. A page of the trash counted
+ * meanwhile may or may not include them, so `fetchTrashItems` does not believe it.
+ */
+async function changingTrash<T>(request: () => Promise<T>): Promise<T> {
+  trashRequests += 1;
+  try {
+    return await request();
+  } finally {
+    trashRequests -= 1;
+    trashChanges += 1;
+  }
+}
+
+/** Deletes one trashed item for good: for the store's own action and for a selection. */
+export async function purgeTrashed(id: string): Promise<void> {
+  await changingTrash(() => permanentDeleteApi(id));
+  inFlightDeletedTrashIds.add(id);
+  useVaultStore.setState((state) => ({
+    trashItems: state.trashItems.filter((item) => item.id !== id),
+    trashTotal: shiftedTotal(state.trashTotal, -1),
+  }));
+}
+
+/** {@link changingTrash}, for a request that puts an unknown number of rows into it. */
+export function trashingMany<T>(request: () => Promise<T>): Promise<T> {
+  useVaultStore.setState({ trashTotalStale: true });
+  return changingTrash(request);
+}
 
 /**
  * Edits made while an item walk is in flight: a write applied to the list in memory
@@ -952,6 +998,10 @@ export async function decryptExportResponse(
   return { items, folders };
 }
 
+/** The trash total after `by` rows entered or left it; unknown stays unknown. */
+const shiftedTotal = (total: number | null, by: 1 | -1): number | null =>
+  total === null ? null : total + by;
+
 // ---------------------------------------------------------------------------
 // Store
 //
@@ -965,25 +1015,39 @@ export async function decryptExportResponse(
 // data unreachable for GC, but cannot guarantee immediate physical zeroing.
 // ---------------------------------------------------------------------------
 
+/**
+ * The state of a store that holds nothing: what it starts with, and what
+ * {@link VaultState.clearStore} goes back to. One definition, so a field added
+ * here cannot be left holding an earlier session's data. Built anew each time,
+ * so the two never share an array.
+ */
+const emptyVaultState = () =>
+  ({
+    items: [],
+    trashItems: [],
+    trashTotal: null,
+    trashTotalStale: false,
+    folders: [],
+    loading: false,
+    itemsLoading: false,
+    trashLoading: false,
+    itemsLoaded: 0,
+    itemsTotal: null,
+    decryptionFailures: 0,
+    lastDecryptionError: null,
+    filteredItemCount: null,
+    searchQuery: '',
+    selectedFolder: null,
+    selectedType: null,
+    showFavorites: false,
+    showTrash: false,
+    // Default sort matches the server default (updatedAt desc) for consistency
+    sortBy: 'dateModified',
+    sortOrder: 'desc',
+  }) satisfies Partial<VaultState>;
+
 export const useVaultStore = create<VaultState>()((set, get) => ({
-  items: [],
-  trashItems: [],
-  folders: [],
-  loading: false,
-  itemsLoading: false,
-  trashLoading: false,
-  itemsLoaded: 0,
-  itemsTotal: null,
-  decryptionFailures: 0,
-  lastDecryptionError: null,
-  searchQuery: '',
-  selectedFolder: null,
-  selectedType: null,
-  showFavorites: false,
-  showTrash: false,
-  // Default sort matches the server default (updatedAt desc) for consistency
-  sortBy: 'dateModified',
-  sortOrder: 'desc',
+  ...emptyVaultState(),
 
   // -----------------------------------------------------------------------
   // Fetch & decrypt all items (paginated — fetches all pages automatically)
@@ -1043,7 +1107,11 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
           // append to state so the UI can render rows progressively while
           // later pages are still being fetched.
           do {
-            const response = await listItemsApi({ page: currentPage, limit: PAGE_SIZE });
+            const response = await requestListPage(
+              () => listItemsApi({ page: currentPage, limit: PAGE_SIZE }),
+              () => myGeneration === fetchItemsGeneration,
+            );
+            if (response === null) return;
             const result = response.data;
             if (!result.success) throw new Error('Failed to fetch vault items');
             // Drop page results from a superseded fetch so they cannot
@@ -1207,7 +1275,8 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
         const shownTrash = get().trashItems;
         const keptTrash = shownTrash.length > 0 ? shownTrash : null;
         // Reset trashItems immediately so the progressive append below doesn't
-        // blend with leftovers from a prior fetch.
+        // blend with leftovers from a prior fetch. `trashTotal` stays: the server
+        // still holds what it held, also when this walk fails.
         set({ trashLoading: true, loading: true, trashItems: [] });
 
         const PAGE_SIZE = 200;
@@ -1221,7 +1290,12 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
 
         try {
           do {
-            const response = await listTrashApi({ page: currentPage, limit: PAGE_SIZE });
+            const changesBefore = trashChanges;
+            const response = await requestListPage(
+              () => listTrashApi({ page: currentPage, limit: PAGE_SIZE }),
+              () => myGeneration === fetchTrashGeneration,
+            );
+            if (response === null) return;
             const trashResult = response.data;
             if (!trashResult.success) throw new Error('Failed to fetch trash items');
             if (myGeneration !== fetchTrashGeneration) return;
@@ -1245,8 +1319,13 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
               // trash while this page was streaming.
               .filter((item) => !inFlightDeletedTrashIds.has(item.id));
 
+            // Unless the trash was changing meanwhile: the page may have been counted
+            // before that, and the running total, once there is one, was not.
+            const settled = trashRequests === 0 && trashChanges === changesBefore;
             set((state) => ({
               trashItems: [...state.trashItems, ...decryptedPage],
+              trashTotal: settled ? trashResult.pagination.total : state.trashTotal,
+              trashTotalStale: !settled && (state.trashTotalStale || state.trashTotal === null),
             }));
 
             currentPage++;
@@ -1294,11 +1373,16 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
 
     // Chained, not in doFetch's `finally` — see fetchItems for why the ordering
     // matters when getVaultKey() throws synchronously (vault locked).
-    fetchTrashInFlight = doFetch().finally(() => {
-      if (myGeneration === fetchTrashGeneration) {
-        fetchTrashInFlight = null;
-      }
-    });
+    fetchTrashInFlight = doFetch()
+      // Once more when it ended without a count: it began before the last change.
+      .then(() =>
+        myGeneration === fetchTrashGeneration && get().trashTotalStale ? doFetch() : undefined,
+      )
+      .finally(() => {
+        if (myGeneration === fetchTrashGeneration) {
+          fetchTrashInFlight = null;
+        }
+      });
     return fetchTrashInFlight;
   },
 
@@ -1701,7 +1785,13 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // Capture the item before removing it from items so we can add it to trash
     const deletedItem = get().items.find((item) => item.id === id);
 
-    await deleteItemApi(id);
+    try {
+      await changingTrash(() => deleteItemApi(id));
+    } catch (error) {
+      // The answer may be what was lost, not the request.
+      set({ trashTotalStale: true });
+      throw error;
+    }
 
     // Record the id so any fetchItems pages still streaming for the active
     // generation filter this item out before appending. Without this an
@@ -1711,6 +1801,7 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
 
     set((state) => {
       const newItems = state.items.filter((item) => item.id !== id);
+      const trashTotal = shiftedTotal(state.trashTotal, 1);
 
       // Add the deleted item to trashItems only if trash has been fetched
       // (non-empty trashItems). If trash was never loaded, skip to avoid
@@ -1720,23 +1811,17 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
           ...deletedItem,
           deletedAt: new Date().toISOString(),
         };
-        return { items: newItems, trashItems: [...state.trashItems, trashedItem] };
+        return { items: newItems, trashItems: [...state.trashItems, trashedItem], trashTotal };
       }
 
-      return { items: newItems };
+      return { items: newItems, trashTotal };
     });
   },
 
   // -----------------------------------------------------------------------
   // Permanently delete an item from trash
   // -----------------------------------------------------------------------
-  permanentDeleteItem: async (id: string): Promise<void> => {
-    await permanentDeleteApi(id);
-    inFlightDeletedTrashIds.add(id);
-    set((state) => ({
-      trashItems: state.trashItems.filter((item) => item.id !== id),
-    }));
-  },
+  permanentDeleteItem: purgeTrashed,
 
   // -----------------------------------------------------------------------
   // Empty all trash
@@ -1745,9 +1830,9 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // Snapshot trash ids before the API call so any in-flight fetchTrashItems
     // page filters them out before appending.
     const trashedIds = get().trashItems.map((item) => item.id);
-    await emptyTrashApi();
+    await changingTrash(() => emptyTrashApi());
     for (const id of trashedIds) inFlightDeletedTrashIds.add(id);
-    set({ trashItems: [] });
+    set({ trashItems: [], trashTotal: 0 });
   },
 
   // -----------------------------------------------------------------------
@@ -1756,13 +1841,15 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
   restoreItem: async (id: string): Promise<void> => {
     const vaultKey = getVaultKey();
     const myGeneration = mutationGeneration;
-    const response = await restoreItemApi(id);
+    const response = await changingTrash(() => restoreItemApi(id));
     const restoreResult = response.data;
     if (restoreResult.success) {
       // The id is no longer trash on the server, so any in-flight trash page
       // must not reintroduce it. It IS now an active item, so we don't add it
       // to the items in-flight set.
       inFlightDeletedTrashIds.add(id);
+      // Before anything is awaited: a page read from here on no longer counts it.
+      set((state) => ({ trashTotal: shiftedTotal(state.trashTotal, -1) }));
       const rawItem = restoreResult.data;
       const decrypted = await decryptItem(rawItem, vaultKey);
       // Skip the local plaintext write if a lock/logout superseded us (see
@@ -1780,7 +1867,6 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
   // -----------------------------------------------------------------------
   // Client-side filtering
   // -----------------------------------------------------------------------
-  filteredItemCount: null,
   setFilteredItemCount: (count: number | null): void => {
     set({ filteredItemCount: count });
   },
@@ -1912,7 +1998,8 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // folder's members to ITS OWN PARENT rather than to the root, so reconciling
     // the local rows needs to know what that parent was.
     const deleted = get().folders.find((f) => f.id === id);
-    await deleteFolderApi(id, action);
+    const request = () => deleteFolderApi(id, action);
+    await (action === 'delete' ? trashingMany(request) : request());
     // For `withWalkChanges`: rows of this folder the walk in flight has not
     // reloaded yet must leave the list (delete) or the folder (move) as well.
     if (fetchItemsInFlight !== null) {
@@ -2008,25 +2095,6 @@ export const useVaultStore = create<VaultState>()((set, get) => ({
     // no secret, but a fresh session must not reuse the previous vault's scores.
     clearScoreCache();
 
-    set({
-      items: [],
-      trashItems: [],
-      folders: [],
-      loading: false,
-      itemsLoading: false,
-      trashLoading: false,
-      itemsLoaded: 0,
-      itemsTotal: null,
-      decryptionFailures: 0,
-      lastDecryptionError: null,
-      filteredItemCount: null,
-      searchQuery: '',
-      selectedFolder: null,
-      selectedType: null,
-      showFavorites: false,
-      showTrash: false,
-      sortBy: 'dateModified' as SortBy,
-      sortOrder: 'desc' as SortOrder,
-    });
+    set(emptyVaultState());
   },
 }));

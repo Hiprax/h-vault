@@ -3,6 +3,7 @@ import {
   MAX_IN_FLIGHT_HEAVY_RESPONSES_PER_USER,
   MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
 } from '@hvault/shared';
+import { transferDeadlineMs } from './jsonStream.js';
 import { createKeyedQuota, createSemaphore } from './partSemaphore.js';
 import type { KeyedQuota, Semaphore } from './partSemaphore.js';
 
@@ -71,7 +72,5 @@ export const SEND_DEADLINE_POLICY = {
  * how long ANY reader can hold one.
  */
 export function sendDeadlineMs(bytes: number): number {
-  return (
-    Math.ceil((bytes / SEND_DEADLINE_POLICY.bytesPerSecond) * 1000) + SEND_DEADLINE_POLICY.slackMs
-  );
+  return transferDeadlineMs(SEND_DEADLINE_POLICY, bytes);
 }

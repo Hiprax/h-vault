@@ -202,10 +202,10 @@ async function markEmailVerified(email: string): Promise<void> {
  * The same write, made INSIDE a database container that publishes no port.
  *
  * `scripts/ci/deploy-drill.mjs` runs the sandbox specs against the Compose
- * stack's single published port, and that stack's database is deliberately
- * unreachable from the host — the drill asserts as much, so publishing it for a
- * test would be the drill disproving its own claim. The write therefore goes
- * through `docker exec … mongosh`, the way the drill verifies its own account,
+ * stack's single published port, and that stack's database deliberately
+ * publishes none — the drill asserts as much, so publishing it for a test would
+ * be the drill disproving its own claim. The write therefore goes through
+ * `docker exec … mongosh`, the way the drill verifies its own account,
  * selected by the drill setting `E2E_DB_CONTAINER` and the root credential beside
  * it. Every other run leaves that unset and takes the direct client above.
  *
@@ -761,6 +761,15 @@ export async function readSampleExport(page: Page): Promise<void> {
   await page.locator('#totp-paste').fill(SAMPLE_AUTHENTICATOR_EXPORT_URI);
   await page.getByRole('button', { name: /read link/i }).click();
   await expect(page.getByText(/Nothing here is saved yet/i)).toBeVisible();
+}
+
+/** Rotates the vault key from the open Settings page, and waits for its own success toast. */
+export async function rotateVaultKeyViaUI(page: Page, password: string): Promise<void> {
+  await page.getByRole('button', { name: 'Rotate Key' }).click();
+  await expect(page.getByRole('dialog', { name: 'Rotate Vault Key' })).toBeVisible();
+  await page.locator('#rotation-password').fill(password);
+  await page.getByRole('button', { name: 'Confirm Rotation' }).click();
+  await expect(page.getByText('Vault key rotated successfully')).toBeVisible({ timeout: 180_000 });
 }
 
 /**

@@ -27,6 +27,7 @@ const ENTRY: ScannedEntry = {
   account: 'alice@example.com',
   algorithm: 'SHA1',
   digits: 6,
+  period: 30,
   counter: null,
   generatable: true,
   labelTruncated: false,

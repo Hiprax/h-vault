@@ -23,17 +23,24 @@
  * Ignored files are never read, so an untracked `.env` holding real credentials
  * is not a finding — it is the intended way to hold them.
  *
- * A line ending in `secret-scan:allow` is skipped, for the rare true negative.
+ * Text is read whatever its size. A binary file is not, and every one is named, in
+ * the output and in the report, so that "no secrets" never covers a file nobody
+ * looked at. The paths in `EXCLUDED` below are not read either, in any of the modes.
+ * What a matching line holds is never printed or stored, only where it is: this
+ * output ends up in logs, scrollback and pasted issues.
+ *
+ * A line holding `secret-scan:allow` is skipped, for the rare true negative.
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
 import { captureExe, repoRoot } from './lib/proc.mjs';
 import { writeJsonReport } from './lib/reports.mjs';
 import { evaluateDenominator } from './lib/scan-denominator.mjs';
 import { color, symbol } from './lib/ui.mjs';
 
-const MAX_FILE_BYTES = 1024 * 1024;
+/** What one git call may hand over. Past it the child is killed, which is a failure here. */
+const MAX_GIT_OUTPUT_BYTES = 1024 * 1024 * 1024;
 const ALLOW_MARKER = 'secret-scan:allow';
 
 /**
@@ -95,6 +102,10 @@ const EXCLUDED = [
   /(^|\/)\.husky\//,
 ];
 
+/** `file` for a line of output: a name may hold a line break, or steer a terminal. */
+const shown = (file) =>
+  file.replace(/\p{Cc}/gu, (char) => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
+
 const isExcluded = (file) => EXCLUDED.some((pattern) => pattern.test(file));
 
 /** A file with a NUL byte in its head is binary; regexing it is meaningless. */
@@ -124,23 +135,20 @@ function filesToScan() {
   // same enumeration backs the integrity scanner, for the same reason. Ignored
   // files stay out, so an untracked `.env` holding real credentials is still not
   // a finding — that is the intended way to hold them.
+  //
+  // `-z`: without it git QUOTES a name that is not ASCII, and a file by the quoted
+  // name does not exist. `--no-renames` and `d`: every staged file that is not a
+  // deletion, however git would describe the change.
   const args = staged
-    ? ['diff', '--cached', '--name-only', '--diff-filter=ACM']
-    : ['ls-files', '--cached', '--others', '--exclude-standard'];
+    ? ['diff', '--cached', '--name-only', '--no-renames', '--diff-filter=d', '-z']
+    : ['ls-files', '--cached', '--others', '--exclude-standard', '-z'];
 
   const result = captureExe('git', args);
   if (!result.ok) {
     console.error(`${symbol.fail} secret-scan: git ${args.join(' ')} failed`);
     process.exit(1);
   }
-  const enumerated = [
-    ...new Set(
-      result.stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean),
-    ),
-  ];
+  const enumerated = [...new Set(result.stdout.split('\0').filter(Boolean))];
   // BOTH halves escape, because the denominator needs both. A scan that read
   // nothing because it was handed nothing is a different fact from a scan that
   // read nothing because everything it was handed was excluded, and only one of
@@ -149,6 +157,13 @@ function filesToScan() {
     files: enumerated.filter((file) => !isExcluded(file)),
     excluded: enumerated.filter((file) => isExcluded(file)),
   };
+}
+
+/** Ends the run. "No secrets" may not be said over a history that was not read. */
+function historyNotScanned(reason) {
+  nameSkippedBinaries();
+  console.error(`${symbol.fail} secret-scan: history was NOT scanned: ${reason}`);
+  process.exit(1);
 }
 
 /**
@@ -165,64 +180,66 @@ function filesToScan() {
  * corrupt binary blobs before `isBinary` ever got to reject them.
  */
 function historyBlobs() {
-  const listed = spawnSync('git', ['rev-list', '--objects', '--all'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    maxBuffer: 512 * 1024 * 1024,
-  });
-  // A GIT FAILURE IS A FAILURE, NOT AN EMPTY HISTORY. Returning `[]` here would
+  // A GIT FAILURE IS A FAILURE, NOT AN EMPTY HISTORY. Going on with nothing would
   // print "no secrets found" over a scan that never happened — a killed child
   // (maxBuffer), a corrupt pack, a broken git. The genuinely-empty case needs no
-  // special handling: `git rev-list --objects --all` exits 0 with empty output
-  // in a repository with no commits (verified), and the `wanted.size === 0`
-  // return below covers it.
-  if (listed.status !== 0) {
-    console.error(
-      `${symbol.fail} secret-scan: git rev-list failed (status ${String(listed.status)}) — ` +
-        `history was NOT scanned: ${String(listed.stderr ?? listed.error?.message ?? '').slice(0, 300)}`,
+  // special handling: git exits 0 with empty output in a repository with no commits
+  // (verified), and the `wanted.size === 0` return below covers it.
+  const read = (args, input) => {
+    const result = spawnSync('git', args, {
+      cwd: repoRoot,
+      input,
+      maxBuffer: MAX_GIT_OUTPUT_BYTES,
+    });
+    if (result.status === 0) return result.stdout;
+    return historyNotScanned(
+      `git ${args[0]} failed (status ${String(result.status)}): ` +
+        String(result.error?.message ?? result.stderr).slice(0, 300),
     );
-    process.exit(1);
-  }
+  };
 
-  /** oid -> the first non-excluded path it was ever stored at. */
+  /** oid -> a non-excluded path it was stored at. */
   const wanted = new Map();
-  for (const line of listed.stdout.split('\n')) {
+  const want = (oid, file) => {
+    if (!isExcluded(file) && !wanted.has(oid)) wanted.set(oid, file);
+  };
+  for (const line of read(['rev-list', '--objects', '--all']).toString('utf8').split('\n')) {
     const separator = line.indexOf(' ');
-    if (separator < 0) continue; // a commit or tag object: no path, no content to scan
-    const oid = line.slice(0, separator);
-    const file = line.slice(separator + 1).trim();
-    if (!file || isExcluded(file) || wanted.has(oid)) continue;
-    wanted.set(oid, file);
+    if (separator < 0) continue; // a commit: no path, no content to scan
+    // Without a path: the root tree of a commit, or what a tag points to directly.
+    want(line.slice(0, separator), line.slice(separator + 1).trim() || '(no path)');
+  }
+  // That names every object once, by ONE of its paths. If it is an excluded one, the
+  // blob may still have had another, so every path of every change is asked as well.
+  // The options that a git configuration could change are all spelled out.
+  const changes = ['log', '--all', '--root', '--raw', '--no-renames', '--no-abbrev'];
+  changes.push('--diff-merges=separate', '--no-show-signature', '--format=', '-z');
+  const fields = read(changes).toString('utf8').split('\0');
+  // In pairs, `:<mode> <mode> <oid> <oid> <status>` and the path, which may look like
+  // the former. One empty field is left after the last pair.
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const record = /^\s*:\d+ (\d+) [0-9a-f]+ ([0-9a-f]+) ([A-Z])$/.exec(fields[index]);
+    if (!record) historyNotScanned('git log answered with something that is not a change');
+    const [, mode, oid, status] = record;
+    // Nothing is left of a deletion, and a submodule's object is in another repository.
+    if (status !== 'D' && mode !== '160000') want(oid, fields[index + 1]);
   }
   if (wanted.size === 0) return [];
 
-  const batch = spawnSync('git', ['cat-file', '--batch'], {
-    cwd: repoRoot,
-    input: `${[...wanted.keys()].join('\n')}\n`,
-    maxBuffer: 1024 * 1024 * 1024,
-  });
-  // Same rule as above, and this is the likelier of the two to trip: exceeding
-  // `maxBuffer` kills the child with `status === null`, which is not 0 and is
-  // certainly not "the history is clean".
-  if (batch.status !== 0 || !batch.stdout) {
-    console.error(
-      `${symbol.fail} secret-scan: git cat-file --batch failed (status ${String(batch.status)}) over ` +
-        `${String(wanted.size)} object(s) — history was NOT scanned: ` +
-        `${String(batch.stderr ?? batch.error?.message ?? '').slice(0, 300)}`,
-    );
-    process.exit(1);
-  }
-
+  const buffer = read(['cat-file', '--batch'], `${[...wanted.keys()].join('\n')}\n`);
   const out = [];
-  const buffer = batch.stdout;
   let position = 0;
   while (position < buffer.length) {
     const newline = buffer.indexOf(0x0a, position);
     if (newline < 0) break;
     const [oid, type, size] = buffer.subarray(position, newline).toString('utf8').split(' ');
+    // `<oid> missing`: listed, and git cannot give it, which a corrupt object is too.
+    if (size === undefined) {
+      historyNotScanned(`git has no readable object ${oid} (${shown(wanted.get(oid))})`);
+    }
     if (type !== 'blob') {
-      // `<oid> missing` has no payload; a tree does, and is not scannable text.
-      position = size === undefined ? newline + 1 : newline + 1 + Number(size) + 1;
+      // A tree: not scannable text.
+      position = newline + 1 + Number(size) + 1;
       continue;
     }
     const start = newline + 1;
@@ -234,55 +251,86 @@ function historyBlobs() {
 }
 
 /**
- * Reads what will actually be scanned.
+ * Reads what will actually be scanned: the bytes, or `null` for a file that is no
+ * longer there. THROWS when it is there and cannot be read.
  *
- * In --staged mode this is the STAGED blob (`git show :path`), not the file on
- * disk. With partial staging (`git add -p`) the two differ, and reading the
- * working tree would both miss a secret that was staged then edited out, and
- * falsely flag one that exists only in the unstaged remainder — the hook must
- * judge exactly the bytes the commit will contain.
+ * In --staged mode this is the STAGED blob, not the file on disk. With partial
+ * staging (`git add -p`) the two differ, and reading the working tree would both
+ * miss a secret that was staged then edited out, and falsely flag one that exists
+ * only in the unstaged remainder — the hook must judge exactly the bytes the commit
+ * will contain. `cat-file` rather than `show`, which may convert what it prints, and
+ * `:0:`, so that no file name can be taken for git's own syntax.
  */
 function readContent(file) {
   if (staged) {
-    const result = captureExe('git', ['show', `:${file}`]);
-    return result.ok ? Buffer.from(result.stdout, 'utf8') : null;
+    const result = spawnSync('git', ['cat-file', 'blob', `:0:${file}`], {
+      cwd: repoRoot,
+      maxBuffer: MAX_GIT_OUTPUT_BYTES,
+    });
+    if (result.status !== 0) {
+      throw new Error(String(result.error?.message ?? result.stderr).trim());
+    }
+    return result.stdout;
   }
+  const onDisk = path.join(repoRoot, file);
   try {
-    // Read first, measure after — a stat-then-read pair is a time-of-check /
-    // time-of-use race, and the file can also simply vanish between the two
-    // (a rebase, a rebuild). Neither is a finding; both are just "skip it".
-    return readFileSync(path.join(repoRoot, file));
-  } catch {
-    return null;
+    // A link is what git stores for it, the path it points to. Following it would read
+    // a file that is ignored, or fail on a directory.
+    if (lstatSync(onDisk).isSymbolicLink()) return Buffer.from(readlinkSync(onDisk));
+    return readFileSync(onDisk);
+  } catch (error) {
+    // Deleted but still in the index, or gone since git listed it (a rebase, a
+    // rebuild): there is nothing to scan. A name that is not UTF-8 did not survive
+    // the decoding, so that no file has it says nothing.
+    const isGone = error.code === 'ENOENT' || error.code === 'ENOTDIR';
+    if (isGone && !file.includes('\uFFFD')) return null;
+    throw error;
   }
 }
 
 const findings = [];
 
-/** Scans one blob's text, appending any finding with the origin the caller names. */
+/**
+ * Whether `line` holds anything `rule` is about. EVERY match is judged, not the first:
+ * a bundle is one line, and a placeholder at its start says nothing about the rest.
+ */
+function matches(rule, line) {
+  if (!rule.re.test(line)) return false;
+  if (!rule.isSpurious) return true;
+  const every = line.matchAll(new RegExp(rule.re, `${rule.re.flags}g`));
+  return every.some((match) => !rule.isSpurious(match[1] ?? ''));
+}
+
+/** Every binary that was met and therefore not scanned, by the same origin. */
+const binaries = [];
+/** Files that are there and could not be read. */
+const unreadable = [];
+
+/**
+ * Scans one blob's text, appending any finding with the origin the caller names.
+ * Answers whether it was scanned: a binary is recorded instead.
+ */
 function scanBuffer(buffer, origin) {
-  if (buffer.length > MAX_FILE_BYTES || isBinary(buffer)) return;
+  if (isBinary(buffer)) {
+    binaries.push(origin);
+    return false;
+  }
 
-  const lines = buffer.toString('utf8').split(/\r?\n/);
-  lines.forEach((line, index) => {
-    if (line.includes(ALLOW_MARKER)) return;
+  let line = 0;
+  for (let start = 0; start < buffer.length;) {
+    const lineBreak = buffer.indexOf(0x0a, start);
+    const end = lineBreak < 0 ? buffer.length : lineBreak;
+    const text = buffer.toString('utf8', start, end);
+    start = end + 1;
+    line += 1;
+    if (text.includes(ALLOW_MARKER)) continue;
 
-    for (const rule of RULES) {
-      const match = rule.re.exec(line);
-      if (!match) continue;
-      if (rule.isSpurious?.(match[1] ?? '')) continue;
-
-      findings.push({
-        ...origin,
-        line: index + 1,
-        rule: rule.id,
-        // Never echo the secret back: the scanner's own output would become the
-        // next place it leaks (a CI log, a scrollback buffer, a pasted issue).
-        excerpt: line.trim().slice(0, 60).replace(/\s+/g, ' '),
-      });
-      return;
-    }
-  });
+    // Where it is, and nothing of what the line holds: the scanner's own output would
+    // become the next place the secret leaks (a log, a pasted issue).
+    const rule = RULES.find((candidate) => matches(candidate, text));
+    if (rule) findings.push({ ...origin, line, rule: rule.id });
+  }
+  return true;
 }
 
 /**
@@ -291,9 +339,10 @@ function scanBuffer(buffer, origin) {
  * A finding count is meaningless without it: one over-broad `EXCLUDED` pattern,
  * or a `git ls-files` that returns nothing, and the gate is green having read no
  * bytes at all. Zero scanned files is therefore a failure — but "zero scanned"
- * has three causes and only two of them are that failure, so the verdict is
- * `lib/scan-denominator.mjs`'s to give rather than a bare `=== 0`. All three
- * counts go into the report so a later run can be compared with this one.
+ * has several causes and not all of them are that failure, so the verdict is
+ * `lib/scan-denominator.mjs`'s to give rather than a bare `=== 0`. The counts go
+ * into the report so a later run can be compared with this one. A file is counted
+ * once its text was scanned, never because it was opened.
  */
 let filesScanned = 0;
 let bytesScanned = 0;
@@ -301,21 +350,47 @@ let bytesScanned = 0;
 const enumeration = filesToScan();
 
 for (const file of enumeration.files) {
-  const buffer = readContent(file);
-  if (!buffer) continue;
-  filesScanned++;
-  bytesScanned += buffer.length;
-  scanBuffer(buffer, { file, where: 'working-tree' });
+  try {
+    const buffer = readContent(file);
+    if (buffer === null || !scanBuffer(buffer, { file, where: 'working-tree' })) continue;
+    filesScanned++;
+    bytesScanned += buffer.length;
+  } catch (error) {
+    unreadable.push(`${file}: ${error.message}`);
+  }
+}
+
+if (unreadable.length > 0) {
+  nameSkippedBinaries();
+  console.error(
+    `${symbol.fail} secret-scan: ${String(unreadable.length)} file(s) could not be read, so ` +
+      `nobody knows what they hold:`,
+  );
+  for (const reason of unreadable) console.error(`    ${shown(reason)}`);
+  process.exit(1);
 }
 
 const denominator = evaluateDenominator({
   staged,
   enumerated: enumeration.files.length + enumeration.excluded.length,
-  excluded: enumeration.excluded,
+  excluded: enumeration.excluded.map(shown),
+  binary: binaries.map((binary) => binary.file),
   scanned: filesScanned,
 });
 
+/** Says which files the verdict does not cover, whatever the verdict is. */
+function nameSkippedBinaries() {
+  if (binaries.length === 0) return;
+  console.log(`${symbol.skip} secret-scan: ${String(binaries.length)} binary file(s) not scanned:`);
+  for (const { file, object } of binaries) {
+    console.log(
+      `    ${shown(file)}${object === undefined ? '' : color.gray(` (history ${object})`)}`,
+    );
+  }
+}
+
 if (!denominator.ok) {
+  nameSkippedBinaries();
   console.error(`${symbol.fail} secret-scan: ${denominator.message}`);
   process.exit(1);
 }
@@ -323,8 +398,8 @@ if (!denominator.ok) {
 let blobsScanned = 0;
 if (withHistory) {
   for (const blob of historyBlobs()) {
-    blobsScanned++;
-    scanBuffer(blob.content, { file: blob.file, where: 'history', object: blob.oid });
+    const origin = { file: blob.file, where: 'history', object: blob.oid };
+    if (scanBuffer(blob.content, origin)) blobsScanned++;
   }
 }
 
@@ -354,10 +429,13 @@ if (writeReport) {
     filesScanned,
     bytesScanned,
     blobsScanned: withHistory ? blobsScanned : undefined,
+    binariesSkipped: binaries,
     rules: RULES.map((rule) => rule.id),
     findings,
   });
 }
+
+nameSkippedBinaries();
 
 if (findings.length > 0) {
   console.error(color.red(`\n${symbol.fail} Possible secrets detected:\n`));
@@ -365,9 +443,8 @@ if (findings.length > 0) {
     const where =
       finding.where === 'history' ? ` ${color.gray(`(history ${finding.object})`)}` : '';
     console.error(
-      `  ${color.cyan(`${finding.file}:${String(finding.line)}`)}  ${color.yellow(`[${finding.rule}]`)}${where}`,
+      `  ${color.cyan(`${shown(finding.file)}:${String(finding.line)}`)}  ${color.yellow(`[${finding.rule}]`)}${where}`,
     );
-    console.error(`    ${color.gray(finding.excerpt)}`);
     for (const commit of finding.commits ?? []) console.error(`      ${color.gray(commit)}`);
   }
   console.error(

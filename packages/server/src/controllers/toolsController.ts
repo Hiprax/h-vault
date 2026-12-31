@@ -12,6 +12,7 @@ import { config } from '../config/index.js';
 import {
   StaleVaultKeyError,
   acquireVaultRotationLock,
+  assertTenantRowLive,
   assertVaultKeyVersion,
   assertVaultNotRotating,
   getRequestContext,
@@ -497,7 +498,7 @@ export const ALLOWED_UPDATE_FIELDS = new Set([
  * TTL of the per-user import lock (`vault-import:<userId>`).
  *
  * Comfortably longer than one request's execution — a single batch is bounded
- * by the global 2 MB body parser and by `MAX_IMPORT_ITEMS` — yet short enough
+ * by the route's 2 MB body parser and by `MAX_IMPORT_ITEMS` — yet short enough
  * that a process that dies mid-import does not lock the user out of retrying
  * for long.
  */
@@ -826,6 +827,51 @@ interface ImportOperationsParams {
   operations: ImportInput['operations'];
   /** The vault-key generation every ciphertext field in `operations` was sealed under. */
   vaultKeyVersion: number | undefined;
+}
+
+/**
+ * The account, read again AFTER an import's writes, as a single create reads it
+ * (`confirmCreatedRow`). The reservation proves the account was there before them, but
+ * an erasure that finishes between it and the insert has swept already, and does not see
+ * rows a transaction has yet to commit. So when the account is gone, or going, every row
+ * this import inserted is taken back and the request is refused as a dead session.
+ *
+ * A row that cannot be taken back is logged and changes nothing in the answer: the hourly
+ * maintenance deletes what is left (`sweepErasedAccounts`). Nor does a read that FAILS:
+ * the rows are committed and counted by then, and a client told that its import failed
+ * may send it again and store them twice.
+ */
+async function withdrawErasedImport(
+  userId: string,
+  insertDocs: readonly Record<string, unknown>[],
+): Promise<void> {
+  let account: { deletionPending?: boolean | undefined } | null;
+  try {
+    account = await User.findById(userId).read('primary').select('deletionPending').lean();
+  } catch (err: unknown) {
+    logger.error('Could not check the account again after an import', {
+      userId,
+      error: errorMessage(err),
+    });
+    return;
+  }
+  try {
+    assertTenantRowLive(account);
+  } catch (refusal: unknown) {
+    try {
+      await VaultItem.deleteMany({
+        _id: { $in: insertDocs.map((doc) => String(doc._id)) },
+        userId,
+      });
+    } catch (err: unknown) {
+      logger.error('Could not take back the rows of an import whose account was erased', {
+        userId,
+        rows: insertDocs.length,
+        error: errorMessage(err),
+      });
+    }
+    throw refusal;
+  }
 }
 
 /**
@@ -1239,9 +1285,24 @@ async function executeImportOperations(
       } else {
         await settleVaultWrite(reservation, landed, { items: landedRows });
       }
+      // Rows may be stored all the same: those ahead of the failure, or a whole commit
+      // whose answer was lost.
+      if (!transactional || commitUnknown) {
+        try {
+          await withdrawErasedImport(userId, insertDocs);
+        } catch (refusal: unknown) {
+          // The dead session is the answer; what failed first is kept for the operator.
+          logger.warn('An import failed while its account was being erased', {
+            userId,
+            error: errorMessage(err),
+          });
+          throw refusal;
+        }
+      }
       throw err;
     }
     await settleVaultWrite(reservation, landed, { items: landedRows });
+    await withdrawErasedImport(userId, insertDocs);
   } finally {
     // Reverse acquisition order, and the exclusion lock first because it is the
     // one whose loss blocks four other operations rather than one.

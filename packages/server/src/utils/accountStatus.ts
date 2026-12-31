@@ -59,7 +59,7 @@
  * that caller must simply not read `passwordLocked`/`secondFactorLocked`, which
  * cannot distinguish "not locked" from "not asked for". `secondFactorLockout` is
  * `select: false` on the model, so a caller that reads `secondFactorLocked` must
- * have projected it by name (`login2fa` does; the one verifier re-reads it).
+ * have projected it by name (`login2fa` does; the one verifier decides on the stored row).
  */
 export interface AccountStatusFields {
   deletionPending?: boolean | undefined;

@@ -29,6 +29,7 @@ import {
   heavyResponseSemaphore,
   heavyResponseUserQuota,
 } from '../src/utils/heavyResponseBudget.js';
+import { listReadSemaphore, listReadUserQuota } from '../src/utils/listReadBudget.js';
 import request from 'supertest';
 import { authHeader, createTestUser, getCsrf, sampleVaultItem, type TestUser } from './helpers.js';
 
@@ -137,6 +138,17 @@ describe('a client that stops reading', () => {
   }, 30_000);
 });
 
+/** Counts the queries that fetch a list page's rows (by id); each one runs for real. */
+function countRowQueries(): () => number {
+  const real = VaultItem.find.bind(VaultItem) as (...args: unknown[]) => unknown;
+  let asked = 0;
+  vi.spyOn(VaultItem, 'find').mockImplementation(((...args: unknown[]) => {
+    if ('_id' in (args[0] as Record<string, unknown>)) asked += 1;
+    return real(...args);
+  }) as never);
+  return () => asked;
+}
+
 /** Cursors the server holds open right now, from its own counters. */
 async function openCursors(): Promise<number> {
   const status = (await mongoose.connection.db!.command({ serverStatus: 1 })) as {
@@ -145,33 +157,39 @@ async function openCursors(): Promise<number> {
   return Number(status.metrics.cursor.open.total);
 }
 
-describe('an early exit closes the database cursor', () => {
-  it('releases the list cursor of a page the client abandoned', async () => {
-    // Rows large enough that the page spans several driver batches.
+describe('an early exit leaves nothing running on the database', () => {
+  it('reads no more of a list page once its client has left', async () => {
+    // Thirty queries for rows, of ~800 KB each: far more than the socket buffers hold.
     const user = await backupUser(120, 200_000);
     const baseline = await openCursors();
+    const rowQueries = countRowQueries();
 
     const client = rawGet('/api/v1/vault/items?limit=200', user.accessToken, { read: false });
-    // The server blocks on backpressure with a cursor open, then the client leaves.
-    // The same budget as the release below: once blocked, the cursor STAYS open
-    // until the client leaves, so a longer wait cannot hide a server that never
-    // opened one (it still fails, later). Vitest's default second was too short
-    // for the server to reach that point while the whole pre-push pipeline and
-    // another project's run shared the machine (2026-10-20).
-    await vi.waitFor(
-      async () => {
-        expect(await openCursors()).toBeGreaterThan(baseline);
-      },
-      { timeout: 10_000, interval: 50 },
-    );
-    client.socket.destroy();
+    try {
+      // Same budget as the waits below, for a machine shared with another run.
+      await vi.waitFor(() => expect(rowQueries()).toBeGreaterThan(0), {
+        timeout: 10_000,
+        interval: 5,
+      });
+      expect(listReadUserQuota.heldBy(user.id)).toBe(1);
+    } finally {
+      client.socket.destroy();
+    }
 
     await vi.waitFor(
       async () => {
+        expect(listReadUserQuota.heldBy(user.id)).toBe(0);
+        expect(listReadSemaphore.available).toBe(listReadSemaphore.permits);
         expect(await openCursors()).toBe(baseline);
       },
       { timeout: 10_000, interval: 50 },
     );
+    // The slot comes back once the handler has settled, so nothing can ask for rows
+    // after it: the count is final, and short of the whole page.
+    const asked = rowQueries();
+    expect(asked).toBeLessThan(30);
+    expect((await request(app).get('/api/v1/health')).status).toBe(200);
+    expect(rowQueries()).toBe(asked);
   }, 30_000);
 
   it('releases the estimate cursor of a backup refused as too large', async () => {
@@ -274,33 +292,43 @@ describe('a failure after the first byte', () => {
   });
 
   it('destroys a list page mid-page and appends nothing to it', async () => {
-    const user = await backupUser(3, 100);
-    vi.spyOn(VaultItem, 'find').mockImplementation((() => {
-      const cursor = (async function* dying() {
-        yield { _id: '65a1b2c3d4e5f60718293a4b', encryptedData: 'first-row' };
-        throw new Error('the database connection was lost');
-      })();
-      const chain = {
-        select: () => chain,
-        sort: () => chain,
-        skip: () => chain,
-        limit: () => chain,
-        batchSize: () => chain,
-        read: () => chain,
-        lean: () => chain,
-        cursor: () => cursor,
-      };
-      return chain;
+    const user = await backupUser(0, 0);
+    await VaultItem.insertMany(
+      Array.from({ length: 6 }, (_, index) => ({
+        userId: user.id,
+        ...sampleVaultItem({ encryptedData: `seeded-row-${String(index)}` }),
+        // Newest first is the list's own order, so row 0 leads the page.
+        updatedAt: new Date(Date.UTC(2026, 0, 10 - index)),
+      })),
+      { timestamps: false },
+    );
+    // The page's ids and its first rows are read for real; the second query for rows dies.
+    const real = VaultItem.find.bind(VaultItem) as (...args: unknown[]) => {
+      exec: () => Promise<unknown>;
+    };
+    let rowQueries = 0;
+    vi.spyOn(VaultItem, 'find').mockImplementation(((...args: unknown[]) => {
+      const query = real(...args);
+      if ('_id' in (args[0] as Record<string, unknown>)) {
+        rowQueries += 1;
+        if (rowQueries === 2) {
+          query.exec = () => Promise.reject(new Error('the database connection was lost'));
+        }
+      }
+      return query;
     }) as never);
 
     const client = rawGet('/api/v1/vault/items', user.accessToken, { read: true });
     await client.closed;
 
+    expect(rowQueries).toBe(2);
     const text = client.text();
     expect(text).toMatch(/^HTTP\/1\.1 200/);
-    expect(text).toContain('first-row');
+    expect(text).toContain('seeded-row-0');
+    expect(text).not.toContain('seeded-row-4');
     expect(text).not.toContain('"success":false');
     expect(text).not.toContain('"pagination"');
+    await vi.waitFor(() => expect(listReadUserQuota.heldBy(user.id)).toBe(0), { timeout: 10_000 });
   });
 });
 

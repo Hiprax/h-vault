@@ -2,6 +2,7 @@ import request from 'supertest';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { sanitize } from 'hppx';
 import app from '../src/app.js';
+import { VaultItem } from '../src/models/VaultItem.js';
 import { createTestUser, authHeader, getCsrf, seedItem, type TestUser } from './helpers.js';
 
 /**
@@ -146,6 +147,24 @@ describe('hppx wiring in the REAL app (app.ts)', () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.data.tags).toEqual(['alpha', 'beta']);
+  });
+
+  it('reads a list of one in a form as its one value, as a query does, and changes nothing', async () => {
+    // Forms are read flat, so only a REPEATED name is a list. The route wants a list.
+    const item = await seedItem(user.id, { itemType: 'login', tags: ['kept'] });
+    const { token: csrfToken, cookie: csrfCookie } = await getCsrf(agent);
+
+    const res = await agent
+      .put(`${API}/vault/items/${String(item._id)}`)
+      .set('Authorization', authHeader(user.accessToken))
+      .set('Cookie', csrfCookie)
+      .set('x-csrf-token', csrfToken)
+      .type('form')
+      .send('tags[]=alpha');
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toContain('tags: Invalid input: expected array, received string');
+    expect((await VaultItem.findById(item._id).lean())?.tags).toEqual(['kept']);
   });
 
   it('hands validation ONE value for a query parameter spelled two ways: the last', async () => {

@@ -1335,10 +1335,10 @@ describe('Tools routes', () => {
     it('should reject import exceeding the maximum item count with the count-cap error', async () => {
       const { csrfToken, csrfCookie } = await getCsrf(agent);
 
-      // Build MAX_IMPORT_ITEMS + 1 rows that are otherwise VALID, so the ONLY
-      // guard that can reject them is the combined count bound — a malformed row
-      // would 400 regardless of whether that bound exists. Each row is kept as
-      // small as the schema allows so the body still clears the global 2 MB JSON
+      // Build MAX_IMPORT_ITEMS + 1 rows that are otherwise VALID, so ONLY a count
+      // bound can reject them (the list's own, with the combined one behind it): a
+      // malformed row would 400 whether or not either exists. Each row is kept as
+      // small as the schema allows so the body still clears the route's own 2 MB JSON
       // parser and reaches Zod.
       const minimalRow = {
         itemType: 'login',
@@ -1367,12 +1367,37 @@ describe('Tools routes', () => {
 
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
-      // Assert the SPECIFIC guard fired. Removing the count refinement would let
+      // Assert the SPECIFIC guard fired. Removing both count bounds would let
       // the per-user cap reject instead, with a DIFFERENT message — so this
       // message match is what turns the mutation red.
       expect(JSON.stringify(res.body)).toMatch(/operations must contain between 1 and/i);
       expect(await VaultItem.countDocuments({ userId: user.id })).toBe(0);
     });
+
+    it.each(['inserts', 'updates'])(
+      'names the count, and no entry, when %s hold one empty object too many',
+      async (list) => {
+        const { csrfToken, csrfCookie } = await getCsrf(agent);
+
+        // About 30 KB: small enough for any signed-in account to send at will, and
+        // every entry breaks seven rules. The answer must be about the list alone,
+        // which it is only when the entries were never read.
+        const empty = Array.from({ length: MAX_IMPORT_ITEMS + 1 }, () => ({}));
+        const res = await agent
+          .post('/api/v1/tools/import')
+          .set('Authorization', authHeader(user.accessToken))
+          .set('x-csrf-token', csrfToken)
+          .set('Cookie', csrfCookie)
+          .send({ format: 'json', operations: { [list]: empty } });
+
+        expect(res.status).toBe(400);
+        expect(res.body.message).toBe(
+          `operations.${list}: operations must contain between 1 and ${String(MAX_IMPORT_ITEMS)} items`,
+        );
+        expect(await VaultItem.countDocuments({ userId: user.id })).toBe(0);
+        expect(await AuditLog.countDocuments({ userId: user.id, action: 'import' })).toBe(0);
+      },
+    );
 
     it('should reject an import that carries no operations at all', async () => {
       // The other end of the same bound: a request with nothing to do is a

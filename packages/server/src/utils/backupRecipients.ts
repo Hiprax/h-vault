@@ -566,8 +566,8 @@ export async function sendDueConfirmations(
 
 /**
  * How long one run of the maintenance step may spend sending confirmations. Small:
- * it is the last step of a run whose lock lasts 15 minutes and whose first two
- * steps budget 13 of them.
+ * it is the last step of a run whose lock lasts 15 minutes and whose other steps
+ * budget just under 14 of them.
  */
 const CONFIRMATION_STEP_BUDGET_MS = 60 * 1000;
 /** How many accounts one page of the step reads. */

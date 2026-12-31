@@ -4,7 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import type { Request, Response, NextFunction } from 'express';
-import { bulkReEncryptSchema, loginSchema, restoreBackupSchema } from '@hvault/shared';
+import {
+  bulkReEncryptSchema,
+  createVaultItemSchema,
+  importSchema,
+  loginSchema,
+  purgeUnreadableSchema,
+  restoreBackupSchema,
+  updateVaultItemSchema,
+} from '@hvault/shared';
 import app from '../src/app.js';
 import { authHeader, createTestUser, getCsrf } from './helpers.js';
 
@@ -410,12 +418,12 @@ describe('Security Headers & Middleware', () => {
 
   describe('MongoDB injection prevention', () => {
     /**
-     * The three routes the sanitizer must cover, and the schema each validates with.
+     * The routes the sanitizer must cover, and the schema each validates with.
      *
-     * `/auth/login` is parsed by the GLOBAL 2 MB parser, so the app-level sanitizer
-     * sees its body. The other two are the custom-limit routes: the global parser
-     * skips them (`CUSTOM_BODY_LIMIT_PATHS`), so their body is still `undefined` when
-     * the app-level sanitizer runs and is parsed later, by the route's own 30 MB
+     * `/auth/login` is parsed by the DEFAULT parser, so the app-level sanitizer
+     * sees its body. The others parse their own: the default parser skips them
+     * (`parsesItsOwnJson` in `app.ts`), so their body is still `undefined` when
+     * the app-level sanitizer runs and is parsed later, by the route's own
      * parser. They are covered only if the route sanitizes after that parser, which
      * is the defect these cases pin. Login is the control: the two paths must agree.
      */
@@ -423,6 +431,17 @@ describe('Security Headers & Middleware', () => {
       { path: '/api/v1/auth/login', schema: loginSchema },
       { path: '/api/v1/backup/restore', schema: restoreBackupSchema },
       { path: '/api/v1/vault/items/bulk-reencrypt', schema: bulkReEncryptSchema },
+      { path: '/api/v1/tools/import', schema: importSchema },
+      { path: '/api/v1/vault/items', schema: createVaultItemSchema },
+      {
+        method: 'put',
+        path: '/api/v1/vault/items/65f000000000000000000001',
+        schema: updateVaultItemSchema,
+        // Every field of an update is optional, so what is left of the body is a valid
+        // one: the request ends at the handler's lookup, and no such entry exists.
+        answer: 404,
+      },
+      { path: '/api/v1/vault/items/purge-unreadable', schema: purgeUnreadableSchema },
     ] as const;
 
     /**
@@ -435,7 +454,7 @@ describe('Security Headers & Middleware', () => {
      * Every body also carries `keep` fields, so a sanitizer that blanked the whole
      * body, or stripped a `$`-prefixed VALUE instead of a key, fails too. None of them
      * satisfies the route's schema, so every request stops at validation with a 400
-     * and no handler runs.
+     * and no handler runs, except on the one route marked with another `answer`.
      */
     const INJECTION_CASES = [
       {
@@ -472,12 +491,15 @@ describe('Security Headers & Middleware', () => {
       ({ accessToken } = await createTestUser());
     });
 
-    /** POSTs a raw JSON body as a signed-in user with a valid CSRF pair. */
-    async function postRaw(route: string, raw: string): Promise<request.Response> {
+    /** Sends a raw JSON body as a signed-in user with a valid CSRF pair. */
+    async function sendRaw(
+      route: string,
+      raw: string,
+      method: 'post' | 'put' = 'post',
+    ): Promise<request.Response> {
       const agent = request.agent(app);
       const csrf = await getCsrf(agent);
-      return agent
-        .post(route)
+      return agent[method](route)
         .set('Authorization', authHeader(accessToken))
         .set('Cookie', csrf.cookie)
         .set('x-csrf-token', csrf.token)
@@ -485,15 +507,20 @@ describe('Security Headers & Middleware', () => {
         .send(raw);
     }
 
+    const methodOf = (route: (typeof SANITIZED_ROUTES)[number]): 'post' | 'put' =>
+      'method' in route ? route.method : 'post';
+
     for (const route of SANITIZED_ROUTES) {
-      describe(`on ${route.path}`, () => {
+      describe(`on ${methodOf(route).toUpperCase()} ${route.path}`, () => {
         for (const injection of INJECTION_CASES) {
           it(`strips ${injection.name} before validation sees the body`, async () => {
-            const res = await postRaw(route.path, injection.raw);
+            const res = await sendRaw(route.path, injection.raw, methodOf(route));
 
-            // Stopped at validation, and by the flat error envelope: no handler ran.
-            expect(res.status).toBe(400);
-            expect(res.body).toMatchObject({ success: false, statusCode: 400 });
+            // Refused, and by the flat error envelope: at validation, before any
+            // handler ran, unless the route says otherwise.
+            const answer = 'answer' in route ? route.answer : 400;
+            expect(res.status).toBe(answer);
+            expect(res.body).toMatchObject({ success: false, statusCode: answer });
 
             // Exactly one body reached validation, and it was THIS route's schema.
             expect(validatedBodies).toHaveLength(1);
@@ -517,7 +544,7 @@ describe('Security Headers & Middleware', () => {
           const depth = 10_000;
           const raw = `${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}`;
 
-          const res = await postRaw(route.path, raw);
+          const res = await sendRaw(route.path, raw, methodOf(route));
 
           expect(res.status).toBe(400);
           expect(res.body).toMatchObject({
@@ -711,7 +738,7 @@ describe('Security Headers & Middleware', () => {
 
     it('marks answers produced AHEAD of the routers: a CORS preflight and a malformed-JSON 400', async () => {
       // These two pin the mount's POSITION, not just its prefix: the preflight is
-      // answered by `cors` and the 400 by the global JSON parser, both of which run
+      // answered by `cors` and the 400 by the default JSON parser, both of which run
       // before CSRF and every router. A mount moved below either would lose them.
       const preflight = await request(app)
         .options('/api/v1/auth/login')

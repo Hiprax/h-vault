@@ -28,6 +28,7 @@ import '../models/Document.js';
 import '../models/DocumentUpload.js';
 import '../models/DocumentUploadAbort.js';
 import '../models/UpdateCheckState.js';
+import '../models/DocumentSweepRefusal.js';
 
 const logger = createModuleLogger('database');
 

@@ -64,6 +64,8 @@ export interface ScannedEntry {
   readonly account: string;
   readonly algorithm: string;
   readonly digits: number;
+  /** Seconds each code is valid for. */
+  readonly period: number;
   readonly counter: string | null;
   /**
    * False when this app cannot produce codes for it, which today means MD5.
@@ -75,6 +77,19 @@ export interface ScannedEntry {
   /** True when the label had to be shortened for the URI to fit its bound. */
   readonly labelTruncated: boolean;
 }
+
+/**
+ * An account as it was read: from an export, or from a single `otpauth://` code,
+ * which also names its period and may use seven digits.
+ */
+type ReadEntry = Omit<MigrationEntry, 'digits'> & {
+  readonly digits: number;
+  /**
+   * Absent for an export, whose format has no such field: Google Authenticator is
+   * always 30 seconds, and inventing anything else would be a guess.
+   */
+  readonly period?: number;
+};
 
 let nextId = 0;
 
@@ -89,15 +104,16 @@ function isGeneratable(algorithm: string): algorithm is TotpAlgorithm {
  * shortened enough for a storable URI are dropped rather than returned in a form
  * that could later be written into an item and fail validation on every read.
  */
-export function holdEntries(entries: readonly MigrationEntry[]): ScannedEntry[] {
+export function holdEntries(entries: readonly ReadEntry[]): ScannedEntry[] {
   const out: ScannedEntry[] = [];
   for (const entry of entries) {
+    const period = entry.period ?? TOTP_DEFAULTS.period;
     const id = `scan-${String((nextId += 1))}`;
     const generatable = isGeneratable(entry.algorithm);
 
     let labelTruncated = false;
     if (generatable) {
-      const built = buildStorableUri(entry, entry.algorithm);
+      const built = buildStorableUri(entry, entry.algorithm, period);
       if (built === null) continue;
       labelTruncated = built.truncated;
     }
@@ -110,6 +126,7 @@ export function holdEntries(entries: readonly MigrationEntry[]): ScannedEntry[] 
       account: entry.name,
       algorithm: entry.algorithm,
       digits: entry.digits,
+      period,
       counter: entry.counter,
       generatable,
       labelTruncated,
@@ -119,8 +136,9 @@ export function holdEntries(entries: readonly MigrationEntry[]): ScannedEntry[] 
 }
 
 function buildStorableUri(
-  entry: MigrationEntry,
+  entry: ReadEntry,
   algorithm: TotpAlgorithm,
+  period: number,
 ): { uri: string; truncated: boolean } | null {
   return buildOtpauthUri(
     {
@@ -130,9 +148,7 @@ function buildStorableUri(
       account: entry.name,
       algorithm,
       digits: entry.digits,
-      // The migration payload carries no period field; Google Authenticator is
-      // always 30 seconds, and inventing anything else would be a guess.
-      period: TOTP_DEFAULTS.period,
+      period,
       counter: entry.counter,
     },
     MAX_LOGIN_TOTP_LENGTH,
@@ -163,7 +179,7 @@ export function otpauthUriFor(entry: ScannedEntry): string | null {
       account: entry.account,
       algorithm: entry.algorithm,
       digits: entry.digits,
-      period: TOTP_DEFAULTS.period,
+      period: entry.period,
       counter: entry.counter,
     },
     MAX_LOGIN_TOTP_LENGTH,

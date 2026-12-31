@@ -43,6 +43,7 @@
 
 import type { AxiosError } from 'axios';
 import {
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   MAX_DOCUMENTS_PER_USER,
   documentExtension,
   type DocumentMeta,
@@ -509,7 +510,9 @@ function isStaleVaultKey(error: AxiosError): boolean {
  * run's ladders retry it through {@link sendWithRetries} by starting again. A
  * transfer that failed after it was registered arrives wrapped, its own ladders
  * spent; only a rate limit is worth waiting out for it, and then the SAME transfer
- * is resumed, never a second one started.
+ * is resumed, never a second one started, for as long as the store still holds it.
+ * (`startUpload` itself replaces an upload the server will take no more bytes for,
+ * once, so the id registered here can change and the one before it be gone.)
  */
 async function uploadOnce(
   input: StartUploadInput,
@@ -531,7 +534,11 @@ async function uploadOnce(
   const registeredId = (): string | null => current.id;
   for (;;) {
     try {
-      const registered = registeredId();
+      // Decided once per turn. An id the store no longer lists has nothing behind it
+      // to resume: its key is zeroed and its upload cancelled.
+      const known = registeredId();
+      const registered = known !== null && known in store().uploads ? known : null;
+      current.id = registered;
       const id = await sendWithRetries(
         () =>
           registered === null
@@ -539,6 +546,8 @@ async function uploadOnce(
                 ...input,
                 onRegistered: (uploadId) => {
                   current.id = uploadId;
+                  // A second upload of the same file starts from nothing.
+                  current.sent = 0;
                   if (isAborted(signal)) store().cancelUpload(uploadId);
                   else current.announce(uploadId);
                 },
@@ -572,6 +581,14 @@ async function uploadOnce(
         lockWaits += 1;
         await pause(INIT_LOCK_BUSY_WAIT_MS, retry);
         continue;
+      }
+      if (status === 409 && message === DOCUMENT_TRANSFER_BUDGET_MESSAGE) {
+        // About this one document, unlike every other conflict: the store has already
+        // started it again if it could, and ended whichever upload was refused.
+        current.id = null;
+        throw new NotRestored(
+          'Its upload had to be sent too many times to be finished. Run the same restore again with Skip to add it.',
+        );
       }
       if (status === 409) {
         const refusal = sentence('The server refused the upload.');

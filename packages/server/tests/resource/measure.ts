@@ -133,6 +133,23 @@ export async function documentsReturned(): Promise<number> {
   return Number(status.metrics.document.returned);
 }
 
+/**
+ * How many documents mongod has READ to answer queries since this server started.
+ *
+ * The other half of {@link documentsReturned}: a page sorted by the database returns
+ * only its own rows however many it had to read to find them, so a query that lost its
+ * index is invisible to that counter. Ids answered from an index alone read no
+ * document and are not in this one.
+ */
+export async function documentsExamined(): Promise<number> {
+  const db = mongoose.connection.db;
+  if (!db) throw new Error('documentsExamined() called without a live mongoose connection');
+  const status = (await db.command({ serverStatus: 1 })) as {
+    metrics: { queryExecutor: { scannedObjects: number } };
+  };
+  return Number(status.metrics.queryExecutor.scannedObjects);
+}
+
 /** One case's line in `resource.json`. */
 export interface ScenarioCase {
   /** The invariant the payload below is evidence for. */

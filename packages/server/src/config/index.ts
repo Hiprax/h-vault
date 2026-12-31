@@ -8,6 +8,7 @@ import {
   MAX_DOCUMENT_EXT_LENGTH,
   MIN_CUSTOM_FIELDS_LIMIT,
   MAX_REGISTRATION_INVITERS,
+  MAX_RESTORE_DATA_LENGTH,
   MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
   REGISTRATION_MODES,
   emailSchema,
@@ -477,10 +478,10 @@ const envSchema = z
     DOCUMENT_STORAGE_QUOTA_MB_PER_USER: z.coerce.number().int().min(1).max(1_048_576).default(2048),
     // Per-account quota over the VAULT, in MB (F-24): the bytes every vault item and
     // folder row occupies, trashed rows included until they are purged. Documents
-    // have their own quota above. A write that would cross it is refused; nothing
-    // that does not grow the vault (a delete, a purge, a rotation) ever is. The
-    // default fits the largest vault the per-account row caps allow at typical item
-    // sizes many times over.
+    // have their own quota above. A write that would cross it is refused, except a
+    // vault key rotation or re-seal; one that adds no row and makes none larger (a
+    // delete, a purge) never is. The default fits the largest vault the per-account
+    // row caps allow at typical item sizes many times over.
     VAULT_STORAGE_QUOTA_MB_PER_USER: z.coerce.number().int().min(1).max(1_048_576).default(512),
     // How long an account whose address was never verified is kept (F-21). Such an
     // account cannot sign in, but it holds its address: whoever registered first,
@@ -498,6 +499,16 @@ const envSchema = z
     // stored object and the engine-side multipart upload are only reclaimed after
     // it expires.
     DOCUMENT_UPLOAD_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+    // Lets the hourly clean-up delete every stored file no row names WITHOUT the
+    // check that stops it after an older database was restored (SEC-09,
+    // `jobs/documentCleanup.ts`), and ends a stored refusal. OFF by default, and
+    // only the explicit string `true` turns it on: it is the switch that makes an
+    // unrecoverable deletion possible, so an empty assignment leaves it off and
+    // anything else refuses to boot rather than guessing.
+    DOCUMENT_ORPHAN_SWEEP_FORCE: z
+      .enum(['true', 'false', ''])
+      .optional()
+      .transform((val) => val === 'true'),
     // Comma-separated extension allowlist for uploads, empty meaning every type is
     // allowed. It is ADVISORY and enforced in the browser: the server receives
     // ciphertext and cannot see a filename, so it could not enforce this even if it
@@ -803,6 +814,18 @@ function loadConfig(): EnvConfig {
         'TWO_FACTOR_ENCRYPTION_KEY must be set to a secure value in non-development environments',
       );
     }
+  }
+
+  // A backup larger than a restore accepts could be made and mailed, and never be
+  // restored. Lowered rather than refused: the schema has always allowed more, and a
+  // value that worked yesterday must not keep the server from starting today.
+  const restorableMegabytes = MAX_RESTORE_DATA_LENGTH / (1024 * 1024);
+  if (data.BACKUP_MAX_SIZE_MB > restorableMegabytes) {
+    logger.warn(
+      `BACKUP_MAX_SIZE_MB is ${String(data.BACKUP_MAX_SIZE_MB)}, but a restore accepts at most ${String(restorableMegabytes)} MB. ` +
+        `Using ${String(restorableMegabytes)}, so that no backup is made that is too large to restore.`,
+    );
+    data.BACKUP_MAX_SIZE_MB = restorableMegabytes;
   }
 
   // Validate email provider configuration

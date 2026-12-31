@@ -11,7 +11,8 @@
 import { createHash } from 'node:crypto';
 import { describe, it, expect, vi } from 'vitest';
 import { deriveRowId, generateRowIdNonce } from '../src/utils/rowId.js';
-import { bulkReEncryptSchema, createVaultItemSchema } from '../src/schemas/vault.js';
+import { createVaultItemSchema } from '../src/schemas/vault.js';
+import { bulkReEncryptSchema } from '../src/schemas/vaultBulk.js';
 import { createFolderSchema } from '../src/schemas/folder.js';
 import { importOperationsSchema } from '../src/schemas/user.js';
 

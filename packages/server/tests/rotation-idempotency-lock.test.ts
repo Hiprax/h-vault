@@ -394,8 +394,8 @@ describe('Phase 11 — the rotation idempotency check is answered under the lock
     // The re-read above is the one query taken between acquiring the lock and
     // entering the block whose `finally` releases it, so it is the one place a
     // failure could strand the lock. Stranding it is not a lost request: the lock
-    // is what login crash-recovery probes to tell a live rotation from a crashed
-    // one (`isVaultRotationLockHeld`), and a held one blocks every retry for its
+    // is what login crash-recovery must take before it lowers a fence
+    // (`tryAcquireVaultRotationLock`), and a held one blocks every retry for its
     // full five-minute TTL — a transient database blip would become a five-minute
     // lockout on the operation a user reaches for when they think their key is
     // compromised.

@@ -7,7 +7,7 @@
  * (`folderId[$ne]=x` and `email.$ne=` became `{ folderId: { $ne: 'x' } }` and
  * `{ email: { $ne: '' } }`); since 0.5 it drops a key whose expanded path has a
  * `$` segment before writing anything. Operators still arrive by other ways
- * (qs-nested urlencoded bodies, JSON, a flat `$where`), and any filter that runs
+ * (JSON, a flat `$where`), and any filter that runs
  * before the expansion judges flat keys only. So the filter still runs after it,
  * and over `req.query` as well as `req.body`.
  *
@@ -180,7 +180,7 @@ describe('F-13: what the routes are handed has no operator key, from the query o
 
     const handed = onlySeen();
     expect(forbiddenKeysIn(handed.body)).toEqual([]);
-    // qs does not parse dots, so `email.$ne` stays one flat key until hppx, which
+    // A form is read flat, so `email.$ne` stays one flat key until hppx, which
     // (0.5+) drops it because its expanded path has a `$` segment.
     expect(handed.body).toStrictEqual({ authHash: 'guess' });
     // Refused by validation: there is no address, so no account was looked up and
@@ -205,7 +205,8 @@ describe('F-13: what the routes are handed has no operator key, from the query o
 
     const handed = onlySeen();
     expect(forbiddenKeysIn(handed.body)).toEqual([]);
-    expect(handed.body).toStrictEqual({ email: {}, authHash: 'guess' });
+    // Forms are read flat, so this name is dropped whole by hppx, as the dotted one is.
+    expect(handed.body).toStrictEqual({ authHash: 'guess' });
     expect(res.status).toBe(400);
   });
 

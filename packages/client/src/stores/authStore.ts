@@ -10,6 +10,13 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { encryptedStorage } from './encryptedStorage.js';
+import {
+  liveWrapperOf,
+  registeredWrapperFields,
+  newEpoch,
+  wrapVaultKey,
+  type WrappedVaultKey,
+} from '../services/crypto/accountVaultKey.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import { registerApi, loginApi, login2faApi, logoutApi, lockApi } from '../services/api/authApi.js';
 import { clearCsrfToken, performTokenRefresh } from '../services/api/client.js';
@@ -37,7 +44,11 @@ import { is2faSessionDead } from '../services/auth/sessionFailure.js';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
+  VaultKeyCheckError,
+  isVaultKeyRefusal,
 } from '../services/auth/unlockFailures.js';
+import { loadVaultKeyFloor } from '../lib/lazyVaultKeyFloor.js';
+import { isSessionOwnershipError } from '../lib/sessionOwnership.js';
 import { getDeviceFingerprint } from '../utils/deviceFingerprint.js';
 
 /**
@@ -104,12 +115,6 @@ interface AuthUser {
   email: string;
 }
 
-interface EncryptedVaultKeyData {
-  encrypted: string;
-  iv: string;
-  tag: string;
-}
-
 interface AuthState {
   // Session
   accessToken: string | null;
@@ -122,7 +127,7 @@ interface AuthState {
   mek: CryptoKey | null;
 
   // Encrypted vault key data (persisted so we can unlock without re-login)
-  encryptedVaultKeyData: EncryptedVaultKeyData | null;
+  encryptedVaultKeyData: WrappedVaultKey | null;
   /**
    * WHICH vault key `vaultKey` and `encryptedVaultKeyData` are — the account's
    * vault-key generation as it stood in the response that delivered them.
@@ -194,30 +199,21 @@ interface AuthState {
 
 /**
  * After a successful login / 2FA response, decrypt the vault key and return
- * the pieces needed to update the store.
+ * the pieces needed to update the store. Refuses one older than this device has accepted
+ * for the account; `floor` is loaded before the request, which this is the answer to.
  */
 async function processLoginResponse(
+  floor: Awaited<ReturnType<typeof loadVaultKeyFloor>>,
   loginData: SuccessfulLoginResponse,
   mek: CryptoKey,
+  email: string,
+  step: 'signIn' | 'secondFactor',
 ): Promise<{
   vaultKey: CryptoKey;
-  encryptedVaultKeyData: EncryptedVaultKeyData;
+  encryptedVaultKeyData: WrappedVaultKey;
 }> {
-  const encryptedVaultKeyData: EncryptedVaultKeyData = {
-    encrypted: loginData.encryptedVaultKey,
-    iv: loginData.vaultKeyIv,
-    tag: loginData.vaultKeyTag,
-  };
-
-  const rawVaultKey = await cryptoService.decryptVaultKey(
-    encryptedVaultKeyData.encrypted,
-    encryptedVaultKeyData.iv,
-    encryptedVaultKeyData.tag,
-    mek,
-  );
-  const vaultKey = await cryptoService.importVaultKey(rawVaultKey);
-  cryptoService.clearKey(rawVaultKey);
-
+  const encryptedVaultKeyData = liveWrapperOf(loginData);
+  const vaultKey = await floor.openAtSignIn(encryptedVaultKeyData, mek, email, step);
   return { vaultKey, encryptedVaultKeyData };
 }
 
@@ -277,6 +273,7 @@ async function tearDownSession(): Promise<void> {
   // Read NOW, not when a sign-out began: its request takes seconds, and an unlock can
   // have put keys here since.
   const { vaultKey, mek, user, _2faTimeoutId } = useAuthStore.getState();
+  const owner = sessionOwner(useAuthStore.getState());
   const epoch = advanceSessionEpoch();
   // Again for a sign-out that already did it before its request: the app stays usable
   // while that is out, and an upload begun then would carry on into the next session.
@@ -304,9 +301,9 @@ async function tearDownSession(): Promise<void> {
   // The CSRF token is bound to the session's refresh cookie.
   clearCsrfToken();
 
-  // Started here because it reads which account's database to clear as it starts, and a
-  // sign-in can change that during any `await` below.
-  const cacheCleared = clearOfflineCache('logout');
+  // Told whose copy to clear: this page may never have been unlocked since a reload, and a
+  // sign-in can change the cache's own scope during any `await` below.
+  const cacheCleared = clearOfflineCache('logout', owner);
 
   if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
   if (mek) await cryptoService.clearCryptoKey(mek);
@@ -332,9 +329,9 @@ async function tearDownSession(): Promise<void> {
 }
 
 /** Clear the cached vault rows. A refusal never blocks what the caller does next. */
-async function clearOfflineCache(during: 'lock' | 'logout'): Promise<void> {
+async function clearOfflineCache(during: 'lock' | 'logout', owner: string | null): Promise<void> {
   try {
-    await offlineCache.clear();
+    await offlineCache.clear(owner);
   } catch (err) {
     logger.warn(`Failed to clear offline cache during ${during}`, err);
   }
@@ -514,17 +511,12 @@ export const useAuthStore = create<AuthState>()(
         const rawVaultKey = cryptoService.generateVaultKey();
         const vaultKeyCK = await cryptoService.importVaultKey(rawVaultKey);
         cryptoService.clearKey(rawVaultKey);
-        const encryptedVaultKeyData = await cryptoService.encryptVaultKey(
-          vaultKeyCK,
-          masterEncryptionKey,
-        );
+        const wrapper = await wrapVaultKey(vaultKeyCK, masterEncryptionKey, newEpoch());
 
         const response = await registerApi({
           email,
           authHash,
-          encryptedVaultKey: encryptedVaultKeyData.encrypted,
-          vaultKeyIv: encryptedVaultKeyData.iv,
-          vaultKeyTag: encryptedVaultKeyData.tag,
+          ...registeredWrapperFields(wrapper),
           kdfIterations: KDF_ITERATIONS,
           kdfAlgorithm: KDF_ALGORITHM,
           encryptionVersion: ENCRYPTION_VERSION,
@@ -553,6 +545,7 @@ export const useAuthStore = create<AuthState>()(
 
         let masterEncryptionKey: CryptoKey | null = null;
         try {
+          const floor = await loadVaultKeyFloor();
           const derived = await cryptoService.deriveKeys(masterPassword, email);
           masterEncryptionKey = derived.masterEncryptionKey;
           const authHash = cryptoService.getAuthHash(derived.authKey);
@@ -620,8 +613,11 @@ export const useAuthStore = create<AuthState>()(
           }
 
           const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(
+            floor,
             loginData,
             masterEncryptionKey,
+            email,
+            'signIn',
           );
 
           const userId = parseAccessTokenUserId(loginData.accessToken);
@@ -692,6 +688,9 @@ export const useAuthStore = create<AuthState>()(
             throw new Error('Master encryption key is not available');
           }
 
+          // Before the request, which spends the code.
+          const floor = await loadVaultKeyFloor();
+          const email = user?.email ?? '';
           const fingerprint = await getDeviceFingerprint();
           const response = await login2faApi({
             tempToken,
@@ -708,10 +707,15 @@ export const useAuthStore = create<AuthState>()(
           }
           const loginData = tfaResult.data;
 
-          const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(loginData, mek);
+          const { vaultKey, encryptedVaultKeyData } = await processLoginResponse(
+            floor,
+            loginData,
+            mek,
+            email,
+            'secondFactor',
+          );
 
           const userId = parseAccessTokenUserId(loginData.accessToken);
-          const email = user?.email ?? '';
 
           // The new session begins here; see login().
           advanceSessionEpoch();
@@ -755,7 +759,8 @@ export const useAuthStore = create<AuthState>()(
           // Decide whether the same temp token can be retried:
           //   Retryable     → a wrong-but-correctable 2FA code or a transient
           //     network error (an Axios failure {@link is2faSessionDead} does
-          //     not speak for). Keep the MEK and the abandon-cleanup timer so
+          //     not speak for), or a check that did not load, before anything was
+          //     sent. Keep the MEK and the abandon-cleanup timer so
           //     the user can resubmit and the 5-minute reaper still fires if
           //     they walk away.
           //   Non-retryable → the temp token / session is dead (expired,
@@ -772,7 +777,9 @@ export const useAuthStore = create<AuthState>()(
           // always `undefined`, every Axios failure read as retryable, and this
           // teardown was dead: a dead 2FA session left the master-password-derived
           // MEK resident for the full five minutes.
-          const retryable = isAxiosError(error) && !is2faSessionDead(error);
+          const retryable =
+            error instanceof VaultKeyCheckError ||
+            (isAxiosError(error) && !is2faSessionDead(error));
           if (!retryable) {
             const { mek: currentMek, _2faTimeoutId: tid } = get();
             if (tid) clearTimeout(tid);
@@ -807,6 +814,9 @@ export const useAuthStore = create<AuthState>()(
       // session re-wraps a new key under the SAME master key and signs nothing out,
       // so the cached copy still opens — onto the superseded key, which opens none
       // of the rows the rotation rewrote, on every unlock and every reload.
+      //
+      // Either way a key older than this device has accepted is refused
+      // (`services/crypto/vaultKeyFloor.ts`).
       // -------------------------------------------------------------------
       unlock: async (
         masterPassword: string,
@@ -818,14 +828,8 @@ export const useAuthStore = create<AuthState>()(
         if (!user?.email) {
           throw new Error('Cannot unlock: user email is not available');
         }
-        const encryptedVaultKeyData: EncryptedVaultKeyData | null = liveVaultKey
-          ? {
-              encrypted: liveVaultKey.encryptedVaultKey,
-              iv: liveVaultKey.vaultKeyIv,
-              tag: liveVaultKey.vaultKeyTag,
-            }
-          : cachedVaultKeyData;
-        if (!encryptedVaultKeyData) {
+        const source = liveVaultKey ?? cachedVaultKeyData;
+        if (!source) {
           throw new Error('Cannot unlock: encrypted vault key data is not available');
         }
 
@@ -839,22 +843,31 @@ export const useAuthStore = create<AuthState>()(
         }
 
         let vaultKey: CryptoKey;
+        // The answer the key came from, which is a later one when the first was too old.
+        let live: VerifyUnlockResult | undefined;
         try {
-          const rawVaultKey = await cryptoService.decryptVaultKey(
-            encryptedVaultKeyData.encrypted,
-            encryptedVaultKeyData.iv,
-            encryptedVaultKeyData.tag,
-            masterEncryptionKey,
-          );
-          vaultKey = await cryptoService.importVaultKey(rawVaultKey);
-          cryptoService.clearKey(rawVaultKey);
+          const floor = await loadVaultKeyFloor();
+          if ('encryptedVaultKey' in source) {
+            ({ vaultKey, live } = await floor.openAtUnlock(
+              source,
+              masterEncryptionKey,
+              user.email,
+            ));
+          } else {
+            vaultKey = await floor.openKeptVaultKey(source, masterEncryptionKey, user.email);
+          }
         } catch (error) {
           await cryptoService.clearCryptoKey(masterEncryptionKey);
           // A live wrapper that will not open is not a wrong password (the server
           // has just accepted it), and it is never retried with the cached copy.
-          if (liveVaultKey) throw new StoredVaultKeyUnreadableError();
+          const unreadable = !isVaultKeyRefusal(error) && !isSessionOwnershipError(error);
+          if (liveVaultKey && unreadable) throw new StoredVaultKeyUnreadableError();
           throw error;
         }
+
+        // A reload forgot whose offline copy this page reads and writes. Not once another
+        // session has begun: it has set its own.
+        if (sessionEpoch() === epoch) await offlineCache.setUser(user.userId);
 
         // Still the session this unlock began for? A sign-out, here or in another tab,
         // can land while the key is being opened, and writing now would leave a vault
@@ -881,8 +894,8 @@ export const useAuthStore = create<AuthState>()(
           lockReason: null,
           // The live wrapper and its generation, from the SAME answer, so the
           // number still names the blob the key came from.
-          ...(liveVaultKey
-            ? { encryptedVaultKeyData, vaultKeyVersion: liveVaultKey.vaultKeyVersion }
+          ...(live
+            ? { encryptedVaultKeyData: liveWrapperOf(live), vaultKeyVersion: live.vaultKeyVersion }
             : {}),
         });
 
@@ -892,7 +905,7 @@ export const useAuthStore = create<AuthState>()(
         // Nor does an interrupted-rotation notice raised before: the account may
         // have finished it elsewhere, and the next failing read raises it again
         // if it still applies.
-        if (liveVaultKey) {
+        if (live) {
           useUIStore.getState().setStaleVaultKeyVersion(null);
           useUIStore.getState().setInterruptedRotationNotice(false);
           useUIStore.getState().setUnreadableEntriesNotice(false);
@@ -904,6 +917,7 @@ export const useAuthStore = create<AuthState>()(
       // -------------------------------------------------------------------
       lock: async (reason?: LockReason): Promise<void> => {
         const { vaultKey, mek, accessToken } = get();
+        const owner = sessionOwner(get());
 
         // Secure local state FIRST — before ANY network I/O — so a stalled or
         // black-holed connection can never leave the vault unlocked with
@@ -952,7 +966,7 @@ export const useAuthStore = create<AuthState>()(
         if (vaultKey) await cryptoService.clearCryptoKey(vaultKey);
         if (mek) await cryptoService.clearCryptoKey(mek);
         // Clear offline cache to prevent cross-user data leakage
-        await clearOfflineCache('lock');
+        await clearOfflineCache('lock', owner);
       },
 
       // -------------------------------------------------------------------

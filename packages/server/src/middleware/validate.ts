@@ -6,6 +6,15 @@ import { httpErrors } from '@hiprax/errors';
 type RequestLocation = 'body' | 'query' | 'params';
 
 /**
+ * How many problems a refusal names, and how long it may be. A body the parsers admit
+ * can hold tens of thousands of broken values, and nobody reads past the first few.
+ * The issues are cut BEFORE they are joined, so the text never grows with their number;
+ * the length is cut as well because ONE issue can name every key of a body.
+ */
+const MAX_REPORTED_ISSUES = 20;
+const MAX_REFUSAL_LENGTH = 2_000;
+
+/**
  * Creates an Express middleware that validates `req[location]` against the
  * provided Zod schema. On success the parsed (and potentially transformed)
  * data replaces the original value on the request. On failure a 400 Bad
@@ -19,14 +28,15 @@ export function validate(schema: z.ZodType, location: RequestLocation = 'body') 
     const result = schema.safeParse(req[location]);
 
     if (!result.success) {
-      const issues = result.error.issues.map((issue) => ({
+      const issues = result.error.issues.slice(0, MAX_REPORTED_ISSUES).map((issue) => ({
         path: issue.path.join('.'),
         message: issue.message,
       }));
 
       const message = issues
         .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
-        .join('; ');
+        .join('; ')
+        .slice(0, MAX_REFUSAL_LENGTH);
 
       next(httpErrors.badRequest(message));
       return;

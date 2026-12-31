@@ -9,12 +9,14 @@ import { UnlockScreen } from '../../src/components/auth/UnlockScreen';
 import { useAuthStore } from '../../src/stores/authStore';
 import { api, performTokenRefresh } from '../../src/services/api/client';
 import { cryptoService } from '../../src/services/crypto/cryptoService';
+import { loadVaultKeyFloor } from '../../src/lib/lazyVaultKeyFloor';
 import { logger } from '../../src/lib/logger';
 import { advanceSessionEpoch, sessionEpoch } from '../../src/lib/sessionEpoch';
 import {
   StoredVaultKeyUnreadableError,
   UnlockSessionChangedError,
 } from '../../src/services/auth/unlockFailures';
+import { loadBeforeTests } from '../support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -146,6 +148,8 @@ function axiosErrorWithStatus(status: number, message = 'Request failed'): Axios
   };
   return error;
 }
+
+loadBeforeTests(loadVaultKeyFloor);
 
 // ---------------------------------------------------------------------------
 // LoginPage
@@ -1259,7 +1263,7 @@ describe('UnlockScreen', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
@@ -1312,7 +1316,7 @@ describe('UnlockScreen', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
@@ -1513,6 +1517,35 @@ describe('UnlockScreen', () => {
     });
     // Not a wrong password: no attempt is charged for an answer it could not use.
     expect(localStorage.getItem('__hv_unlock_failed_attempts')).toBeNull();
+  });
+
+  it('hands on the binding of a bound vault key from either answer', async () => {
+    // Without it the wrapper opens under no key, which reads as a wrong password.
+    const bound = {
+      ...LIVE_VAULT_KEY,
+      vaultKeyBinding: { epochId: 'Ab-dEfGhIjKlMnOp_rStUv', generation: 3 },
+    };
+    mockUnlock.mockResolvedValue(undefined);
+    vi.mocked(api.post).mockResolvedValue({ data: { success: true, data: bound } });
+    const { unmount } = renderWithRouter(<UnlockScreen />);
+    await submitUnlock();
+    await waitFor(() => {
+      expect(mockUnlock).toHaveBeenLastCalledWith('myMasterPassword', fakeMek, bound);
+    });
+    unmount();
+
+    vi.mocked(api.post).mockResolvedValue({ data: { success: true } });
+    mockGetProfileApi.mockResolvedValue({
+      data: { success: true, data: { ...bound, vaultKeyVersion: 8 } },
+    });
+    renderWithRouter(<UnlockScreen />);
+    await submitUnlock();
+    await waitFor(() => {
+      expect(mockUnlock).toHaveBeenLastCalledWith('myMasterPassword', fakeMek, {
+        ...bound,
+        vaultKeyVersion: 8,
+      });
+    });
   });
 
   it('reads a profile with no stored generation as generation 0', async () => {

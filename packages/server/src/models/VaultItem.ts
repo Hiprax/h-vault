@@ -133,6 +133,28 @@ const vaultItemSchema = new Schema<IVaultItem>(
 
 // ----- Indexes -----
 
+/**
+ * The index the list pages are read by (`utils/listPages.ts`, which names it in a
+ * hint): the count and the ids of a page are answered from it alone, for every
+ * filter and sort the two list routes accept, without reading a row.
+ *
+ * It must hold EVERY field those routes filter or sort by, and `_id`: with one
+ * missing, the combinations that name it silently go back to reading the whole vault.
+ * `tests/list-page-reads.test.ts` walks them all, so a new filter or sort column goes
+ * in here too.
+ */
+export const VAULT_ITEM_LIST_INDEX = {
+  userId: 1,
+  deletedAt: 1,
+  updatedAt: -1,
+  _id: -1,
+  createdAt: 1,
+  itemType: 1,
+  favorite: 1,
+  folderId: 1,
+} as const;
+vaultItemSchema.index(VAULT_ITEM_LIST_INDEX);
+
 vaultItemSchema.index({ userId: 1, itemType: 1 });
 vaultItemSchema.index({ userId: 1, folderId: 1 });
 vaultItemSchema.index({ userId: 1, favorite: 1 });

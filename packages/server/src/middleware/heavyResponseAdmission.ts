@@ -13,8 +13,8 @@ const logger = createModuleLogger('heavy-response-admission');
  *
  * The mechanics are the two copies every slot holder shares
  * (`middleware/admission.ts`): the share is charged before the slot is asked for, a
- * request past the process budget WAITS (these carry no body, or one the 2 MB
- * global parser has already read, so a queued request costs a socket), and the slot
+ * request past the process budget WAITS (these carry no body, or one the
+ * default 64 KB parser has already read, so a queued request costs a socket), and the slot
  * comes back only once the response has closed AND the handler has settled. For a
  * response that is what the budget is for: Express does not cancel a handler whose
  * client left, and a download that is still reading the vault holds its memory

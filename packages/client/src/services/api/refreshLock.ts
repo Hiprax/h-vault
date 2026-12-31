@@ -95,7 +95,7 @@ function lockOptions({ signal, lockBy }: RefreshLockTerms): LockOptions {
 }
 
 /**
- * Runs `run` while holding the lock.
+ * Runs `run` while holding the browser's lock called `name`.
  *
  * Runs it directly, single-flighted per tab only, when the Web Locks API is unavailable
  * or when the lock could not be acquired (the wait timed out, or the lock manager
@@ -107,7 +107,8 @@ function lockOptions({ signal, lockBy }: RefreshLockTerms): LockOptions {
  * The two are told apart by whether `run` ever STARTED. Once it has, its request may have
  * reached the server, and nothing it throws makes it run again.
  */
-export async function withRefreshLock<T>(
+export async function withBrowserLock<T>(
+  name: string,
   run: () => Promise<T>,
   terms: RefreshLockTerms = {},
 ): Promise<T> {
@@ -116,7 +117,7 @@ export async function withRefreshLock<T>(
 
   const progress = { started: false };
   try {
-    const outcome = await locks.request(REFRESH_LOCK_NAME, lockOptions(terms), async () => {
+    const outcome = await locks.request(name, lockOptions(terms), async () => {
       progress.started = true;
       return { value: await run() };
     });
@@ -126,3 +127,7 @@ export async function withRefreshLock<T>(
     return run();
   }
 }
+
+/** {@link withBrowserLock}, with the lock every request on the sign-in cookie takes. */
+export const withRefreshLock = <T>(run: () => Promise<T>, terms?: RefreshLockTerms): Promise<T> =>
+  withBrowserLock(REFRESH_LOCK_NAME, run, terms);

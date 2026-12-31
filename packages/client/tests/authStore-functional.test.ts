@@ -271,15 +271,22 @@ describe('authStore.register', () => {
     expect(cryptoService.importVaultKey).toHaveBeenCalledWith(mockVaultKeyBuffer);
     // Raw vault key cleared after import
     expect(cryptoService.clearKey).toHaveBeenCalledWith(mockVaultKeyBuffer);
-    // encryptVaultKey called with imported CryptoKey and MEK
-    expect(cryptoService.encryptVaultKey).toHaveBeenCalledWith(mockVaultKeyCK, mockMek);
+    // encryptVaultKey called with imported CryptoKey, MEK and the epoch the account starts in
+    expect(cryptoService.encryptVaultKey).toHaveBeenCalledTimes(1);
+    const [key, mek, additionalData] = vi.mocked(cryptoService.encryptVaultKey).mock.calls[0]!;
+    expect([key, mek]).toEqual([mockVaultKeyCK, mockMek]);
+    const { vaultKeyBinding } = vi.mocked(registerApi).mock.calls[0]![0];
+    expect(vaultKeyBinding?.epochId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(new TextDecoder().decode(additionalData)).toBe(
+      `hvault/vault-key/v2|${String(vaultKeyBinding?.epochId)}|0`,
+    );
 
     // registerApi called with full payload
     expect(registerApi).toHaveBeenCalledWith({
       email: 'user@example.com',
       authHash: 'mock-auth-hash',
       encryptedVaultKey: 'encrypted-vk',
-      vaultKeyIv: 'vk-iv',
+      vaultKeyBinding: { epochId: vaultKeyBinding?.epochId, generation: 0, iv: 'vk-iv' },
       vaultKeyTag: 'vk-tag',
       kdfIterations: 600_000,
       kdfAlgorithm: 'PBKDF2',
@@ -1040,6 +1047,7 @@ describe('authStore.unlock', () => {
     encrypted: 'enc-vk-stored',
     iv: 'vk-iv-stored',
     tag: 'vk-tag-stored',
+    binding: undefined,
   };
 
   beforeEach(() => {
@@ -1162,7 +1170,12 @@ describe('authStore.unlock — the live wrapper verify-unlock answers with', () 
   // made in another session re-wraps a NEW key under the same master key, so the
   // cached one still opens — onto the superseded key, under which no row can be
   // read. The live wrapper is the account's current one.
-  const cached = { encrypted: 'enc-vk-cached', iv: 'vk-iv-cached', tag: 'vk-tag-cached' };
+  const cached = {
+    encrypted: 'enc-vk-cached',
+    iv: 'vk-iv-cached',
+    tag: 'vk-tag-cached',
+    binding: undefined,
+  };
   const live = {
     encryptedVaultKey: 'enc-vk-live',
     vaultKeyIv: 'vk-iv-live',
@@ -1339,7 +1352,7 @@ describe('authStore.lock — the reason a vault locked itself', () => {
       isLocked: false,
       vaultKey: mockVaultKeyCK,
       mek: mockMek,
-      encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },
+      encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
     });
     vi.mocked(cryptoService.decryptVaultKey).mockResolvedValue(new ArrayBuffer(32));
   });

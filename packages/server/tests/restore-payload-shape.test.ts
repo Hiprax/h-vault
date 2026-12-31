@@ -309,11 +309,38 @@ describe('F-14: a well-formed backup still restores in full', () => {
     expect(res.body.data).toMatchObject({ itemsRestored: 0, itemsSkipped: MAX_ITEMS_PER_USER });
   });
 
-  it('restores a payload with neither items nor folders as an empty restore', async () => {
-    const res = await restore('{"version":1}');
+  it.each(['{"items":[],"folders":[]}', '{"items":[]}', '{"folders":[]}'])(
+    'accepts %s, the backup of an empty vault',
+    async (data) => {
+      const res = await restore(data);
 
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ itemsRestored: 0, foldersRestored: 0 });
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ itemsRestored: 0, foldersRestored: 0 });
+      expect(await AuditLog.countDocuments({ userId: user.id, action: 'backup_restored' })).toBe(1);
+    },
+  );
+});
+
+describe('a file with neither items nor folders is no backup (SEC-12)', () => {
+  // It used to be "restored" successfully: nothing was stored, and a user who had picked
+  // the wrong file was told that their backup was back.
+  it.each([
+    ['an empty object', '{}'],
+    ['a version alone', '{"version":1}'],
+    ['another program’s file', '{"vaults":{"bank":{"password":"SENTINEL-PLAINTEXT"}}}'],
+    ['the lists one level down', '{"data":{"items":[],"folders":[]}}'],
+  ])('answers 400 for %s, before any lock, and records no restore', async (_label, data) => {
+    const lockAttempts = watchRotationLockAttempts();
+
+    const res = await restore(data);
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(
+      'Invalid backup data: it holds neither items nor folders, so it is not an H-Vault backup',
+    );
+    expect(JSON.stringify(res.body)).not.toContain('SENTINEL');
+    expect(lockAttempts()).toBe(0);
+    await nothingWritten();
   });
 });
 

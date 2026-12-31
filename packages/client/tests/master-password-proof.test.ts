@@ -8,11 +8,19 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cryptoService } from '../src/services/crypto/cryptoService';
-import type { WrappedVaultKey } from '../src/services/crypto/accountVaultKey';
+import {
+  newEpoch,
+  wrapVaultKey,
+  type WrappedVaultKey,
+} from '../src/services/crypto/accountVaultKey';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { proveMasterPassword, proveMasterPasswordForHeldKey } from '../src/lib/masterPasswordProof';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 const EMAIL = 'ada@example.com';
 const PASSWORD = 'Master-Password-1!';
+
+loadBeforeTests(loadVaultKeyFloor);
 
 let heldKey: CryptoKey;
 let wrapper: WrappedVaultKey;
@@ -20,7 +28,7 @@ let wrapper: WrappedVaultKey;
 beforeAll(async () => {
   heldKey = await cryptoService.importVaultKey(new Uint8Array(32).fill(0x11).buffer);
   const { masterEncryptionKey } = await cryptoService.deriveKeys(PASSWORD, EMAIL);
-  wrapper = await cryptoService.encryptVaultKey(heldKey, masterEncryptionKey);
+  wrapper = await wrapVaultKey(heldKey, masterEncryptionKey, newEpoch());
 });
 
 afterEach(() => {

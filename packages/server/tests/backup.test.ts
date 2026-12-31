@@ -1761,7 +1761,7 @@ describe('Backup routes', () => {
       expect(res.body.data.foldersRestored).toBe(0);
     });
 
-    it('should handle restore with missing items and folders arrays', async () => {
+    it('should refuse a restore with neither an items nor a folders array', async () => {
       const { csrfToken, csrfCookie } = await getCsrf(agent);
 
       const backupData = JSON.stringify({});
@@ -1773,9 +1773,8 @@ describe('Backup routes', () => {
         .set('Cookie', csrfCookie)
         .send({ conflictStrategy: 'skip', data: backupData });
 
-      expect(res.status).toBe(200);
-      expect(res.body.data.itemsRestored).toBe(0);
-      expect(res.body.data.foldersRestored).toBe(0);
+      expect(res.status).toBe(400);
+      expect(res.body.message).toContain('it holds neither items nor folders');
     });
 
     it('should restore items that exist in trash without duplicate error', async () => {
@@ -2071,7 +2070,8 @@ describe('Backup routes', () => {
       }).lean();
 
       // One row, and its metadata is the whole story: nothing restored, the
-      // one bad row skipped, and the reason named against its id.
+      // one bad row skipped, and how many were for which reason (never the ids,
+      // which the uploaded file chooses).
       expect(restores).toHaveLength(1);
       expect(restores[0]?.metadata).toEqual({
         itemsRestored: 0,
@@ -2079,7 +2079,7 @@ describe('Backup routes', () => {
         foldersRestored: 0,
         foldersSkipped: 0,
         conflictStrategy: 'skip',
-        itemSkipReasons: [{ itemId: badItemId, reason: 'invalid_item_type' }],
+        itemSkipCounts: { invalid_item_type: 1 },
       });
       // ...and the rejected row was not written to the vault.
       expect(await VaultItem.countDocuments({ userId: user.id })).toBe(0);
@@ -2108,7 +2108,7 @@ describe('Backup routes', () => {
         action: 'backup_restored',
       }).lean();
 
-      // The exhaustive `toEqual` is the assertion: both skip-reason keys are
+      // The exhaustive `toEqual` is the assertion: both skip-count keys are
       // absent because the metadata contains exactly these five keys and no
       // others. Checking each key for `undefined` passes on a missing row too.
       expect(restores).toHaveLength(1);
@@ -2240,12 +2240,12 @@ describe('Backup routes', () => {
       expect(res.body.data.itemsRestored).toBe(3);
     });
 
-    it('should accept restore data larger than 2MB (exceeding global body parser limit)', async () => {
+    it('should accept restore data larger than 2 MB (past the limit of the item routes)', async () => {
       const { csrfToken, csrfCookie } = await getCsrf(agent);
 
       // Create items with large encryptedData to push total payload over 2MB
-      // (the global body parser limit). This verifies the route-level 30MB parser
-      // handles the request instead of the global 2MB parser rejecting it with 413.
+      // (the most the item and import routes read). This verifies the route-level 30 MB
+      // parser handles the request instead of a smaller one rejecting it with 413.
       const items = [];
       for (let i = 0; i < 6; i++) {
         items.push({

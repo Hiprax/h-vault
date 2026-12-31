@@ -288,6 +288,24 @@ describe('a crash during a part upload', () => {
     // name, seeded now so the clock advance ages it too. The same tick that must
     // LEAVE the claimed upload alone must DELETE this — which is what proves the
     // sweep ran and discriminated, rather than simply not running.
+    //
+    // The witness row makes that deletion possible: with no `documents` row at all
+    // the sweep would refuse, taking the state for a restored database. It belongs
+    // to somebody else, has no object, and stays out of every count below.
+    const strangerId = new Types.ObjectId();
+    const witnessId = new Types.ObjectId();
+    await Document.create({
+      _id: witnessId,
+      userId: strangerId,
+      objectKey: buildObjectKey(strangerId.toHexString(), witnessId.toHexString()),
+      ...WRAPPED_DEK,
+      ...FRAMING,
+      ...SEALED_META,
+      chunkPlaintextBytes: DOCUMENT_PLAINTEXT_CHUNK_BYTES,
+      chunkCount: 1,
+      ciphertextBytes: 48,
+      plaintextBytes: 32,
+    });
     const control = buildObjectKey(user.id, new Types.ObjectId().toHexString());
     await storage.putObject(control, Buffer.alloc(16, 0x41));
     // The FINAL part of the transfer, which is the only one the framing rules let
@@ -310,7 +328,7 @@ describe('a crash during a part upload', () => {
 
     // NOTHING WAS COMMITTED. A part is not a document, and a crash during one may
     // not produce a row the account is charged for and the browser cannot open.
-    expect(await Document.countDocuments({})).toBe(0);
+    expect(await Document.countDocuments({ userId: user.id })).toBe(0);
 
     // The engine holds the part; the ledger does not know about it. This is the
     // ordering `uploadPart` claims — bytes first, ledger second — asserted from the
@@ -348,7 +366,7 @@ describe('a crash during a part upload', () => {
     expect(await storage.listMultipartUploads('u/')).toEqual([]);
     // And still no row appeared from anywhere, and no object was assembled: an
     // aborted multipart upload leaves no object behind.
-    expect(await Document.countDocuments({})).toBe(0);
+    expect(await Document.countDocuments({ userId: user.id })).toBe(0);
     expect(storage.storedKeys()).toEqual([]);
   }, 120_000);
 });

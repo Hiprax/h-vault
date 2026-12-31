@@ -204,7 +204,7 @@ describe('authApi wire contract', () => {
       deviceInfo: { userAgent: 'ua', fingerprint: 'fp' },
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
+    expectCall(mockPost, 'POST', '/auth/login', { ...payload, vaultKeyFormat: 2 }, signInConfig());
   });
 
   it('POSTs login carrying rememberMe when supplied', async () => {
@@ -214,13 +214,19 @@ describe('authApi wire contract', () => {
       rememberMe: true,
     };
     await authApi.loginApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login', payload, signInConfig());
+    expectCall(mockPost, 'POST', '/auth/login', { ...payload, vaultKeyFormat: 2 }, signInConfig());
   });
 
   it('POSTs the 2FA step to /auth/login/2fa (not /auth/2fa)', async () => {
     const payload = { tempToken: 'temp', code: '123456' };
     await authApi.login2faApi(payload);
-    expectCall(mockPost, 'POST', '/auth/login/2fa', payload, signInConfig());
+    expectCall(
+      mockPost,
+      'POST',
+      '/auth/login/2fa',
+      { ...payload, vaultKeyFormat: 2 },
+      signInConfig(),
+    );
   });
 
   it('POSTs verify-email / forgot-password / reset-password / unlock-account to their own routes', async () => {

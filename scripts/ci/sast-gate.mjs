@@ -99,8 +99,8 @@ const updatingBaseline = process.argv.includes('--update-baseline');
  * difference matters because `--update-baseline` rewrites the whole error bucket
  * from the current run. That shape is produced just as exactly by a change that
  * fixes one finding and introduces a different one in the same file under the same
- * rule, which is a live possibility here: one file carries thirteen baselined
- * `js/sql-injection` findings. The ledger cannot settle it for you either, because
+ * rule, which is a live possibility here: one file can carry several baselined
+ * findings of one rule. The ledger cannot settle it for you either, because
  * it stores only `{fingerprint, rule, file}` — the "fixed" side has no line and no
  * message left to compare against. So discriminate from the SARIF, not from the
  * shape: open the run's own report and confirm the NEW finding's line and message

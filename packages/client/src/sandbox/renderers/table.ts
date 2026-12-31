@@ -227,7 +227,7 @@ export function parseDelimited(text: string, delimiter: string): DelimitedTable 
  * The row budget is spent at the width the caller DECLARED, before that width is
  * clamped. For a parsed table the two are the same number. For one assembled by
  * hand they are not, and taking the declared width is the conservative reading:
- * a table that claims to be a hundred thousand columns wide buys two rows, and one
+ * a table that claims to be a hundred thousand columns wide buys one row, and one
  * claiming a million buys none, rather than either of them buying
  * `MAX_PREVIEW_TABLE_CELLS / MAX_PREVIEW_TABLE_COLUMNS` of them at a width it
  * never had.
@@ -237,7 +237,7 @@ export function renderTable(doc: Document, table: DelimitedTable): HTMLTableElem
   const columns = Math.min(table.columns, MAX_PREVIEW_TABLE_COLUMNS);
   // A width of zero prices a row at nothing, so the budget below would buy every
   // row in the array and each would render as an empty `<tr>` — a boundary that
-  // answers a degenerate input with 250,000 elements is not defending anything.
+  // answers a degenerate input with 100,000 elements is not defending anything.
   // `parseDelimited` never produces this shape, because a kept row always has at
   // least one field; a caller assembling the table itself can.
   if (columns === 0) return node;

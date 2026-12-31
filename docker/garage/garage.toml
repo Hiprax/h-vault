@@ -42,8 +42,9 @@ replication_factor = 1
 block_size = "8M"
 
 # Cluster RPC. Bound inside the container only; the service publishes no port and
-# sits on the `internal: true` data network, so nothing outside the stack can
-# reach either listener. The secret comes from GARAGE_RPC_SECRET.
+# sits on the `internal: true` data network, so no other machine can reach either
+# listener. Processes on the host can, unless Docker runs rootless; the secret,
+# which comes from GARAGE_RPC_SECRET, is what stops them here.
 rpc_bind_addr = "[::]:3901"
 
 [s3_api]

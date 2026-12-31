@@ -9,11 +9,13 @@ import { BrandLogo } from '../ui/BrandLogo';
 import { useAuthStore } from '../../stores/authStore';
 import { useUIStore, type SignedOutReason } from '../../stores/uiStore';
 import { getApiErrorMessage } from '../../lib/utils';
+import { VaultKeyRollbackError } from '../../services/auth/unlockFailures';
 import { accountEmailSchema } from '../../lib/accountEmail';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Label } from '../ui/Label';
 import { FormAlert } from '../ui/FormAlert';
+import { RollbackOffer } from './RollbackOffer';
 import { OtpInput } from '../ui/OtpInput';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../ui/Card';
 import { StandalonePage } from '../layout/StandalonePage';
@@ -75,6 +77,13 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  // Kept here, not in the store: a refused second factor ends that attempt, and this page
+  // goes back to the password with the offer still on it.
+  const [rollback, setRollback] = useState<VaultKeyRollbackError | null>(null);
+  const showFailure = useCallback((err: unknown, fallback: string) => {
+    setApiError(getApiErrorMessage(err, fallback));
+    setRollback(err instanceof VaultKeyRollbackError ? err : null);
+  }, []);
   // Shown under EVERY refused sign-in (a 401), never only under some: during a
   // lockout the server answers a right and a wrong password identically, so the
   // owner cannot be told "your account is locked" without telling a guesser the
@@ -96,7 +105,11 @@ export function LoginPage() {
   const handleLogin = async (values: LoginFormValues) => {
     setIsSubmitting(true);
     setApiError(null);
+    setRollback(null);
     setUnlockHint(false);
+    // A code left from an attempt that ended is spent.
+    twoFactorForm.reset();
+    setOtpValue('');
     try {
       await login(values.email, values.masterPassword, values.rememberMe);
       // If 2FA is required the store sets twoFactorRequired=true and we stay
@@ -109,7 +122,7 @@ export function LoginPage() {
         void navigate('/vault', { replace: true });
       }
     } catch (err) {
-      setApiError(getApiErrorMessage(err, 'Login failed. Please try again.'));
+      showFailure(err, 'Login failed. Please try again.');
       setUnlockHint(isAxiosError(err) && err.response?.status === 401);
     } finally {
       setIsSubmitting(false);
@@ -131,7 +144,7 @@ export function LoginPage() {
       await verify2fa(values.code);
       void navigate('/vault', { replace: true });
     } catch (err) {
-      setApiError(getApiErrorMessage(err, 'Invalid code. Please try again.'));
+      showFailure(err, 'Invalid code. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -148,11 +161,11 @@ export function LoginPage() {
       await verify2fa(otpValue);
       void navigate('/vault', { replace: true });
     } catch (err) {
-      setApiError(getApiErrorMessage(err, 'Invalid code. Please try again.'));
+      showFailure(err, 'Invalid code. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
-  }, [otpValue, verify2fa, navigate]);
+  }, [otpValue, verify2fa, navigate, showFailure]);
 
   /* ---- 2FA view ---- */
   if (twoFactorRequired) {
@@ -319,6 +332,12 @@ export function LoginPage() {
             )}
 
             {apiError && <FormAlert message={apiError} />}
+            <RollbackOffer
+              refusal={rollback}
+              onAccepted={() => {
+                setApiError(null);
+              }}
+            />
             {unlockHint && (
               <p className="text-sm text-[hsl(var(--muted-foreground))]">
                 If this keeps failing, check your inbox for an unlock link.

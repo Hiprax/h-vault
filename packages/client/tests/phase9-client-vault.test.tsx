@@ -136,6 +136,7 @@ import {
 } from '../src/services/api/vaultApi';
 import { VaultItemDetail } from '../src/components/vault/VaultItemDetail';
 import type { IVaultItemResponse } from '@hvault/shared';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -207,6 +208,8 @@ function unlock(): void {
 function lock(): void {
   useAuthStore.setState({ vaultKey: null });
 }
+
+loadBeforeTests(() => import('../src/components/vault/VaultList'));
 
 beforeEach(() => {
   vi.clearAllMocks();

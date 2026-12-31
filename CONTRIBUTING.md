@@ -332,10 +332,12 @@ because the obvious way past each of them is the wrong one.
   itself. Note what it adds over `property`, which also runs two zones: that gate's config
   includes `tests/property/**` and nothing else, so until this one existed roughly 7,400 of
   this repository's tests had only ever been executed where local time and UTC agree.
-- **`secrets-full`** scans the working tree and **every blob in git history**. A finding in
+- **`secrets-full`** scans the working tree and the **whole git history**. A finding in
   history is already compromised: it is in every clone and every fork, and no later commit
   takes it back. **Rotate the credential first.** Rewriting history is optional cleanup
-  afterwards, never the fix.
+  afterwards, never the fix. The scanner says where a match is and never prints or stores the
+  text of the line. Outside its exclusion list, text files are read whatever their size; binary
+  files are not, and each one is named.
 - **`gitleaks`** reads the same history with gitleaks' own rule set, several hundred
   provider-specific patterns, so a real finding is answered the same way: rotate first. A
   finding that is genuinely a test fixture is allowlisted in exactly one way: its
@@ -441,6 +443,32 @@ SECURITY.md; those are not pins this procedure moves.)
 
   Check the new index still lists `linux/amd64` and `linux/arm64`. A new scanner can report
   different findings, so re-run `npm run ci:docker` before committing.
+
+- **The four base images.** Node and Nginx (`docker/Dockerfile`), MongoDB
+  (`docker/mongo.Dockerfile` and `docker-compose.dev.yml`, always together) and Garage
+  (`docker/garage.Dockerfile` and both compose files, always together) are pinned the same way,
+  and their digest alone does not tell you that a pin is current. When a publisher drops a
+  tag, the registry keeps answering with its last build, so inspecting it reports the same
+  digest for ever and the pin looks up to date while security releases pass it by. For each
+  image, therefore, also:
+  - compare the version **inside** the image with the vendor's newest release of that line;
+  - check that the publisher still builds that variant (its list of supported tags), and
+    move to one it does build if not.
+
+  ```bash
+  docker run --rm --entrypoint node  <node reference>   --version     # nodejs.org/en/blog
+  docker run --rm --entrypoint mongod <mongo reference> --version     # MongoDB 8.0 release notes
+  docker run --rm --entrypoint nginx <nginx reference>  -v            # nginx.org/en/CHANGES-1.30
+  docker run --rm --entrypoint /garage <garage reference> --version   # Garage's releases
+  ```
+
+  A security release is taken without waiting two weeks. `docker-hardening.test.ts` holds a
+  floor for Node's Alpine variant and for Nginx, and a list of superseded MongoDB digests:
+  raise the floor, or add the digest you replace, in the same commit. MongoDB's image is
+  built but not scanned by `npm run ci:docker`, so its release notes are the only warning.
+  Garage cannot be downgraded after some upgrades: read its release notes first. Then run
+  `npm run ci -- --only=build,docker,smoke,sandbox,deploy`; only `deploy` starts the stack on
+  the new images.
 
 - **A downloaded binary.** Change its `*_VERSION` and its checksum line together; a
   version bumped alone fails the checksum on purpose. Take the hash from the checksum file
@@ -560,7 +588,8 @@ gate.
   touches an uploaded file — the markdown pipeline, the HTML sanitizer, the highlighter,
   Prettier, the JSON repairer — lives under `packages/client/src/sandbox/`, which is built
   by its **own** Vite config into `sandbox-assets/` and runs inside an `<iframe
-sandbox="allow-scripts">` with an opaque origin and its own `connect-src 'none'` policy.
+sandbox="allow-scripts">` with an opaque origin and its own `connect-src 'none'` policy
+  (which does not cover WebRTC, so never describe the frame as cut off from the network).
   Two rules follow, and both fail quietly rather than loudly if you break them. The two
   module graphs must share no chunk, so never import an app module from `src/sandbox/` or a
   sandbox module from the app — the separate build is what makes that structural, and a

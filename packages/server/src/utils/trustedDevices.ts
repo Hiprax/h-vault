@@ -8,8 +8,9 @@ import { TrustedDevice } from '../models/TrustedDevice.js';
  * This is the single choke point every trusted-device revocation trigger calls
  * (§1.5 of the remember-me plan). The non-endpoint triggers are: password reset,
  * change-password, 2FA enable, 2FA disable, regenerate-backup-codes, logout-all,
- * the `refresh` reuse-detection branch, and BOTH branches of `cascadeDeleteUser`;
- * the explicit "revoke all trusted devices" endpoint is the ninth. Centralising
+ * the `refresh` reuse-detection branch, BOTH branches of `cascadeDeleteUser`, and the
+ * operator's `end-sessions` command; the explicit "revoke all trusted devices"
+ * endpoint is one more. Centralising
  * the delete here means a second construction path can never silently skip the
  * hook — a class of bug this codebase has repeatedly been bitten by.
  *
@@ -21,10 +22,13 @@ import { TrustedDevice } from '../models/TrustedDevice.js';
  * the revocation commits or aborts atomically with the rest of the operation
  * (e.g. the transactional cascade delete or change-password); omit it otherwise.
  *
+ * `userId` is one account, or `{ $in }` of accounts that are already erased (the hourly
+ * sweep of what a racing request left behind).
+ *
  * @returns the number of trusted-device records removed.
  */
 export async function revokeTrustedDevices(
-  userId: mongoose.Types.ObjectId | string,
+  userId: mongoose.Types.ObjectId | string | { $in: string[] },
   session?: mongoose.ClientSession,
 ): Promise<number> {
   const result = await TrustedDevice.deleteMany({ userId }, session ? { session } : {});

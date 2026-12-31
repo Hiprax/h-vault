@@ -1,5 +1,7 @@
 /**
- * The browser's Web Locks, for one lock: jsdom has none. First come, first served, and
+ * The browser's Web Locks: jsdom has none. What it reports is about ONE lock, the sign-in
+ * cookie's unless a suite names another; any other lock is granted beside it, as the
+ * browser does, by a set of its own. First come, first served, and
  * the option rules the browser enforces (measured in Chromium): `ifAvailable` runs the
  * callback with `null` when the lock is taken, cannot be combined with `signal`, and an
  * aborted `signal` ends the wait without ever running it.
@@ -15,6 +17,10 @@ export class FakeLocks {
   /** Whether each callback that ran held the lock, in order. */
   readonly ran: ('held' | 'without')[] = [];
   private busy = false;
+  private readonly others = new Map<string, FakeLocks>();
+
+  constructor(private readonly name = 'hv-token-refresh') {}
+
   private readonly queue: (() => void)[] = [];
 
   /** Somebody holds the lock right now. */
@@ -41,11 +47,12 @@ export class FakeLocks {
     return { request: this.request } as unknown as RefreshLocks;
   }
 
-  private readonly request = async (
-    _name: string,
-    options: Options,
-    run: Run,
-  ): Promise<unknown> => {
+  private readonly request = async (name: string, options: Options, run: Run): Promise<unknown> => {
+    if (name !== this.name) {
+      const other = this.others.get(name) ?? new FakeLocks(name);
+      this.others.set(name, other);
+      return other.request(name, options, run);
+    }
     this.asked.push(options);
     const { signal, ifAvailable } = options;
     if (signal && ifAvailable) throw new DOMException('Not both', 'NotSupportedError');
@@ -56,7 +63,7 @@ export class FakeLocks {
     await this.turn(signal);
     this.ran.push('held');
     try {
-      return await run({ name: _name, mode: 'exclusive' });
+      return await run({ name, mode: 'exclusive' });
     } finally {
       this.next();
     }

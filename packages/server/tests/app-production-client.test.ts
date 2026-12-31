@@ -416,6 +416,65 @@ describe('the production block mounts the client and the isolated document', () 
     expect(nonceOf(first.text)).not.toBe(nonceOf(second.text));
   });
 
+  describe('a content-hashed file that is not in the build is a 404 nobody may keep', () => {
+    // The host nginx of a PM2 deployment puts a one-year immutable lifetime on every
+    // successful answer under `/assets/`. While Express answered a missing file with
+    // the application shell and 200, a browser that asked for a chunk of another
+    // release (a tab open across an update, a half-finished copy) stored that HTML
+    // under the chunk's address for a year.
+    //
+    // nginx picks that location by the DECODED and normalised address and passes the
+    // raw one on, so every spelling below reaches Express with the lifetime waiting.
+    const MISSING = [
+      ['an application chunk', '/assets/gone-abc123.js'],
+      ['a viewer chunk', '/sandbox-assets/gone-abc123.js'],
+      ['the directory itself', '/assets/'],
+      ['a percent-encoded letter', '/%61ssets/gone-abc123.js'],
+      ['a percent-encoded slash', '/assets%2Fgone-abc123.js'],
+      ['a doubled slash', '//assets/gone-abc123.js'],
+      ['dot segments that end inside the directory', '/vault/../assets/gone-abc123.js'],
+      // Valid for nginx, which decodes bytes, and an error for `decodeURIComponent`.
+      ['a byte that is no UTF-8', '/assets/gone-%E0.js'],
+      ['a query behind it', '/assets/gone-abc123.js?v=2'],
+    ] as const;
+
+    it.each(MISSING)('refuses %s (%s)', async (_what, url) => {
+      const response = await request(app).get(url);
+
+      expect(response.status).toBe(404);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['content-type']).toMatch(/^text\/plain/);
+      expect(response.text).toBe('Not Found');
+    });
+
+    it('refuses a HEAD the same way, without a body', async () => {
+      const response = await request(app).head('/assets/gone-abc123.js');
+
+      expect(response.status).toBe(404);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.text ?? '').toBe('');
+    });
+
+    it('still serves a file that is there, without the refusal and its no-store', async () => {
+      const response = await request(app).get('/sandbox-assets/sandbox-abc123.js');
+
+      expect(response.status).toBe(200);
+      expect(response.text).toBe(SANDBOX_ASSET_BODY);
+      expect(response.headers['cache-control']).not.toContain('no-store');
+    });
+
+    it.each([
+      ['a route whose name only begins the same way', '/assetsfoo'],
+      ['a deeper path that merely contains the name', '/vault/assets/x'],
+      ['dot segments that leave the directory', '/assets/../vault'],
+    ])('leaves %s to the application (%s)', async (_what, url) => {
+      const response = await request(app).get(url);
+
+      expect(response.status).toBe(200);
+      expect(response.text).toMatch(/<script nonce="[^"]+"/);
+    });
+  });
+
   it('leaves /api/ to the API rather than answering it with the shell', async () => {
     // The catch-all is `/^(?!\/api\/).*/`. Without that negative lookahead every
     // unmatched API path would answer 200 with an HTML document, and a client

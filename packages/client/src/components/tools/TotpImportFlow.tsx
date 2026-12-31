@@ -129,7 +129,8 @@ export function TotpImportFlow({ onStartOver }: TotpImportFlowProps) {
             name: parsed.value.account,
             issuer: parsed.value.issuer,
             algorithm: parsed.value.algorithm,
-            digits: parsed.value.digits === 8 ? 8 : 6,
+            digits: parsed.value.digits,
+            period: parsed.value.period,
             counter: parsed.value.counter,
           },
         ]);
@@ -287,6 +288,7 @@ export function TotpImportFlow({ onStartOver }: TotpImportFlowProps) {
       }
       const text = buildExportText();
       const name = `google-authenticator-import-${new Date().toISOString().slice(0, 10)}.txt`;
+      let followed = false;
       await useDocumentsStore.getState().startUpload({
         source: new Blob([text], { type: 'text/plain' }),
         name,
@@ -302,7 +304,10 @@ export function TotpImportFlow({ onStartOver }: TotpImportFlowProps) {
         // The upload can take a while on a slow or dropping connection, and it
         // rides that out on its own; say where to follow it rather than leave a
         // button reading "Saving" with no explanation.
+        // Once: an upload that has to be started again registers a second time.
         onRegistered: () => {
+          if (followed) return;
+          followed = true;
           setDocumentRegistered(true);
           toast({
             title:

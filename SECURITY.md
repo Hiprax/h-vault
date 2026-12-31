@@ -125,15 +125,15 @@ security posture, not a disclaimer.
   `Referer`. The page reads it, removes it from the address bar (so the session-history entry
   and a later bookmark no longer hold it; a browser's own record of visited URLs may still hold
   the link as first opened, on that device only) and sends it in the body of one POST, where the
-  request logger masks it. **For this release only**, a link mailed before it, with the token in the query
-  string, is still accepted and stripped the same way; a request for such a link has already
-  put that token in the logs, and it stays usable there until it expires (a day for a verification link, an hour for a
-  reset or unlock link) or is used.
+  request logger masks it. A link in the older form, with the token in the query string, is no longer
+  accepted: the page removes the token from the address bar and sends nothing.
 - **Going round the proxy, and deployments that silently run with their brakes off.** Outside
   Docker the server listens on `127.0.0.1` unless `HOST` says otherwise, so on the PM2 path only
   processes on the same machine (the local Nginx among them) can reach it, and the documented
   `TRUST_PROXY=loopback` trusts that proxy by its address rather than by a hop count a direct
-  client could exploit to choose its own address. Two misconfigurations are detected rather than
+  client could exploit to choose its own address. A process on that same machine has a loopback
+  address as well, so it can go round Nginx and state any client address it likes, for the rate
+  limits and the audit log alike: only run the application where you trust the local accounts. Two misconfigurations are detected rather than
   guessed at: a start in development mode (`NODE_ENV` unset or `development`: every rate limit
   off, weaker cookies) and a production server receiving proxied requests from a local or private
   address with `TRUST_PROXY` unset or `0` (every client sharing one rate-limit bucket and audit
@@ -145,7 +145,18 @@ security posture, not a disclaimer.
   PM2's cluster mode each worker keeps its own gauge.
 - **Credential stuffing and online guessing.** Rate limiting, account lockout with progressive
   delays, and 2FA — with the lockout and 2FA paths deliberately built so they do not leak
-  whether an account exists. **Each factor has its own lockout.** Ten wrong passwords lock the
+  whether an account exists (registering an address can still tell; see _What it cannot protect
+  against_). **An attempt is counted before it is checked.** The count goes up
+  first, in one database write, and is taken back if the password or code turns out right, so
+  guesses sent at the same moment share one budget like guesses sent one after another. Two
+  costs are accepted: when the wrong passwords already counted and the sign-ins being checked at the
+  same moment together exceed ten, a right password among them can be refused as if it were wrong
+  (after a lockout that has only been waited out, two at once are enough); and a server that stops
+  between the two writes leaves one attempt counted.
+  **A sign-in does not show in the delay.** The delay follows the tries at an address that were
+  refused as a wrong password, whether or not the address is registered, and ends 15 minutes after
+  the last one: no sign-in shortens it, and a browser with a live device proof for the account
+  neither waits nor adds to it. **Each factor has its own lockout.** Ten wrong passwords lock the
   password step; ten wrong two-factor codes, counted at every place a code is checked (the 2FA
   sign-in step, turning 2FA off, regenerating backup codes, deleting the account), lock the
   second-factor step. A wrong password never counts against the second factor and a wrong code
@@ -283,17 +294,49 @@ security posture, not a disclaimer.
   replay is recorded even when replays race: the same value replayed twice at once records one
   entry, and two different spent values of one sign-in replayed at the same moment can record one
   each; an entry's counts may miss what a replay racing it revoked first. What can still leave no
-  entry: a failure to write the audit row itself (it is logged), and every session of the account
-  being ended by another request at that very moment (log out everywhere, a password reset or
-  change), which removes the spent values before the replay can claim one. On a database without
-  transactions (a standalone MongoDB behind PM2), a refresh of the same sign-in that completes at
-  that very moment can keep its new session. A spent value is
-  remembered for 7 days; one presented later is simply refused, with no entry and nothing revoked.
+  entry: a failure to write the audit row itself (it is logged), and the spent values being gone
+  because the sign-in was ended first, by the owner or by whoever holds the copy (next point). A
+  spent value is remembered for 7 days unless that happens; one presented after it is forgotten is
+  simply refused, with no entry, no mail and nothing revoked.
   An access token already issued to the copy is not revoked: it keeps working until it expires
   (`JWT_ACCESS_EXPIRY`, five minutes by default).
+- **Ending a session ends all of it.** A session changes its cookie at every renewal, so what is
+  ended is the sign-in and not one cookie, including a session that has renewed since the page was
+  read and one that is renewing at that very moment.
+  - **Revoking an entry** on the Sessions page ends that sign-in and no other. **Signing out** ends
+    the browser's own sign-in, together with any copy of its cookie that has been renewed elsewhere.
+  - **"Log out everywhere" and turning two-factor sign-in on or off** end every other sign-in. They
+    spare the browser that asks, but only while its own cookie is unspent: if a copy of that cookie
+    has been renewed elsewhere, the copy's session ends with the rest, and the browser's next
+    renewal is reported as a stolen session, as above.
+  - **A password change and a reset** end every session, the asking browser's included.
+  - **The operator's command `end-sessions`** ends every session of one account or of all, together
+    with trusted devices, device proofs and sign-ins waiting for a second factor, and leaves one
+    entry in the audit log of each account. New JWT secrets do not do that: they end access tokens,
+    not sessions. It belongs into every restore of a database dump, because a dump brings back the
+    sessions of its day, those ended since included (README, "Restore").
+
+  Ending a sign-in also forgets its spent cookies, and with them the means to recognise a copy
+  later. So a sign-in that a copy had been renewed from, once it is signed out or revoked, is over
+  for the copy as well, but no theft is reported, whoever ended it: the audit log then shows only
+  the sign-out or the revocation, and trusted devices and device proofs stay as they were. One
+  spent cookie is kept, so that the report still comes: the asking browser's own, when it ends
+  the copy's session from the Sessions page, with "log out everywhere" or by turning two-factor
+  sign-in on or off. If you were signed out and cannot say why, look at the audit log, and change
+  your master password if it shows a sign-out or a revocation that was not yours.
+
+  What else remains: a copy of the asking browser's cookie that has not been renewed yet, or whose
+  renewal is still under way, is spared with that browser by "log out everywhere" and by turning
+  two-factor sign-in on or off. It stays usable until the browser next renews, which is then
+  reported as above when the copy was renewed first, within the 7 days a spent value is remembered. A sign-in that read the account just before
+  two-factor sign-in was turned on, and completes just after, keeps its session. If another tab
+  renews the session in the very moment you ask, the asking browser can be signed out as well and
+  signs in again. Access tokens already issued work until they expire; only a password change or a
+  reset ends them at once.
+
 - **Signing out beside a second account.** All tabs of a browser profile share one refresh cookie,
   so after a second account signs in from another tab the cookie is that account's session. A
-  sign-out deletes a session only when it belongs to the account signing out; when the cookie is
+  sign-out ends a session only when it belongs to the account signing out; when the cookie is
   another account's, that session and both cookies are left as they are. The other tabs are told
   which account signed out by a hash of its id, and only that account's tabs sign out. The first
   account's own session then stays valid on the server until it expires, although the browser no
@@ -332,7 +375,7 @@ security posture, not a disclaimer.
   account**, oldest removed first: an hourly maintenance job trims every account back to the cap,
   and the server also trims an account on every hundredth such entry, so an account can sit above
   the cap by at most about an hour of its write ceilings (longer only on an instance so large that
-  one pass over every account takes more than its ten-minute budget). A run of identical metadata-only edits (a
+  one pass over every account takes more than its nine-minute budget). A run of identical metadata-only edits (a
   favourite toggled, a folder moved or reordered) from one address and user agent, each within a
   minute of the last, is recorded as one entry with a count; an edit that changes an item's or a
   folder's encrypted contents always gets an entry of its own, and edits from two different
@@ -350,11 +393,22 @@ security posture, not a disclaimer.
   a day), imports (60 per 15 minutes, 5,760 a day), backup downloads (10 per 15 minutes, shared
   with the other heavy operations, 960 a day), backup restores and failed password checks (one
   budget of 10 per 15 minutes, 960 a day) and failed unlocks (5 per 5 minutes, 1,440 a day): about
-  95,500 entries a day at most. Anyone who knows the master password can also write sign-in
+  95,500 entries a day at most. Their details hold only short fixed words, setting names, counts or an id, and the
+  browser's user agent is cut at 512 characters, so such an entry takes about half a kilobyte with an
+  ordinary browser and about 2 KB at most: about 50 MB a day, 200 MB at worst, before the database's
+  compression and its indexes. Anyone who knows the master password can also write sign-in
   entries, and those are limited per client address (20 per 15 minutes), not per account, so an
   attacker who holds the password and many addresses can grow an account's log further. Both are
   stated here rather than closed: capping them would mean trimming records of how the account was
   used.
+
+  How large one entry can be is limited as well: its details take at most 8,192 bytes, and larger
+  ones are replaced by a note that they were left out, with the item or folder the entry is about
+  if it names one. A restore records how many entries it skipped for each reason, and no text from
+  the uploaded file. Earlier versions listed every skipped entry, some of them with whatever id the
+  file gave them, which could make one audit entry as large as 16 MB. The audit log page still
+  shows those audit entries, without the lists; the lists stay in the database until the retention
+  period ends.
 
 - **One account reading or changing another's data.** Every route that takes an id scopes its query
   to the authenticated user, and that is asserted **exhaustively rather than by sampling**: the
@@ -369,9 +423,11 @@ security posture, not a disclaimer.
   that narrowing has exactly one definition that every reader goes through. A cookie the server
   cannot read behaves **exactly as an absent one**, everywhere: not as a server error, and not as a
   distinguishable rejection that would confirm the probe was understood.
-- **Backup theft.** Emailed and downloaded backups carry no plaintext: every row in them is
-  ciphertext under the vault key, and the copy of that vault key they carry for a
-  cross-account restore is sealed under a _separate_ backup password. The file also carries the
+- **Backup theft.** Emailed and downloaded backups carry no name or content of an entry, and no
+  folder name, in readable form: those are ciphertext under the vault key, and the copy of that vault
+  key they carry for a cross-account restore is sealed under a _separate_ backup password. Tags, entry
+  types, favorites, dates and the folder structure are readable in the file, as they are in the
+  database (see _Metadata_ below). The file also carries the
   vault key sealed under your master key, so whoever holds a copy can attack either password
   offline (see _A weak master or backup password_): a backup file is as strong as the weaker of
   the two. A backup you
@@ -389,6 +445,10 @@ security posture, not a disclaimer.
 - **A stolen session redirecting your backups.** Where mailed backups go changes only with your
   master password, and no address other than your own receives one before it has confirmed; see
   [Where mailed backups go](#where-mailed-backups-go).
+- **The wrong file.** A file that holds no list of items or folders is no backup, and the page
+  refuses it as soon as it is read, before anything is sent. Of any other, the page sends the version, the date and the fields
+  of each item and folder that a restore stores, each by name, so readable text somebody added to
+  the file as a field of its own never leaves the browser.
 - **Tampered backup files.** Restore rejects dangling and self-referential folder links,
   and breaks any folder cycle a malicious file plants. It also checks the integrity
   signature before anything is sent — but the sentence that matters is **which key it is
@@ -417,7 +477,7 @@ security posture, not a disclaimer.
   server over an authenticated session, so a server that is itself hostile is outside what
   this defends — see the first bullet under "What it cannot protect against". And the whole
   control is **client-side** by necessity, because the restore request carries only a
-  conflict strategy, the rows and the vault-key generation, and a server that cannot see
+  conflict strategy, the rows, the file's version and date, and the vault-key generation, and a server that cannot see
   your backup password cannot verify a signature keyed from it. What it protects is a file
   you were handed; what it does not protect is an account whose credentials someone else is
   already driving the API with.
@@ -489,8 +549,11 @@ security posture, not a disclaimer.
   attempts, now ten, one budget with every request that re-checks the master password), but the
   limit ran **after** the body had been read, so it bounded how many were
   answered rather than how many were buffered. The limit now runs first, and the process
-  admits only **two** of these requests at a time, sized against the container's measured
-  memory, with the rest waiting before their body is read. **One account may hold one** of
+  admits only **two** of these requests at a time, with the rest waiting before their body is
+  read. What one of them can cost is bounded as well, before it is parsed (next point), because the
+  memory a body takes depends more on how many values it holds than on its length. Two of them at
+  those limits, beside many smaller requests at theirs, fit the memory the Docker stack gives the
+  application; a gate that runs before every push sends such a mix to the built server. **One account may hold one** of
   those two, so one account's request that declares a length and sends nothing cannot keep
   every other account from restoring or rotating. **Two accounts acting together can**: each
   holding one slot with a body it never finishes sending, they keep everyone else waiting for
@@ -500,6 +563,24 @@ security posture, not a disclaimer.
   given back only when the operation has **finished**, not when the connection closes: the
   server keeps working on a request whose client has gone away, and releasing its slot at
   that point would let one account keep many of them in memory at once by disconnecting.
+- **Anyone exhausting the server's memory with requests.** What a JSON body costs once it
+  is read depends on how many values it holds more than on its length, and the parser runs
+  before sign-in. So the server decompresses no request body, reads JSON only as UTF-8, and
+  counts its nesting, objects, arrays and commas **before** parsing it, refusing a body past the
+  limits of its route; the backup file inside a restore is counted the same way. A list in a request that is
+  longer than its limit is refused before its entries are read, and a restored entry whose
+  lists are too long is skipped the same way. A field named
+  by a number, which can cost far more memory than its length, is refused in JSON, forms and
+  queries. From a sender who is not signed in, the server parses no body of more than **64 KB**.
+  Restores, key rotations and document parts are larger and have slots of their own (above).
+  Creating or updating an entry, an import, and deleting unreadable entries may take up to 2 MB:
+  they are read only after sign-in and the rate limit, and above 64 KB only in one of **twelve**
+  slots per process, at most **three** per account. The largest body of every kind a full
+  account produces is tested to fit. What this leaves: four accounts together that send large
+  bodies slowly can hold all twelve slots until the receive deadline
+  (`HTTP_REQUEST_TIMEOUT_MS`), which delays other accounts' large saves and imports; requests
+  of up to 64 KB are not affected. And it bounds what each request costs, not how many arrive:
+  that remains the reverse proxy's job.
 
 ### What it cannot protect against
 
@@ -517,9 +598,15 @@ security posture, not a disclaimer.
   derived from your master password is held by the browser as non-extractable, so such
   script can use it while the vault is unlocked but cannot read it out. That matters because
   a vault-key rotation seals the new vault key under that same key, so a copy of it would
-  open every later vault key until the master password changed; a copy of the vault key
-  itself is retired by a rotation. Script still present when you next unlock can capture the
-  master password as you type it and derive the key again.
+  open every later vault key until the master password changed. A copy of the vault key itself
+  opens nothing that is written after a rotation, with one exception (and unless a device goes on
+  using that key, or is brought back to it, see
+  [below](#an-earlier-vault-key-put-back-by-the-server)). A document keeps its own key for as long as
+  it exists, and a rotation only seals that key again under the new vault key: somebody who also has
+  an earlier copy of the document's sealed key can open its name, tags and note as they are edited
+  later. And the copied vault key still opens whatever was sealed before the rotation, wherever a
+  copy of that was kept. Script still present when you next unlock can capture the master password as
+  you type it and derive the key again.
 - **A hostile server rearranging your vault items, beyond what the binding refuses.** A vault
   item's name, its contents, each of its previous passwords and a folder's name are each sealed
   with AES-256-GCM, and every one of them the app writes is sealed to the entry and the field it
@@ -543,14 +630,31 @@ security posture, not a disclaimer.
     entry bound, under the key you already have; but a server that kept copies of the unbound
     versions (an earlier database snapshot, a downloaded backup) can still present them, because
     they are genuine ciphertext under that same key. **Rotating the vault key** also writes every
-    entry bound, and in addition makes every copy from before it useless, since none of them
-    opens under the new key. Rotate when it matters to you that no older copy can be substituted.
+    entry bound, under a new key that opens no copy made before it. A server that put back the
+    earlier vault key as well could still present such copies; a device that has accepted the new
+    key refuses that (see
+    [An earlier vault key put back by the server](#an-earlier-vault-key-put-back-by-the-server),
+    which also says where that protection ends). When it matters to you that no older copy can be
+    substituted, rotate, and unlock once on each of your devices afterwards.
   - **Plain metadata.** Which folder an entry is in, its tags, whether it is a favorite and when
     each previous password was replaced are stored in the clear (see _Metadata_ below), so a server
     can change them.
 
+  **Documents have limits of the same kind.** The server can put back an earlier version of a
+  document's sealed details (its name, tags and note), and it can leave a document out of the list
+  altogether. It cannot change the file. Nor can it show another document's
+  file under this name, as long as it gave each document an id of its own when it was uploaded.
+
   An entry you did not change but that now reads differently, or says it cannot be read, is
   something to check against a backup rather than something to trust.
+
+- **A server that chooses the salt when a session is resumed.** Your e-mail address is the salt of
+  the key derived from your master password. At a sign-in you type it. When the app is opened again
+  on a remembered session, it takes the address from the account the server describes, and the
+  unlock after that uses it. A hostile server can therefore give many accounts one salt and test a
+  guess against all of them at once. A single guess costs it as much as before, because the number of
+  rounds is fixed in the app and never read from the server, and a strong master password stays out
+  of reach either way.
 
 - **A weak master or backup password.** The master password is the root of the entire key
   hierarchy. The database holds your vault key sealed under a key derived from it (and a bcrypt
@@ -562,11 +666,45 @@ security posture, not a disclaimer.
   password, with a random salt for the backup password). That raises the cost of every guess; it
   does not rescue a guessable password. Use a long, unique master password and a different,
   equally strong backup password.
+- **A password typed in another way.** The master and the backup password are used exactly as they
+  arrive from the keyboard. Some letters, such as an accented one, can be written in two ways that look
+  the same on the screen, and another keyboard or operating system may send the other one; the
+  password is then refused although it looks right. The app does not convert between them, because
+  that would change the keys of existing accounts. If you use several devices, prefer characters that
+  every keyboard has.
 - **A lost master password.** The server cannot decrypt the vault for you, by design, and a
   reset keeps your entries but not the key that opens them. The one way back is the backup
   password, and only if encrypted backups were set up before the reset (see
   [After a master password reset](#after-a-master-password-reset)). The file encryption tool's
   password and the backup password themselves have no recovery path at all.
+- **Someone who controls your mailbox.** A password reset asks for the link that was mailed and
+  nothing else; two-factor sign-in is not checked at that point. It does not open the vault, because
+  the old vault key does not open with the new password, and a sign-in afterwards still asks for the
+  second factor where one is set up. (Without one, they can also sign in and delete what is stored.)
+  And it ends every session and leaves your entries unreadable, for you too. If encrypted backups
+  were set up before, the backup password usually recovers them (see
+  [After a master password reset](#after-a-master-password-reset)). Protect the mailbox as well as the vault, and set up encrypted backups.
+- **Someone finding out whether an address has an account.** The answers to a registration, a sign-in
+  with a wrong password, a password reset and a request for a new verification mail do not depend
+  on whether the address is registered. One way round remains: whoever registers an address and then
+  signs in with the password they chose is told to verify the e-mail address if the address was
+  new, and is refused like any wrong password if it was not. The hint is kept because new users need
+  it. Each try counts against the sign-in limit of the sender's network address and, unless the
+  address is outside the domains the server admits, sends a mail to it. A try on a new address
+  inside them also leaves an account that is never verified (removed later, see
+  [below](#accounts-whose-address-is-never-verified)). Response times are made similar, not
+  proven equal. With `REGISTRATION_MODE` set to `closed` or `invite`, a stranger cannot do this.
+- **Another website under your domain.** A host under the same registrable domain
+  (`other.example.org` beside `vault.example.org`) can set cookies for the whole domain, and the
+  app's cookie names do not carry the `__Host-` prefix that would make a browser refuse them. Such a host
+  can therefore disturb sign-in in a browser that visits it, until the cookies are cleared. It gets no
+  access to a session, a key or a vault that way. Run H-Vault under a domain whose other hosts you
+  trust.
+- **A browser that still runs an earlier version.** The app is installed in the browser and keeps
+  working from its own copy. After the server is updated, a security fix in the browser code reaches
+  a person only when they accept the "Update available" message, or close every tab of the app and open
+  it again after the new version was downloaded. The server refuses an outdated page only where the
+  data formats differ. After an update that names a security fix, tell your users to accept it.
 - **Malware on the device.** A keylogger, a hostile browser extension, or an attacker with
   the unlocked machine defeats any password manager.
 - **Metadata.** The server necessarily learns what it must in order to function, and stores
@@ -625,6 +763,53 @@ security posture, not a disclaimer.
   of proxies actually in front of the app, secrets committed to a repository, or a missing
   TLS certificate will undo the guarantees above. The deployment checklist in the README
   exists for this reason.
+
+### Known gaps
+
+These are open. They are listed so that nobody has to find them out, and none of them is described
+elsewhere in this document as closed.
+
+- **A save from an older copy undoes a newer one.** When the same entry is open on two devices or in
+  two tabs, the later save wins, even if it was made from a copy that did not have the other's
+  change yet. The earlier change, a new password included, is then gone without a message, and is not in the
+  entry's history either. The same holds for the name of a folder, for the name, tags and note of a document, and
+  for an import that overwrites entries. Nobody else can use this against you. Reload an entry before
+  you change it if you work on several devices.
+- **A sign-in that is under way while the password changes.** One that proved the old password just
+  before can still complete just after (see _A proven password buys one sign-in_ and _Ending a session
+  ends all of it_ above). Turning two-factor sign-in off, setting it up, making new backup codes and
+  deleting the account check the master password first, but do not check again at the moment they
+  write that it is still the current one.
+- **The storage engine is several releases behind.** The stack ships Garage 2.3.0. The releases from
+  2.5.0 on cannot be downgraded again, so moving to one is a decision of its own. The OSV database
+  lists advisories, several of them rated high, for libraries in the engine's lock file; which of
+  those the image contains and can reach was not determined. The image scan before every push leaves
+  this image out: it is pulled rather than built here, and holds one static program that the scanner
+  cannot look into. What limits it is described under
+  [The object storage service](#the-object-storage-service): no published port, a key pair that only
+  the application is given to use it with, and nothing but ciphertext inside.
+- **A restored database is as old as its dump.** It brings back the passwords, two-factor settings
+  and revocations of its day. `end-sessions` ends the sessions that come back; everything else has to be
+  changed again by its owner (README, "Restore").
+- **A MongoDB without transactions costs the server more memory.** A few operations then keep whole
+  rows in memory so that they can put them back, bounded by the account's storage quota. The Docker stack
+  runs a replica set, which has transactions.
+- **A hostile `.hvbackup` file can freeze the tab that opens it.** Its table of contents is read before
+  its signature is checked, because the signature covers it. No data is exposed; close the tab.
+- **An encrypted export can be too large to import again.** `EXPORT_MAX_SIZE_MB` allows 25 MB by
+  default, the import page takes files of up to 8 MB. A backup has no such difference.
+- **Closing the browser does not remove the offline copy.** The browser keeps a copy of the encrypted
+  entries for reading without a connection. A lock and a sign-out clear it; closing the browser
+  does not, nor does the lock screen that a reload shows. It then stays until the same account signs
+  in, locks or signs out there, or the site's data is cleared: another account's sign-in leaves it.
+  Names and contents in it are encrypted; the rest of each row, such as tags, types and dates, is
+  not. On a computer that is not yours, sign out before you close the browser.
+- **Outdated pages are refused only by format.** Apart from the checks on how data is sealed and
+  which vault key it names, the server does not ask which version of the app sends a request.
+- **Two limits of the checks themselves.** The API compatibility gate compares with a snapshot from
+  0.8.0, so it does not see a breaking change to anything added since. And the complete set of
+  checks takes hours, so the slowest part is started by hand, on demand: neither a push nor the
+  release workflow runs it.
 
 ### Remember me and trusted devices
 
@@ -688,6 +873,9 @@ The trusted-device model is built to fail safely:
   writes are sequential rather than a single transaction, so a database failure part-way through
   can still leave the setting cleared ahead of the revocations. If that happens, "log out
   everywhere" on the Sessions page drops every other session and every trusted device on its own.
+  Turning the second factor **on** ends every other session too, because those were opened with the
+  password alone. If the database fails there, the second factor stays on, the backup codes are
+  still shown, and the page says that the other devices could not be signed out.
 
 **The real time bound.** Because a trusted-device login mints a fresh 30-day session while the trust
 record keeps its own 30-day expiry, a user who keeps returning can go up to
@@ -715,7 +903,9 @@ not the ones you keep using.
   browser already holds; it never mints one). An account holds at most 50 (the one issued longest
   ago is dropped first, however recently it was used), and the database removes each at its expiry.
 - **Its own failure budget.** A wrong password presented with a proof counts against the proof, not
-  against the account, so a typo on your own laptop does not lock out your other new devices. Five
+  against the account, so a typo on your own laptop does not lock out your other new devices. It is
+  counted before the password is checked, as on the account, and once the budget is used up a further
+  attempt counts on the account like any unrecognised browser's. Five
   wrong passwords inside one fifteen-minute window revoke the proof, and that is audited as
   `device_proof_revoked` (the window is fixed and opens at the first wrong password, so up to
   seven can land in quick succession across its boundary without revoking it); the browser is then an ordinary unrecognised one.
@@ -769,10 +959,11 @@ boot. The operator closes it with `REGISTRATION_MODE`:
 - **`REGISTRATION_ALLOWED_DOMAINS`** restricts every mode that registers anyone to addresses in the
   listed domains, matched exactly (a subdomain is a different domain). An address outside them is
   answered exactly as a registered address is: the same generic success, after the same password
-  hashing, with nothing created and nothing mailed, so the list is not revealed one guess at a time
-  by the answer. The response time is equalised only by that password hashing (an address inside
-  the list also costs an account lookup, and a new one an account write), so the list is protected
-  from guesses read off the answer, not from careful timing measurement.
+  hashing, with nothing created and nothing mailed, so the answer to a registration does not reveal
+  the list. A sign-in afterwards can: an address that was registered in a listed domain is
+  asked to verify the e-mail address, one outside the list is refused like a wrong password. The
+  response time is equalised only by that password hashing (an address inside the list also costs an
+  account lookup, and a new one an account write). Treat the list as a filter, not as a secret.
 
 `GET /config` publishes the mode (so the register page can say "closed" before the form is filled),
 never the domain list or the inviters.
@@ -861,28 +1052,56 @@ within a deadline derived from its size (128 KiB/s plus 30 seconds) is cut off, 
 stops reading cannot hold a slot for longer than that. What this does not bound: two accounts can
 still occupy both slots of a process for up to that deadline each, which delays other accounts'
 downloads without refusing them. A transfer that is cut off or fails is recorded in the audit log
-as not completed; part of the file may still have reached the client. The vault item and trash
-lists are streamed the same way and limited to 3,100 pages per account per 15 minutes: the app
+as not completed; part of the file may still have reached the client. The vault's lists are limited to 3,100 pages per account per 15 minutes: the app
 re-reads the whole vault each time its vault page opens, so that is one visit to the largest
-vault every fifteen seconds. The limit bounds how fast one account can make the server read and
-send whole pages, not how many it reads at once.
+vault every fifteen seconds. Reading a single item has a budget of the same size, of its own.
+
+The four lists (vault items, documents and both trashes) have **a budget of their own for how many
+pages are sent at once: 40 per server process, eight per account**. A page past the account's
+share is refused with 503 and `Retry-After`, and so is one that waited ten seconds for the
+process's; behind the Docker stack's inner Nginx that answer arrives as a 502 without the header, and
+the app asks once more after a second on either. A page is read in two steps, its ids from an index
+and then its rows four at a time, each batch written before the next is read, so a page costs the
+database its own rows rather than the whole vault, and a client that reads slowly keeps four rows in
+the server's memory. A client that
+stops reading is cut off once 60 seconds, plus the time the bytes it has taken need at 128 KiB/s,
+have passed since its page began: about a minute for an ordinary page, and about 25 minutes for one
+filled with the largest entries the app can write. Those figures hold only for entries the app
+itself wrote. An account that stores others through the API can make pages that keep a slot for many
+hours, each holding tens of megabytes in memory or more, instead of the 3.6 MB of four of the app's
+largest entries. What this does not bound: five or more accounts acting together can hold all 40
+slots until those deadlines pass, and other accounts' lists are refused meanwhile. The folder
+list (at most 500 small rows) is answered whole and holds no slot.
 
 ### How much one account can store
 
 Every account's vault items and folders count against **one storage quota**
 (`VAULT_STORAGE_QUOTA_MB_PER_USER`, 512 MB by default), trashed ones included until they are
 purged; documents have their own. A change that would grow the vault past it is refused (400,
-"Storage limit reached"), and a change that does not grow it never is, however far over the
-quota the account is: deleting, purging, emptying the trash, shrinking an entry, rotating or
-re-sealing the vault key, and every read keep working. A backup restore that runs out of room
-restores what fits and reports the rest as `storage_limit`.
+"Storage limit reached"), except a vault key rotation or re-seal (see below). A change that adds
+no item or folder and makes none larger never is, however far over the quota the account is:
+deleting, purging, emptying the trash, shrinking an entry, and every read keep working. A backup
+restore that runs out of room restores what fits and reports the rest as `storage_limit`.
 
 The server keeps a running count per account and decides each growing write against it with one
 conditional update before the first row is written, so concurrent requests cannot together take
 an account past the quota. What this does not bound exactly:
 
-- **A rotation or re-seal is never refused**, so an account can end one rotation above its quota
-  by that rotation's own growth (at most one request body, 30 MB). It can then only shrink.
+- **A rotation or re-seal is never refused for the quota**, so each one can take an account above
+  it, or further above it, by its own growth (at most one request body, 30 MB). The app's own
+  rotations write the same entries again and add at most a few bytes for each field still in the
+  older format. A client other than the app can send larger entries and can repeat this: the names
+  and contents of all entries must fit in one request, but the old passwords kept with them can
+  add up over several, to the limit of each entry. Every other change that adds an entry or makes
+  one larger is checked against the quota before it is written.
+- **A rotation or re-seal can be too large for the server**, whatever the quota says. One whose
+  request would exceed 30 MB is refused in the browser before anything is sent. On a database with
+  transactions the whole rewrite has to fit in the database's memory at once: with the Docker stack's default
+  of 2 GB, a vault with as many entries, folders and documents as an account may have went through when its
+  request was just under 30 MB, while one whose entries carry very many long tags takes far more room in the database than in the
+  request and can be refused, and two large rotations at the same moment can make one of them fail.
+  The server gives up after three attempts, answers 409 with what to do, and the vault stays as it
+  was, under the key it had. README, "Running on a small server", has the figures.
 - **The count can drift** when the server stops between writing a row and counting it, or when a
   write's outcome is unknown (the count then keeps the reservation, which errs towards refusing
   early). An hourly job recounts accounts that have been quiet for ten minutes from what the
@@ -900,6 +1119,43 @@ lands first takes the last place and the others are refused (a restore skips the
 fit as `storage_limit`). Only an insert adds to the count and only a permanent removal (deleting from
 the trash, emptying it, the nightly purge, deleting a folder) takes from it. The drift and rolling
 upgrade caveats above apply to these counts too, and the same hourly recount corrects them.
+
+Documents have a quota of their own (`DOCUMENT_STORAGE_QUOTA_MB_PER_USER`), measured from stored
+documents plus the declared size of the uploads in progress. The storage service, however, keeps
+every copy of a piece it is sent until the upload finishes or is cancelled, and a piece sent again
+replaces the earlier one in the server's own record. So the server also counts, with one
+conditional update before anything reaches the storage service, the bytes each upload sends over
+all its attempts, and refuses it past four times its declared size. A piece sent again with
+exactly the same bytes as the copy on record is acknowledged without being stored a second time,
+and a count is given back only when the storage service refused the request or could not be reached.
+What remains is stated rather than hidden:
+
+- **Uploads in progress** can together hold **about four times the document quota** of their account.
+- **Abandoned uploads add to that.** An upload stops counting against the quota the moment it
+  expires (`DOCUMENT_UPLOAD_TTL_HOURS`), but the hourly cleanup removes its pieces one to two hours
+  later (longer when very many uploads are unfinished at once), and new uploads can be opened in
+  between. Allow **at least twice the figure above** for each account, or three times if you set the
+  expiry to one hour, when you size the storage volume of an instance whose users you do not know.
+- **A file small enough to be sent in one piece** (8 MB) keeps a single copy, but an abandoned one can
+  stay about a day, longer on a very large bucket. With an expiry of a few hours and a small quota
+  these add up to more than the figures above: allow up to about 650 MB more for each account.
+- **The hourly cleanup can be stopped, and then these single copies stay.** It deletes a stored file
+  because no database entry names it, which is also true of every file an older, restored database
+  does not know. So it stops before it deletes any when there is no document entry at all, or when at
+  least three and more than half of the files one run looks at have no entry (the files of a deleted
+  account do not count, and one less than about a day old, or longer with a raised `DOCUMENT_UPLOAD_TTL_HOURS`, counts only if it
+  has no entry). It then logs an error
+  every hour, restarts included, until the operator sets `DOCUMENT_ORPHAN_SWEEP_FORCE`. Abandoned
+  uploads can cause this too, mostly on a small installation, and add up until then. The check
+  is a safety net: a database that lacks only a few files, or no more than half of the up to 1,000
+  one run looks at, is not recognised, and those files are deleted; with a recent dump of a large
+  installation that is the usual case. README, "Restore", has the order that avoids it.
+- **One count covers one request to the storage service**, which the server's storage client may
+  repeat up to twice by itself when it gets no answer or a server error. A storage service that keeps
+  failing that way can be left holding more than the count says.
+- **The details of documents count towards neither quota.** A document's name, tags, note and file
+  facts are sealed together and kept in the database, at most 51,200 characters for each document. With
+  the limit of 5,000 documents that is up to about 256 MB for one account, beside its vault quota.
 
 ### Log files
 
@@ -924,8 +1180,9 @@ directory, a restart). No request logs anywhere near that much in one run.
 
 ### Where mailed backups go
 
-A mailed backup is your whole vault, encrypted, leaving the server as an attachment, so the list
-of addresses it goes to is guarded like a credential:
+A mailed backup is a copy of every entry outside the trash, leaving the server as an attachment.
+Names and contents are encrypted in it; tags, entry types and dates are readable. So the list of
+addresses it goes to is guarded like a credential:
 
 - **Only the master password changes the list.** A session alone (a stolen access token, an
   unlocked browser left behind) cannot add, remove or re-approve a recipient: the list is saved
@@ -1054,7 +1311,9 @@ packages/server`, or inside the production image (which has no `npm`) with
   another tab is holding the database up or the browser never answers: logout then
   finishes without erasing them rather than hanging, and the encrypted results stay
   until a later logout clears them. The same holds for the encrypted offline copy of
-  the vault. Neither is readable without the vault key, which logout discards.
+  the vault, which a lock clears too. The results, and the names and contents in that copy, are not
+  readable without the vault key, which logout discards; the rest of each entry, such as its tags
+  and type, is, as it is on the server.
 
 ### The release check, and who sees which version
 
@@ -1095,8 +1354,9 @@ version, which is one more reason to leave it off.
 ### What an encrypted export or backup file carries
 
 The encrypted vault export (`Settings → Data → Export Vault`, an `.enc` file) and the encrypted
-backup (downloaded, or mailed on a schedule) carry each row's ciphertext and the references an
-import or restore needs, and none of the database's own bookkeeping: no account id (`userId`) and
+backup (downloaded, or mailed on a schedule) carry each row's ciphertext, what is stored readable
+beside it (such as tags, the entry's type, the favorite flag, a folder's icon and colour) and the
+references an import or restore needs, and none of the database's own bookkeeping: no account id (`userId`) and
 no document version counter (`__v`). The export file additionally leaves out the row timestamps,
 which no import reads. Each row keeps its **`_id`**, and that is not bookkeeping: every encrypted
 field of a row is sealed with AES-GCM additional data that names the row's id, so the id is what
@@ -1197,13 +1457,16 @@ isolated document, embedded as
   inherit its embedder's CSP, so the route that serves it attaches one of its own:
   `default-src 'none'`, `connect-src 'none'`, `worker-src 'none'`, `object-src 'none'`,
   `base-uri 'none'`, `form-action 'none'`, and `sandbox allow-scripts` repeated as a directive so
-  the document sandboxes itself even if a future embedder forgets the attribute. **`connect-src
-'none'` is the containment, and it is worth being exact about what that buys**: it blocks
+  the document sandboxes itself even if a future embedder forgets the attribute. **It is worth being
+  exact about what `connect-src 'none'` buys**: it blocks
   `fetch`, `XMLHttpRequest`, WebSockets, `EventSource` and `sendBeacon`, so a compromised renderer
-  can never READ a response; and no directive in the policy names an external host, so nothing it
-  emits can reach a third party. Images and fonts have no same-origin source either: `img-src` is
-  `blob:` and `data:` only (pictures the frame decodes from the bytes it was handed, or that a
-  document carries inline) and `font-src` is `data:`, because inside a sandboxed document CSP
+  can read no answer to any of these, and no directive in the policy names another host. **It does
+  not cover WebRTC**, and no browser implements the policy directive proposed for that, so the frame
+  is not cut off from the network for a script that already runs in it (residual risk 1 below).
+  Images and fonts have no same-origin source either: `img-src` is
+  `blob:` and `data:` only (pictures the frame decodes from the bytes it was handed, and pictures a
+  page carries inline in a `srcset`; one carried inline in `src` is left out, without a
+  notice) and `font-src` is `data:`, because inside a sandboxed document CSP
   resolves `'self'` from the response's URL rather than from the document's opaque origin, so
   `'self'` would name this server. A document that points an image at any address, this server's
   included, has that image refused in the browser and is shown a notice saying so. What the
@@ -1211,10 +1474,11 @@ isolated document, embedded as
   own code, and nothing stops a document navigating itself. Every such request leaves an opaque
   origin, so the browser marks it `Sec-Fetch-Site: cross-site`, and **the API refuses every request
   marked that way, with 403, before any handler runs** (whatever it asks for: a script, a
-  stylesheet, a navigation). The honest bound is therefore **no host but this one, no readable
-  answer, and no API handler** (that last part over HTTPS only: browsers send `Sec-Fetch-Site`
-  only to a trustworthy origin), not "no network at all": a request still reaches the reverse
-  proxy's access log, and navigating away to another site is residual risk 1 below. All of it is
+  stylesheet, a navigation). The honest bound is therefore about what a document can make the frame
+  load: **no host but this one, no readable answer, and no API handler** (that last part over HTTPS
+  only: browsers send `Sec-Fetch-Site` only to a trustworthy origin). It is not "no network at all":
+  a request still reaches the reverse proxy's access log, and a script running in the frame has at
+  least the two ways out that residual risk 1 below describes. All of it is
   affordable only because there is no PDF renderer; see below.
 - **It is handed bytes and nothing else.** The application decrypts the file, verifies every
   segment's authentication tag and the whole-file digest, and only then posts the plaintext, a
@@ -1233,6 +1497,22 @@ isolated document, embedded as
   rest of the app uses (http, https and mailto only), and opened only after you confirm a dialog
   showing the destination's origin — an unchecked `javascript:` URL opened by the application would
   run in the application's origin, which is the whole compromise in one message.
+- **What a file can cost the page is bounded.** The frame shares the page's processor time, so a file
+  built to be slow would hold the application too. Three rules apply. Work whose cost grows faster than
+  the file is done unasked only for small files: colours up to 10 KB, for all the code blocks of a
+  document together, and Markdown up to 5 KB; a button offers it up to 200 KB. A document that grows
+  while it is read is counted as it grows, inside the HTML parser itself, and shown as its source
+  past 100,000 elements (50,000 for Markdown formatted unasked), 500,000 nodes, 1,000,000
+  attributes, 512 levels of nesting (a page put together past them can end the tab), or attribute
+  text out of proportion to the file; Markdown tables and JSON indentation are counted before they
+  are built, and so is the grid that the tables of a page would make, by `colspan` and `rowspan` or
+  without them. And an SVG is drawn only when its button is pressed, because a kilobyte of it can
+  take longer than anyone waits and no rule recognises the harmless ones; one embedded in a
+  document's `srcset` is left out. What remains: time still grows with size, so a web page near these
+  limits, or an ordinary one of several megabytes, takes seconds, and WebKit (Safari) can take half a
+  minute or more for one list, or one paragraph of quotations, of 80,000 parts; a file you ask to
+  have formatted can take longer, and a drawing you ask for can hold the page until you close the
+  tab. Your stored data is not affected by either.
 - **PDF and Office formats are download-only, deliberately.** Carrying a PDF renderer would have
   meant a large parser with the history above, plus a worker and a WebAssembly module fetched by
   URL — which would have forced `connect-src` and `worker-src` open for every other format too.
@@ -1242,7 +1522,13 @@ isolated document, embedded as
 **Four residual risks, named rather than implied.** Isolation is a boundary, not a proof of
 correctness, and these are the things it does not buy:
 
-1. **A compromised renderer can leak the one file it was handed, by navigating itself away.** No
+1. **A compromised renderer can leak the one file it was handed, by navigating itself away or over
+   WebRTC.** Both take a script that already runs in the frame. A document cannot bring one: the
+   sanitizer removes it, and `script-src` admits only files this server serves. So it takes a flaw in
+   both, or a compromised release of a library the frame uses. Such a script can open a WebRTC
+   connection to any host and send the file over it; no setting that every supported browser knows
+   would prevent that. (Chromium has a response header that would, there only. It is not used,
+   because Safari does not know it and the viewer was not tested with it.) And no
    sandbox flag and no CSP directive stops a document navigating _itself_, so bytes can be put in
    a URL and carried out. The sandbox flags follow the navigation — the new document is still
    sandboxed and still opaque — so it reaches no vault data and no other document. But a navigated
@@ -1276,6 +1562,55 @@ correctness, and these are the things it does not buy:
    The property this design buys is that untrusted input is never _parsed_ there — not that it
    never exists there. A flaw in the application's own code is still a flaw in the application.
 
+### An earlier vault key put back by the server
+
+After a rotation, the sealed copy of the earlier vault key still opens with the same master password.
+So a server that presented it again, because an old database was restored or because it is in the
+wrong hands, used to go unnoticed: the vault of that time would open, and new entries would be
+sealed under a key that was meant to be retired.
+
+Since 0.24.0 a vault key is sealed together with its number: a counter that every rotation and
+password change raises, and a random value that starts anew at registration and at a password
+reset. The sealed key opens only with exactly the number it was sealed with. Each device remembers the newest
+number it has accepted, in the browser's storage and also after you sign out, and refuses an earlier
+key when you sign in, enter a second factor or unlock, and before Settings uses the vault key. After a
+restore that really happened, the owner chooses **My server was restored from a backup** on the
+sign-in or unlock screen and confirms it. The server can neither trigger that nor fill it in.
+
+What this gives is one thing: **a device refuses a vault key older than one it has already
+accepted.** It says nothing about older entries sealed under the same key (see _A hostile server
+rearranging your vault items_ above), and it ends here:
+
+- **A device believes the first key it sees.** One that has never opened the account, or whose
+  memory was cleared, has nothing to compare with: a private window, cleared site data, a browser
+  that allows no storage, or Safari after seven days without a visit.
+- **An account is protected from its first numbered key on:** the one stored at registration, or at
+  the next new rotation, password change or reset by version 0.24.0 or newer. Until then a password
+  change that follows a rotation on another device seals whatever key without a number the server
+  shows.
+- **Keys that were sent but never came into use.** One from a reset the server refused can be shown to
+  any device, because its random value is new to all of them; nothing was ever sealed under it. One from an
+  abandoned rotation can be shown to a device that has not seen a later key, together with the
+  entries that rotation sent. A repeated registration of an address that has an account also shows
+  the server one more sealed key.
+- **After a reset to the same password**, a device that never saw the numbered keys from before
+  the reset accepts them.
+- **A rotation takes the entries as the server presents them.** If they are earlier versions sealed
+  under the current key, it seals them again under the new one.
+- **The copy of the vault key kept for backups carries no number.** A rotation that is given the
+  backup password also opens entries with the key in that copy, so a hostile server that kept an
+  earlier copy and earlier entries can have them sealed again under the new key.
+- **The number given to a new key** is compared with what the device remembers, but the key it
+  replaces is not judged a second time at that moment. A server that withholds the answer to a
+  rotation in one tab can let another tab number the replaced key above it.
+- **During an upgrade that restarts several server processes one by one**, an old process and an
+  old page together can store a key without a number over a numbered one. Updated devices refuse it
+  until the owner confirms. And a backup that the old process makes of an account with a numbered key
+  carries a sealed key that nothing opens.
+- **What stays on the device** is that number, a few values of the same kind and a hash of the sealed
+  key, under a hash of the e-mail address. Somebody with
+  access to the browser's storage can test a guessed address against it.
+
 ### Rotating your vault key while another session is open
 
 Rotating your vault key does not sign out your other sessions, and that is deliberate: it is a
@@ -1298,8 +1633,10 @@ Taking the wrapped key from the server at unlock adds no trust that signing in d
 give it. The wrapper opens only under a key derived from the master password, so a server can at
 most hand back a wrapper this account's own browsers once sent it, an older one or one from a
 rotation that never finished, bringing that vault key back into use for new writes. It could
-already do exactly that at every sign-in and every cold-start resume, which have always taken the
-wrapper from the server.
+already try exactly that at every sign-in and every cold-start resume, which have always taken the
+wrapper from the server. A device that has accepted a newer key now refuses an earlier one in all of
+these places, within the limits that
+[An earlier vault key put back by the server](#an-earlier-vault-key-put-back-by-the-server) lists.
 
 An older session matters when it writes, too. Each sign-in and each unlock is therefore told which
 generation of the vault key it received, and a write that seals anything under that key says
@@ -1344,16 +1681,16 @@ five minutes the lock lasts, usually because the storage service is that slow to
 and an entry the database saves late, after its answer was lost (see **An upload whose answer is lost**
 below).
 
-**Changing your master password is the second, and it is the one that could cost the whole
-vault.** That operation does not create a wrapper beside the existing one; it replaces it. It
-re-wraps the vault key the browser is holding under a key derived from the new password, and the
-result becomes the account's only stored copy. A wrapper is opaque to the server, so a wrapper
-built from a superseded vault key is indistinguishable from a correct one by inspection: stored,
-it destroys the only copy of the live key and every item, folder, note and document in the
-account becomes permanently undecryptable, with no recovery anywhere. The generation check is
-what makes that refusable. A change attempted while a rotation is still being processed is
-refused as well, and the two controls in the interface hold each other back so neither can be
-started while the other runs.
+**Changing your master password is the second, and it is the one that could cost the whole vault.**
+That operation does not create a wrapper beside the existing one; it replaces it. It re-wraps the
+account's vault key (the one the browser holds, or, after a rotation made elsewhere, the current one
+read from the account) under a key derived from the new password, and the result becomes the
+account's only stored copy. A wrapper is opaque to the server, so a wrapper built from a superseded
+vault key is indistinguishable from a correct one by inspection: stored, it destroys the only copy
+of the live key and every item, folder, note and document in the account becomes permanently
+undecryptable, with no recovery anywhere. The generation check is what makes that refusable. A
+change attempted while a rotation is still being processed is refused as well, and the two controls
+in the interface hold each other back so neither can be started while the other runs.
 
 The two also replace the same stored value from opposite directions — one re-wraps the existing
 vault key under a new password, the other stores a new vault key wrapped under the current one —
@@ -1539,7 +1876,9 @@ password is still that one and the account is not being deleted. If the same lin
 twice at once, or a password change finishes first, one of them is applied and the other is refused.
 A master-password change is held to the same condition, and a vault key rotation is applied only
 while the password it proved is still the stored one, so a request that proved the old password can
-put back neither that password nor a wrapped key. With transactions, a refused reset or change
+put back neither that password nor a wrapped key. Setting up backup encryption and changing the
+backup password are held to it as well: a request that proved the old master password stores
+nothing once a reset or a change has replaced it. With transactions, a refused reset or change
 alters nothing. Without them (a standalone MongoDB), the check is repeated before anything
 is revoked, but one overtaken after that check has already ended every session, a new one included,
 forgotten every trusted device and recognised browser, and suspended the other backup recipients (a
@@ -1627,7 +1966,8 @@ orders look interchangeable and are not:
   have left an entry naming it: the sweep runs only once the whole erasure has finished. Because
   the entries are already gone, a file the sweep cannot reach is already unreadable rather than a
   document still standing. The erasure is reported as complete in that case — it is — and the
-  failure is logged for the operator, with the remainder reclaimed by the scheduled clean-up. On a
+  failure is logged for the operator, with the remainder reclaimed by the scheduled clean-up (once
+  that has been allowed to go on, if it had stopped itself). On a
   deployment with no document store configured the sweep does nothing at all.
 
 The erasure is **forward-only rather than all-or-nothing**. An account's history can be large (a
@@ -1637,16 +1977,46 @@ leave the account impossible to delete. So the bulk of the account is removed in
 first, and only a short final step (anything written while the batches ran, the trusted devices
 and the account itself) runs as one transaction. A failure part-way therefore leaves some of the
 account's data already gone and the account still there, marked, and the next run finishes it.
-The one record that outlives the account names it by id and keeps the address only **masked**
+The erasure leaves one record of its own, which names the account by id and keeps the address only **masked**
 (the first and last character of the part before the `@`, and the domain), together with the
 address and browser the deletion was requested from. A local part of one or two characters is
 shown in full by that mask. Records written by earlier versions, which kept the address in clear,
 are rewritten to the masked form when the server first starts on this version. A very large
 account can take long enough to erase that the request asking for it times out at a proxy first;
 the erasure carries on, and the marker below covers the time it takes. A scheduled backup that is
-already being mailed when an erasure begins can still finish, and its log entry, which names the
-recipients, then outlives the account for the retention period; a backup for an account already
+already being mailed when an erasure begins can still finish; a backup for an account already
 marked is never started.
+
+What the erasure does not reach, so that "erased" is not taken for more than it is:
+
+- **Rows that belong to other accounts.** Another account's list of backup recipients, and its backup
+  history, can name the address. Invitations made for it are deleted with the account; one made for it
+  afterwards names it for up to 7 days. The inviter's audit entry holds the address masked.
+- **Counters and logs.** Rate-limit counters named by the account's id expire by themselves, within a
+  day at most.
+  The log files hold ids, masked addresses and network addresses until they are rotated away.
+- **Copies.** Backup files that were downloaded or mailed, a dump or snapshot of the database, and, on a
+  replica set such as the Docker stack's, the database's operation log until it wraps.
+- **The owner's own browsers.** The number of the last vault key a device accepted stays in the
+  browser's storage under a hash of the address, until the site's data is cleared. A browser that was
+  closed without a sign-out also keeps the encrypted result of its last vault health check, the
+  record of its session (the address and the sealed vault key among it, encrypted under a key that
+  the browser normally drops with the tab) and, unless the vault was locked first, its offline copy
+  of the entries (see [Known gaps](#known-gaps)). The session record normally goes when the app is next
+  opened there, the rest when the site's data is cleared. If the browser brings the closed tab back,
+  the app shows its lock screen instead, and all three go when somebody signs out there or tries to
+  unlock. A few markers stay as well, some of them with a hash made from the account's id; none holds
+  the address or any of the vault's contents.
+
+A request that was already running can store something for the account **after** the erasure has
+swept: an audit entry, a backup's log entry, which names the recipients, a session. An import checks
+the account again once its rows are written and takes them back. For everything else, the hourly
+maintenance reads the erasures recorded in the last 24 hours and deletes whatever is stored under an
+account that no longer exists. It never touches an account that does, whatever a record says. Two
+things escape it: rows it does not get to within those 24 hours, because the server is down, its
+maintenance keeps failing, or more accounts were erased than it can go through, and rows of an
+account whose erasure could not be recorded, because that write failed (the server's log then says so)
+or the server stopped at that very moment.
 
 An account whose erasure did not finish keeps the marker that says so, and that marker is the
 only durable record that its data still needs removing — which is why nothing clears it before
@@ -1672,18 +2042,19 @@ deletes the file only when the entry was certainly not saved, because the file m
 of a document that now exists. What follows depends on what the database did:
 
 - **The entry was never saved.** Nothing names the file, and the hourly clean-up removes it once it
-  can prove that, after about a day with the default settings.
+  can prove that, after about a day with the default settings, unless it has stopped itself.
 - **The entry was saved.** The browser's next attempt is answered with the document once the entry is
   there; an attempt that comes before that ends the upload, and the document appears in the list later.
   If the entry
   landed only while a vault key rotation was running, or after it, that rotation may not have
   carried it, and the document can be sealed under a key the account no longer has: it is listed and
   does not open.
-- **The entry was saved after an erasure of the account had finished.** Nothing removes that entry
-  afterwards, nor its file when the file was stored after the erasure had swept the account's files,
-  because the clean-up never deletes a file an entry names. The contents stay encrypted: the entry
+- **The entry was saved after an erasure of the account had finished.** The hourly maintenance
+  deletes that entry with everything else stored late for the account (above), and the hourly
+  clean-up then removes the file like any other that no entry names, unless it has stopped itself.
+  Until then, and in the two cases that maintenance misses, the contents stay encrypted: the entry
   holds the document's key only sealed under the vault key, and the erasure deleted the server's
-  sealed copies of that vault key. They are still data the erasure did not remove.
+  sealed copies of that vault key.
 
 On the server neither deletion is recoverable, and restoring a vault backup undoes neither; a
 full backup saved before it brings back the documents it holds, as new uploads. The same fact
@@ -1771,11 +2142,12 @@ under the same per-user rate limits, and it is not audited for the same reason n
 outside the trash, with its name, note, tags, folder and favorite, to the owner's device as one
 file (`.hvbackup`). It is built in the browser and never emailed. What it is, and what it is not:
 
-- **The file is ciphertext.** Each document travels as the stored object, verbatim, with its row:
+- **Names and contents are ciphertext.** Each document travels as the stored object, verbatim, with its row:
   the document key is still wrapped under the vault key, and the vault key is in the file only
   wrapped under the master encryption key and under the backup wrapping key, exactly as in a vault
-  backup. The file is therefore exactly as zero-knowledge as the server. Its plain structure is
-  what the server already holds: sizes, counts, folder ids, favorite flags and timestamps. It
+  backup. The file is therefore exactly as zero-knowledge as the server. What is readable in it is
+  what the server already holds: the tags, types, favorites, dates and folder structure of your
+  entries, as in a vault backup, and each document's sizes, folder, favorite flag and timestamps. It
   carries no document name, tag or note in the clear.
 - **Its confidentiality rests on two passwords.** Whoever holds the file can try to guess the
   master password (against the PBKDF2 copy of the vault key, 600,000 iterations) or the backup
@@ -1808,6 +2180,10 @@ file (`.hvbackup`). It is built in the browser and never emailed. What it is, an
 
 Residuals, stated so the feature is not trusted for more than it does:
 
+- **It is only as complete as the server's list.** The browser saves the documents the server says
+  the account has. A hostile or damaged server can leave some out, and the file is then finished and
+  signed without a warning. When it is saved, the page says how many items, folders and documents it holds:
+  compare that with what you expect.
 - **The idle auto-lock waits for it** while it runs in a visible tab (see **Auto-lock** below).
 - **A lock or a sign-out while a restore is being sent** cannot take it back: it may still be
   stored, and nothing reports the result afterwards. Before that, a
@@ -1845,9 +2221,11 @@ how old it is, whenever it is less than a day old, whenever any entry at all nam
 active, in the trash, or part-way through being purged — and whenever the transfer that
 created it could still be completed. Every one of those is a reason to do nothing, because an
 unreclaimed file costs storage while a file deleted in error costs a document the server cannot
-bring back. The clean-up also stops early once the storage service has refused
+bring back. It also leaves alone the files of an account whose deletion is still running, which that
+deletion removes itself. The clean-up also stops early once the storage service has refused
 several operations in a row, so a failing service produces one short run an hour rather than a
-run that never ends.
+run that never ends. And it stops deleting such files altogether, until the operator decides, when the
+database looks like an older one restored under newer files.
 
 ### Importing codes from Google Authenticator
 
@@ -1862,17 +2240,19 @@ Three things about it are worth stating plainly.
 decoder is third-party code being fed pixels from whatever a camera was pointed at, which is the
 one kind of input this application takes from outside the machine. It therefore runs in the same
 sandboxed frame the document viewer uses: an opaque origin, no vault key beside it, no token, no
-storage, and a policy of `connect-src 'none'`. Running it in the application's own origin would
+storage, and a policy that allows no `fetch` and no other host in a request. Running it in the application's own origin would
 put it next to the unlocked vault with a full network available to it.
 
-**The residual risk that frame does leave.** Its policy allows scripts and stylesheets from this
-server (its own code), and any iframe can navigate itself, so a compromised release of that
-decoder could still make credential-less GET requests to this server. It could not read the
-responses, no cookie would be attached, and the API refuses each one aimed at `/api/v1` before any
-handler runs, because a request from the frame is marked as coming from another site; but a request
-URL would land in the reverse proxy's access log. That channel cannot be closed for any iframe, and it is much
-smaller than the alternative, where the same compromise would have the vault key in reach. The
-decoder is a small, zero-dependency package and is pinned like everything else.
+**The residual risk that frame does leave.** A compromised release of that decoder would run as a
+script in the frame, and such a script can send out what the frame holds: the picture it was given,
+and so the authenticator keys in it. It can do that by navigating the frame to another site or over
+WebRTC, which the policy does not cover (see residual risk 1 under
+[Displaying a stored document](#displaying-a-stored-document)). It could also make GET requests
+without cookies to this server; the API refuses each one aimed at `/api/v1` before any handler runs,
+because a request from the frame is marked as coming from another site, but its URL would land in
+the reverse proxy's access log. These ways out cannot be closed for an iframe in every browser. They
+are much smaller than the alternative, where the same compromise would have the vault key in reach.
+The decoder is a small, zero-dependency package and is pinned like everything else.
 
 **What the decoded keys are while they are on screen.** They are unwrapped TOTP secrets, which is
 the plainest secret this application ever holds. They live in one module-level map, never in a
@@ -1949,11 +2329,11 @@ read between the lines.
 ### Auto-lock
 
 The vault locks after `autoLockTimeout` minutes without interaction (1 to 1440, default 15).
-Locking discards the vault key and the master encryption key and clears decrypted data from
-memory and from the offline cache. Discarding means dropping every reference the app holds, not
-overwriting the key: a browser-held key does not live in memory page script can write to, so the
-app lets go of it rather than claiming to zero it. The session itself stays alive, so unlocking
-needs only the master password, not a full sign-in.
+Locking discards the vault key and the master encryption key, clears decrypted data from memory and
+clears the offline copy of the encrypted entries, unless the browser refuses that. Discarding means
+dropping every reference the app holds, not overwriting the key: a browser-held key does not live in
+memory page script can write to, so the app lets go of it rather than claiming to zero it. The
+session itself stays alive, so unlocking needs only the master password, not a full sign-in.
 
 Three properties of that timer are worth stating plainly, because the obvious implementation
 gets them wrong:
@@ -1988,6 +2368,15 @@ The lock is a client-side control over key material in one browser. It is not an
 authentication boundary: the server-side session, its refresh token and its absolute deadline
 are what actually bound access, and `POST /auth/verify-unlock` — rate-limited per user — is what
 checks the master password on unlock, so clearing browser storage cannot bypass it.
+
+Two limits of it:
+
+- **The time can be changed without the master password.** It is an ordinary setting of the account,
+  so whoever holds a signed-in session can raise it, up to the maximum of a day.
+- **A notification can stay visible over the lock screen for some seconds.** Messages such as
+  "Created" or "Items moved to" name the entry, folder, tag or file they are about, and locking or
+  signing out does not remove one already shown. Most disappear after five seconds, the longest
+  after fifteen.
 
 ### The OS clipboard
 
@@ -2045,13 +2434,13 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
 - Every push runs `npm run ci` locally through the `pre-push` hook — thirty-three gates,
   including a dependency audit at moderate and above over the production tree, an OSV
   advisory scan (osv-scanner) over every package in the lockfile, development tooling
-  included (one advisory with no fixed release, in a dependency of a development-only linter
-  that never ships and is only ever handed a file path the pipeline writes itself, is
-  accepted through a reviewed ledger entry that expires within thirty days and fails the
-  scan once it no longer matches), ESLint with `eslint-plugin-security`, static analysis (CodeQL where the CLI is
+  included (an advisory can be accepted only through a reviewed ledger entry that expires within
+  thirty days and fails the scan once it no longer matches; none is accepted at present), ESLint with `eslint-plugin-security`, static analysis (CodeQL where the CLI is
   installed, otherwise Semgrep CE or OpenGrep, and the gate reports which engine answered),
-  container builds scanned with Trivy (zero fixable CRITICAL/HIGH), a secret scan over every
-  tracked file **and every blob in git history**, gitleaks' provider-specific rule set over
+  container builds scanned with Trivy (zero fixable CRITICAL/HIGH), a secret scan over the
+  text files of the repository **and of its whole git history**, except for a short list of paths
+  (among them the tests, `.env.example`, the lockfile and this document), gitleaks'
+  provider-specific rule set over
   every commit (each allowlisted fixture pinned to one commit and recorded in the
   suppression ledger), the cross-user authorization matrix over the whole
   route table, a conformance run of the storage port against the real object-storage engine
@@ -2080,7 +2469,13 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   short-lived database-user provisioning one-shot. The database container is the exception to
   the capability and read-only rules: its entrypoint starts as root to fix volume ownership, adds
   back exactly five capabilities and keeps a writable root filesystem. The Compose stack publishes exactly one
-  loopback-bound port; the database has no published port and no route to the internet.
+  loopback-bound port; the database and the object storage have no published port and no route to
+  the internet. That shuts out other machines, not the host: on an ordinary Docker installation any
+  process on the host can connect to a container's address, `internal: true` or not, and what stops
+  it there are the credentials both services require. With rootless Docker the host has no route to
+  them. In the other direction, a container on an ordinary installation can reach the services of the
+  host that listen on all its addresses, or on that network's own, unless the host's firewall stops
+  it.
 - Secrets reach only the containers that use them. The application gets the root `.env`; the
   index-building one-shot, which runs the stack's largest image (its whole development toolchain),
   gets only the database URI, the pool sizes, the three retention settings and the mode, never a
@@ -2114,7 +2509,7 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   pinned to a digest); the Node toolchain `actions/setup-node` downloads; the
   Playwright browsers and the system packages `playwright install --with-deps` installs
   through apt; the Alpine packages `apk upgrade` pulls into the images the image gate and the
-  release build (their base images, `node:24-alpine3.23`, `mongo:8.0`, Nginx and Garage, are
+  release build (their base images, `node:24-alpine3.25`, `mongo:8.0`, Nginx and Garage, are
   all pinned by digest, as are the Dockerfile frontend and the BuildKit the release builds
   with, and the development stack's database names the same digest); the vulnerability
   database Trivy fetches (the scanner itself, `aquasec/trivy:0.75.0`, is pinned by digest:
@@ -2233,17 +2628,18 @@ down and covered by the deployment drill rather than by a unit test:
 
 - **It publishes no port and sits on the internal network.** Its S3 API authenticates with a
   static key pair and has none of the application's rate limiting, CSRF handling or session
-  management in front of it, so only the containers on the internal data network can reach it, and of those only the app
-  holds its key pair. Do not
-  publish it "for tooling"; use `docker compose exec` instead.
+  management in front of it, so no other machine can reach it, and only the app holds its key pair.
+  Processes on the host can reach it unless Docker runs rootless, and then that key pair is what
+  stops them. Do not publish it "for tooling"; use `docker compose exec` instead.
 - **Its image is pinned by digest.** It is the one image in the stack this repository does not
   build, and a tag is a mutable pointer (the base images the others are built from are pinned the
   same way).
 - **Its bucket credentials rotate as a pair.** Measured against the pinned engine: changing
   the secret alone makes the service exit 1 and refuse to start rather than adopt the new
   value, which under a restart policy is a crash loop. Change the access key id and the secret
-  together, then delete the superseded key. The README's secret-rotation table carries the
-  procedure.
+  together, then delete the superseded key and check that it is gone: until then the old pair still
+  opens the bucket. A deleted id is refused for ever. The README's secret-rotation table carries
+  the procedure.
 
 The service holds nothing but ciphertext: documents are sealed in the browser under a key the
 server never sees, so it holds no filename, no MIME type, no tag, no note and no content. That
@@ -2256,7 +2652,8 @@ test suite holds these parts of the bound: it sits on the internal network only,
 port; every capability is dropped and `no-new-privileges` is set; and it has a read-only root
 filesystem. The remaining part is the document store's design rather than the stack's: it holds
 nothing but ciphertext, sealed in the browser. Within the internal network it can still connect to the
-database and the application like any process there, so a compromise of it is a foothold on that
+database and the application like any process there, and to services of the host that listen where
+that network reaches them, so a compromise of it is a foothold on that
 network; using its root on the host would take a container-runtime escape, and where Docker runs
 rootless, the container's root is an unprivileged account on the host. It is not closed by
 default because the volumes an existing deployment's engine wrote are owned by root, and an engine

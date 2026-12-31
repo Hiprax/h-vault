@@ -143,7 +143,9 @@ import { useVaultStore } from '../src/stores/vaultStore';
 import { api, performTokenRefresh } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { FileTooLargeError } from '../src/services/crypto/fileCryptoService';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { installTestClock } from './clock';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 /* -------------------------------------------------------------------------- */
 /*  Shared store harness                                                       */
@@ -184,6 +186,8 @@ function renderRouted(ui: React.ReactElement, state?: Record<string, unknown>) {
     <MemoryRouter initialEntries={[{ pathname: '/', state: state ?? null }]}>{ui}</MemoryRouter>,
   );
 }
+
+loadBeforeTests(loadVaultKeyFloor);
 
 beforeEach(() => {
   vi.clearAllMocks();

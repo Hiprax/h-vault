@@ -6,7 +6,7 @@
  * this file pins the rules the verifier applies whatever site calls it: a spent
  * step is refused, a backup code is single-use through the fragment the caller
  * writes, a failure counts everywhere but at enrolment, a lock refuses
- * everywhere but at enrolment, and the verifier itself never writes a success.
+ * everywhere but at enrolment, and the verifier itself never spends a right code.
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
@@ -42,12 +42,13 @@ import {
   type SecondFactorSubject,
 } from '../src/utils/secondFactor.js';
 import {
+  announceLock,
   clearLockoutStateOnDocument,
   dischargeOnCompletion,
   dischargeUnlockedEpisode,
   factorStateOf,
   lockoutClearUpdate,
-  registerFailedAuthAttempt,
+  reserveAttempt,
   unlockEpisodeOf,
   unlockTokenNamesEpisode,
 } from '../src/utils/lockout.js';
@@ -518,14 +519,17 @@ describe('lockout helpers — per factor', () => {
     expect(unlockTokenNamesEpisode(generateStateHash(''), undefined)).toBe(false);
   });
 
-  it('registerFailedAuthAttempt never grows a counter past the threshold', async () => {
+  it('a counted attempt that fails never grows a counter past the threshold', async () => {
     const user = await createTestUser();
     const userId = new mongoose.Types.ObjectId(user.id);
     await User.updateOne({ _id: userId }, { $set: { failedLoginAttempts: MAX_LOGIN_ATTEMPTS } });
 
-    expect(await registerFailedAuthAttempt(userId, user.email, 'password')).toBe(
-      MAX_LOGIN_ATTEMPTS,
-    );
+    const slot = await reserveAttempt(userId, 'password');
+    expect(slot.kind).toBe('counted');
+    expect(slot.attempts).toBe(MAX_LOGIN_ATTEMPTS);
+    // The mail waits for the comparison: the attempt may still turn out right.
+    expect(passwordMail).not.toHaveBeenCalled();
+    await announceLock(userId, user.email, 'password', slot);
     const stored = await User.findById(userId).select('+lockoutEpisodeId');
     expect(stored!.failedLoginAttempts).toBe(MAX_LOGIN_ATTEMPTS);
     // Still at the threshold, so the failure re-locks (an unserved lockout).

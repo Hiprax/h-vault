@@ -41,6 +41,8 @@ import {
   MAX_WRAPPED_VAULT_KEY_LENGTH,
   MAX_VAULT_KEY_IV_LENGTH,
   MAX_VAULT_KEY_TAG_LENGTH,
+  VAULT_KEY_EPOCH_PATTERN,
+  VAULT_KEY_FORMAT,
   SECURITY_NOTIFICATION_PREFERENCE_EVENTS,
   CRITICAL_SECURITY_NOTIFICATION_EVENTS,
 } from '@hvault/shared';
@@ -255,6 +257,58 @@ const VAULT_KEY_VERSION_PROPERTY = {
     "The generation of the vault key the ciphertext in this request was sealed under, as the client recorded it when it received its wrapped vault key. Refused with 409 — carrying the account's current generation in `data.vaultKeyVersion` — when it is not the current one, and also when it is ABSENT on an account that has rotated at least once, since a client that cannot name a generation may be holding a superseded key.",
 };
 
+/** The epoch and generation a bound vault-key wrapper is sealed with. */
+const VAULT_KEY_BINDING_PROPERTIES = {
+  epochId: {
+    type: 'string',
+    pattern: VAULT_KEY_EPOCH_PATTERN.source,
+    example: 'legacy',
+  },
+  generation: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, example: 0 },
+};
+
+/** The binding of a wrapper in an ANSWER, where the plain IV field stays. */
+const VAULT_KEY_BINDING_ANSWER = {
+  type: 'object',
+  description:
+    'What the wrapped vault key beside it was sealed with: the additional data of the seal is `hvault/vault-key/v2|<epochId>|<generation>`, and the wrapper opens with exactly that. Absent when the wrapper was sealed without additional data.',
+  required: ['epochId', 'generation'],
+  properties: VAULT_KEY_BINDING_PROPERTIES,
+};
+
+/** The binding of a wrapper in a REQUEST, which replaces the plain IV field. */
+const VAULT_KEY_BINDING_REQUEST = {
+  type: 'object',
+  description:
+    'What the wrapped vault key in this request was sealed with (additional data `hvault/vault-key/v2|<epochId>|<generation>`), WITH its IV. A wrapper sealed that way carries its IV only here and omits the plain IV field; one sealed without additional data carries the plain IV field and omits this. Neither, or both, is refused with 400. Once the account holds a bound wrapper, an unbound one is refused with 409.',
+  required: ['epochId', 'generation', 'iv'],
+  properties: {
+    ...VAULT_KEY_BINDING_PROPERTIES,
+    iv: { type: 'string', minLength: 1, maxLength: MAX_VAULT_KEY_IV_LENGTH },
+  },
+};
+
+/** The wrapped vault key sent with a reset, a rotation or a password change. */
+const NEW_VAULT_KEY_PROPERTIES = {
+  newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
+  newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
+  newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+  newVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
+};
+
+const VAULT_KEY_FORMAT_PROPERTY = {
+  type: 'integer',
+  enum: [VAULT_KEY_FORMAT],
+  description:
+    'Sent by a client that can open a wrapped vault key bound to its epoch and generation (`vaultKeyBinding`). Without it, an account that holds such a wrapper answers 409 once the password is proven.',
+};
+
+/** The 409 of every step that proves a password and then hands out the wrapped key. */
+const outdatedClientConflict = (untouched: string): Record<string, unknown> =>
+  errorResponse(
+    `The password is right and this client is too old for the account: a wrapped vault key it holds is bound to its epoch and generation, and the request did not say \`vaultKeyFormat: 2\`. ${untouched} Reload the app and try again. Carries no \`data\`.`,
+  );
+
 /**
  * The nonce a create sends so the new row's id is known before the row exists.
  *
@@ -364,6 +418,29 @@ const successResponse = (description: string): Record<string, unknown> =>
 const errorResponse = (description: string): Record<string, unknown> =>
   schemaResponse(description, 'ErrorResponse');
 
+/** One more cause of the 409 on the four routes of `middleware/accountBodyAdmission.ts`. */
+const ACCOUNT_BODY_BUSY =
+  ' It is also returned, with no `data` and before the body is read, to a request of more than 64 KB (or of no declared length) while this account already has three such saves, imports or purges in flight; repeat it when one of them has finished. A smaller request is never refused this way.';
+
+/** The 415 of every route that parses its own JSON body. */
+const BODY_ENCODING_REFUSED = errorResponse(
+  'The body is compressed (`Content-Encoding`) or is not UTF-8.',
+);
+
+/** What those four routes answer to a body they will not read. */
+const ACCOUNT_BODY_REFUSALS = {
+  413: errorResponse(
+    'The body is larger than 2 MB. Every other route stops at 64 KB, except a restore and a key rotation (30 MB) and an uploaded document part.',
+  ),
+  415: BODY_ENCODING_REFUSED,
+};
+
+/** The same two on a restore and a key rotation, the only JSON routes that read more. */
+const LARGE_BODY_REFUSALS = {
+  413: errorResponse('The body is larger than 30 MB.'),
+  415: BODY_ENCODING_REFUSED,
+};
+
 /**
  * The refusal every site that checks a two-factor code gives while the SECOND
  * factor is locked (ten wrong codes). Each of them has already verified the
@@ -371,6 +448,11 @@ const errorResponse = (description: string): Record<string, unknown> =>
  */
 const SECOND_FACTOR_LOCKED = errorResponse(
   '`ACCOUNT_LOCKED`: the second factor is locked after too many wrong codes. The code is not checked and nothing is counted; the lock ends at its deadline or through the unlock link emailed to the owner.',
+);
+
+/** The 401 of the two writes that store the backup key. */
+const BACKUP_KEY_PROOF_REFUSED = errorResponse(
+  'Not signed in, a wrong master password, an account that is gone or being deleted, or a master password that a reset or a change replaced while this request was being handled. In every case the stored backup keys are left as they were. Only the wrong-password answer leaves the session known to be good.',
 );
 
 /**
@@ -466,7 +548,7 @@ const RESEAL_LOCK_BUSY =
  * `ValidationError` response, whose shape the quota refusal shares.
  */
 const VAULT_QUOTA_NOTE =
-  'A write that would grow the vault past the account storage quota (`VAULT_STORAGE_QUOTA_MB_PER_USER`, counting the items and folders the account stores, trashed ones included until they are purged) is refused with 400 and the message "Storage limit reached: delete items or empty the trash to make room, then try again. ...". A write that does not grow the vault is never refused for the quota.';
+  'A write that would grow the vault past the account storage quota (`VAULT_STORAGE_QUOTA_MB_PER_USER`, counting the items and folders the account stores, trashed ones included until they are purged) is refused with 400 and the message "Storage limit reached: delete items or empty the trash to make room, then try again. ...". A write that adds no item or folder and makes none larger is never refused for the quota.';
 
 /**
  * The per-account row caps (F-15), said once for the two creates that spend one.
@@ -489,8 +571,32 @@ const PRIOR_IV_DESCRIPTION =
 const ROW_CHANGED_SINCE_READ_CONFLICT =
   ' The same status, carrying no `data`, also answers a request naming a row whose stored IVs are no longer its prior ones: an edit on another device or tab saved after the page read the vault. No entry was changed (without transactions, a refusal that arrives after the rotation started writing also leaves its new key stored as an interrupted rotation, which finishing it completes); re-read the vault and retry.';
 
+/** How a list page is read and sent, for all four list routes. */
+const LIST_PAGE_SENDING =
+  'A page is sent as it is read from the database, four rows at a time, in the order asked for with the row id breaking ties. An entry that leaves the list while its page is being sent is left out of it, so a page can be shorter than `pagination` says: walk by `totalPages`, never by the length of a page. A client that stops reading is cut off: it has 60 seconds plus the time the bytes it has taken need at 128 KiB per second.';
+
+/** What a list answers when there is no room to send one more. */
+const LIST_READ_BUSY_TEXT =
+  'this account already has eight list pages being sent by this server process (vault items, documents and both trashes together), or the server has as many as it sends at once and none finished within ten seconds; `Retry-After` says to try again in a second';
+const LIST_READ_BUSY_HEADERS = {
+  'Retry-After': {
+    description: 'Seconds to wait before asking for the page again.',
+    schema: { type: 'integer', example: 1 },
+  },
+};
+const VAULT_LIST_BUSY = {
+  ...errorResponse(`No room to send one more list: ${LIST_READ_BUSY_TEXT}.`),
+  headers: LIST_READ_BUSY_HEADERS,
+};
+const DOCUMENT_LIST_BUSY = {
+  ...errorResponse(
+    `Either ${LIST_READ_BUSY_TEXT}, or no object storage is configured on this deployment (which GET /config advertises), which carries no \`Retry-After\`. In production both bodies are redacted to their status text, so the header is what tells them apart; the inner Nginx of the Docker deployment answers 502 without it in place of either.`,
+  ),
+  headers: LIST_READ_BUSY_HEADERS,
+};
+
 /** The list budget both vault list routes share, quoted from its constant. */
-const VAULT_LIST_BUDGET = `Rate limited: 3,100 req/user per 15 min, one budget shared by this route and the other vault list route (one full read of the largest vault every fifteen seconds). A page is sent as it is read from the database, in batches of 16 rows; its rows, their order and \`pagination\` are exactly what the query returns.`;
+const VAULT_LIST_BUDGET = `Rate limited: 3,100 req/user per 15 min, one budget shared by this route and the other vault list route (one full read of the largest vault every fifteen seconds). ${LIST_PAGE_SENDING}`;
 
 /**
  * The admission every heavy response shares (download, trigger, export), and the
@@ -664,7 +770,6 @@ export const swaggerSpec: JsonObject = {
           'email',
           'authHash',
           'encryptedVaultKey',
-          'vaultKeyIv',
           'vaultKeyTag',
           'kdfIterations',
           'kdfAlgorithm',
@@ -675,6 +780,7 @@ export const swaggerSpec: JsonObject = {
           encryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           vaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           vaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          vaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
           kdfIterations: {
             type: 'integer',
             minimum: 100000,
@@ -735,6 +841,7 @@ export const swaggerSpec: JsonObject = {
             description:
               'Opt-in "remember me on this device". Extends the refresh-token horizon to the remember lifetime and, for a 2FA account, lets this device skip the 2FA step on later logins until the trust grant expires. Carried into the signed 2FA temp token, so it cannot be tampered with at the 2FA step. The master password is still always required to decrypt the vault.',
           },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
           deviceInfo: { $ref: '#/components/schemas/DeviceInfo' },
         },
       },
@@ -749,6 +856,7 @@ export const swaggerSpec: JsonObject = {
               encryptedVaultKey: { type: 'string' },
               vaultKeyIv: { type: 'string' },
               vaultKeyTag: { type: 'string' },
+              vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
               kdfIterations: { type: 'integer' },
               kdfAlgorithm: { type: 'string' },
               vaultKeyVersion: {
@@ -780,6 +888,7 @@ export const swaggerSpec: JsonObject = {
         properties: {
           tempToken: { type: 'string', minLength: 1 },
           code: { type: 'string', minLength: 6, maxLength: 16 },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
           deviceInfo: { $ref: '#/components/schemas/DeviceInfo' },
         },
       },
@@ -806,13 +915,7 @@ export const swaggerSpec: JsonObject = {
       },
       ResetPasswordRequest: {
         type: 'object',
-        required: [
-          'token',
-          'newAuthHash',
-          'newEncryptedVaultKey',
-          'newVaultKeyIv',
-          'newVaultKeyTag',
-        ],
+        required: ['token', 'newAuthHash', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           token: { type: 'string', minLength: 1 },
           email: {
@@ -823,9 +926,7 @@ export const swaggerSpec: JsonObject = {
               "REQUIRED by the server (400 when absent), and listed as optional here only because this document once omitted it. It must be the account's address (400 `EMAIL_MISMATCH` otherwise), because the email is the salt the new keys were derived with: keys derived from any other address would never open the vault.",
           },
           newAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          ...NEW_VAULT_KEY_PROPERTIES,
         },
       },
       UnlockAccountRequest: {
@@ -1011,7 +1112,7 @@ export const swaggerSpec: JsonObject = {
 
       BulkReEncryptRequest: {
         type: 'object',
-        required: ['authHash', 'items', 'newEncryptedVaultKey', 'newVaultKeyIv', 'newVaultKeyTag'],
+        required: ['authHash', 'items', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           authHash: {
             type: 'string',
@@ -1079,7 +1180,7 @@ export const swaggerSpec: JsonObject = {
           discardPendingVaultKey: {
             type: 'boolean',
             description:
-              'Abandon an interrupted rotation instead of finishing it. While the account holds a pending vault-key wrapper, the only rotation accepted is one whose newEncryptedVaultKey IS that wrapper, because entries re-encrypted before the interruption are sealed under it and it is stored nowhere else; any other rotation is refused with 409. Set this to true to rotate to a fresh key anyway, accepting that those entries become unreadable. Absent means false.',
+              'Abandon an interrupted rotation instead of finishing it. While the account holds a pending vault-key wrapper, the only rotation accepted is one that sends that wrapper whole (ciphertext, IV, tag and, when it has one, its binding), because entries re-encrypted before the interruption are sealed under it and it is stored nowhere else; any other rotation is refused with 409. Set this to true to rotate to a fresh key anyway, accepting that those entries become unreadable. Absent means false.',
           },
           folders: {
             type: 'array',
@@ -1117,9 +1218,7 @@ export const swaggerSpec: JsonObject = {
             // every row it holds. See the constant's own comment.
             maxItems: MAX_DOCUMENTS_PER_ROTATION,
           },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          ...NEW_VAULT_KEY_PROPERTIES,
         },
       },
 
@@ -1210,6 +1309,7 @@ export const swaggerSpec: JsonObject = {
           },
           vaultKeyIv: { type: 'string' },
           vaultKeyTag: { type: 'string' },
+          vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           interruptedRotation: {
             type: 'boolean',
             description:
@@ -1222,6 +1322,7 @@ export const swaggerSpec: JsonObject = {
           },
           pendingVaultKeyIv: { type: 'string' },
           pendingVaultKeyTag: { type: 'string' },
+          pendingVaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           canInvite: {
             type: 'boolean',
             description:
@@ -1237,7 +1338,7 @@ export const swaggerSpec: JsonObject = {
             type: 'integer',
             minimum: 0,
             description:
-              'The storage quota in bytes (VAULT_STORAGE_QUOTA_MB_PER_USER). A write that would take vaultBytes past it is refused with 400; a write that does not grow the vault never is.',
+              'The storage quota in bytes (VAULT_STORAGE_QUOTA_MB_PER_USER). A write that would take vaultBytes past it is refused with 400, except a vault key rotation or re-seal; a write that adds no item or folder and makes none larger never is.',
           },
           settings: { $ref: '#/components/schemas/UserSettings' },
           createdAt: { type: 'string', format: 'date-time' },
@@ -1559,29 +1660,22 @@ export const swaggerSpec: JsonObject = {
       },
       ChangePasswordRequest: {
         type: 'object',
-        required: [
-          'currentAuthHash',
-          'newAuthHash',
-          'newEncryptedVaultKey',
-          'newVaultKeyIv',
-          'newVaultKeyTag',
-        ],
+        required: ['currentAuthHash', 'newAuthHash', 'newEncryptedVaultKey', 'newVaultKeyTag'],
         properties: {
           currentAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
           newAuthHash: { type: 'string', minLength: 1, maxLength: 100 },
-          newEncryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
-          newVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
-          newVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          ...NEW_VAULT_KEY_PROPERTIES,
           vaultKeyVersion: VAULT_KEY_VERSION_PROPERTY,
           newPendingEncryptedVaultKey: {
             type: 'string',
             minLength: 1,
             maxLength: 200,
             description:
-              "An interrupted vault key rotation's key, re-wrapped under the new master-encryption key. A crashed rotation leaves a second key on the account (reported by GET /user/profile as interruptedRotation), wrapped under the master-encryption key in force at the time, and every entry that rotation had already re-encrypted is readable only with it. Changing the master password replaces that master-encryption key, so a change that does not carry this across strands those entries for ever. Send all three fields or none: the request is refused with 409 when the account has such a key and this is absent, and the fields are ignored for an account that has none.",
+              "An interrupted vault key rotation's key, re-wrapped under the new master-encryption key. A crashed rotation leaves a second key on the account (reported by GET /user/profile as interruptedRotation), wrapped under the master-encryption key in force at the time, and every entry that rotation had already re-encrypted is readable only with it. Changing the master password replaces that master-encryption key, so a change that does not carry this across strands those entries for ever. Send the whole wrapper or none of it (its IV inside `newPendingVaultKeyBinding` when it is bound): the request is refused with 409 when the account has such a key and this is absent, and the fields are ignored for an account that has none.",
           },
           newPendingVaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           newPendingVaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          newPendingVaultKeyBinding: VAULT_KEY_BINDING_REQUEST,
         },
       },
       Setup2faRequest: {
@@ -1623,6 +1717,7 @@ export const swaggerSpec: JsonObject = {
             description:
               'The auth hash derived from the master password, never the password itself.',
           },
+          vaultKeyFormat: VAULT_KEY_FORMAT_PROPERTY,
         },
       },
       VerifyUnlockResult: {
@@ -1634,6 +1729,7 @@ export const swaggerSpec: JsonObject = {
           encryptedVaultKey: { type: 'string', minLength: 1, maxLength: 200 },
           vaultKeyIv: { type: 'string', minLength: 1, maxLength: 24 },
           vaultKeyTag: { type: 'string', minLength: 1, maxLength: 32 },
+          vaultKeyBinding: VAULT_KEY_BINDING_ANSWER,
           vaultKeyVersion: {
             type: 'integer',
             minimum: 0,
@@ -1749,7 +1845,7 @@ export const swaggerSpec: JsonObject = {
             type: 'object',
             additionalProperties: true,
             description:
-              "Per action. `token_reuse_detected` (a refresh token presented again after it was rotated, so its family, every trusted device and every device proof were revoked): `familyIdHash` (the first 16 hex characters of the SHA-256 of the revoked family id, never the id or any token), `sessionsRevoked` and `trustedDevicesRevoked` (what this detection revoked; a second replay racing it may have revoked some first) and `revokedDeviceInfo` (`userAgent`, `ip`: the browser the family was issued to; the row's own `ipAddress` and `userAgent` are those of the request that replayed the token). `session_revoke` (log out everywhere) carries `sessionsRevoked` and `trustedDevicesRevoked`; `password_change` with `method` `reset` carries `trustedDevicesRevoked`.",
+              "Per action. `token_reuse_detected` (a refresh token presented again after it was rotated, so its family, every trusted device and every device proof were revoked): `familyIdHash` (the first 16 hex characters of the SHA-256 of the revoked family id, never the id or any token), `sessionsRevoked` and `trustedDevicesRevoked` (what this detection revoked; a second replay racing it may have revoked some first) and `revokedDeviceInfo` (`userAgent`, `ip`: the browser the family was issued to; the row's own `ipAddress` and `userAgent` are those of the request that replayed the token). `session_revoke` (log out everywhere) carries `sessionsRevoked` and `trustedDevicesRevoked`, or only `via: 'cli'` when the operator ended the account's sessions with the `end-sessions` command; `password_change` with `method` `reset` carries `trustedDevicesRevoked`. `backup_restored` carries what was restored and skipped and, when anything was reported, `itemSkipCounts` and `folderSkipCounts`: how many entries for each `reason` of the restore's answer (`trashed_auto_restored` is counted there too, although such an item was restored); an entry written by an earlier version held lists instead, which are left out. Details that would take more than 8,192 bytes are replaced by `truncated: true` and, where the entry names them, `itemId`, `folderId` and `contentChanged`.",
           },
           ipAddress: { type: 'string' },
           userAgent: { type: 'string' },
@@ -1919,11 +2015,13 @@ export const swaggerSpec: JsonObject = {
               inserts: {
                 type: 'array',
                 default: [],
+                maxItems: MAX_IMPORT_ITEMS,
                 items: { $ref: '#/components/schemas/ImportInsertItem' },
               },
               updates: {
                 type: 'array',
                 default: [],
+                maxItems: MAX_IMPORT_ITEMS,
                 items: { $ref: '#/components/schemas/ImportUpdateItem' },
               },
             },
@@ -2074,7 +2172,7 @@ export const swaggerSpec: JsonObject = {
             type: 'string',
             minLength: 1,
             maxLength: 26214400,
-            description: `Backup file contents (max 25 MB): a JSON object whose \`items\` and \`folders\`, when present, are arrays of objects, at most ${String(MAX_IMPORT_ITEMS)} entries in total, ${String(MAX_ITEMS_PER_USER)} items and ${String(MAX_FOLDERS_PER_USER)} folders. Anything else is refused with 400 before the restore takes any lock.`,
+            description: `Backup file contents (max 25 MB): a JSON object with \`items\`, \`folders\` or both, each an array of objects, at most ${String(MAX_IMPORT_ITEMS)} entries in total, ${String(MAX_ITEMS_PER_USER)} items and ${String(MAX_FOLDERS_PER_USER)} folders. Anything else is refused with 400 before the restore takes any lock.`,
           },
           vaultKeyVersion: VAULT_KEY_VERSION_PROPERTY,
         },
@@ -2405,7 +2503,7 @@ export const swaggerSpec: JsonObject = {
       NotFound: errorResponse('Requested resource not found'),
       RateLimited: errorResponse('Rate limit exceeded'),
       ValidationError: errorResponse(
-        'Request body failed schema validation. A JSON body nested more than 32 levels deep is refused the same way on every route, before validation runs.',
+        'Request body failed schema validation. Refused the same way on every route, before validation runs: a JSON body nested more than 32 levels deep or holding too many objects, arrays or values, and a body field or query parameter named by a number.',
       ),
       Acknowledged: successResponse(
         'The operation succeeded and returns no payload beyond the acknowledgement',
@@ -2431,7 +2529,8 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'List documents',
         description:
-          "The caller's own documents that are not in the trash, paginated. The server cannot sort by name — the name lives inside encryptedMeta and it never sees it — so the sort keys are the three columns it does hold, and the document id breaks ties so that skip/limit pagination has a total order and a row cannot slip across a page boundary between two requests.",
+          "The caller's own documents that are not in the trash, paginated. The server cannot sort by name — the name lives inside encryptedMeta and it never sees it — so the sort keys are the three columns it does hold, and the document id breaks ties so that skip/limit pagination has a total order and a row cannot slip across a page boundary between two requests. " +
+          LIST_PAGE_SENDING,
         security: [{ bearerAuth: [] }],
         parameters: [
           ...LIST_PAGE_PARAMS,
@@ -2464,6 +2563,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: pageEnvelope('Paginated documents', '#/components/schemas/DocumentResponse'),
           ...DOCUMENT_INPUT_ERRORS,
+          503: DOCUMENT_LIST_BUSY,
         },
       },
     },
@@ -2473,7 +2573,8 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'List trashed documents',
         description:
-          'Documents this account has moved to the trash, paginated and sorted by deletion time by default. A trashed document still occupies its object in the bucket and still counts against the storage quota reported by GET /documents/usage, so recovering that space needs a permanent delete rather than a trash.',
+          'Documents this account has moved to the trash, paginated and sorted by deletion time by default. A trashed document still occupies its object in the bucket and still counts against the storage quota reported by GET /documents/usage, so recovering that space needs a permanent delete rather than a trash. ' +
+          LIST_PAGE_SENDING,
         security: [{ bearerAuth: [] }],
         parameters: [
           ...LIST_PAGE_PARAMS,
@@ -2493,6 +2594,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: pageEnvelope('Paginated trashed documents', '#/components/schemas/DocumentResponse'),
           ...DOCUMENT_INPUT_ERRORS,
+          503: DOCUMENT_LIST_BUSY,
         },
       },
     },
@@ -2584,7 +2686,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Documents'],
         summary: 'Store one sealed segment',
         description:
-          'Stores one part of a transfer. The body is the raw sealed segment as application/octet-stream, `Content-Length` is required (411 without it), and `x-hv-part-sha256` carries the SHA-256 the server recomputes over the bytes it received. Every part must be exactly the size the declaration of the transfer frames: the ciphertext chunk size for every part but the last, and for the last the declared plaintext length minus the full segments before it, plus one 16-byte tag. The storage engine accepts a short middle part, and one would shift every later segment boundary and leave the document permanently undecryptable, so the server is what refuses it; holding the last part to the declaration also means a transfer can never stage more bytes than init reserved for it. Re-sending a part number replaces its ledger entry rather than adding a second one, which is what makes a retried part safe. Two refusals on this route are about CAPACITY rather than the request: 503 when this account already holds its share of the parts the server buffers at once (retry in a second — the header says so), and a dropped connection when the body does not arrive inside the deadline this route sets for it. Both leave the transfer resumable, and neither stores anything.',
+          'Stores one part of a transfer. The body is the raw sealed segment as application/octet-stream, `Content-Length` is required (411 without it), and `x-hv-part-sha256` carries the SHA-256 the server recomputes over the bytes it received. Every part must be exactly the size the declaration of the transfer frames: the ciphertext chunk size for every part but the last, and for the last the declared plaintext length minus the full segments before it, plus one 16-byte tag. The storage engine accepts a short middle part, and one would shift every later segment boundary and leave the document permanently undecryptable, so the server is what refuses it; holding the last part to the declaration also means the ledger of a transfer can never exceed what init reserved for it. Re-sending a part number replaces its ledger entry rather than adding a second one, which is what makes a retried part safe, and re-sending exactly the bytes already stored is acknowledged without storing them again. The storage engine keeps every other copy it is sent until the transfer ends, so what a transfer sends is counted over all its attempts, and past four times its declared size it is refused with 409 and has to be opened again. Two refusals on this route are about CAPACITY rather than the request: 503 when this account already holds its share of the parts the server buffers at once (retry in a second — the header says so), and a dropped connection when the body does not arrive inside the deadline this route sets for it. Both leave the transfer resumable, and neither stores anything.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         parameters: [
           UPLOAD_ID_PARAM,
@@ -2630,6 +2732,9 @@ export const swaggerSpec: JsonObject = {
             },
           }),
           ...DOCUMENT_ITEM_WRITE_ERRORS,
+          409: errorResponse(
+            'This transfer has sent as many bytes as it may, counted over every attempt, and nothing of this request was stored. Waiting does not help: cancel the transfer and open a new one',
+          ),
           411: errorResponse('The request declared no Content-Length'),
           413: errorResponse('The body is larger than one sealed segment'),
           415: errorResponse('The body was not sent as unencoded application/octet-stream'),
@@ -2974,7 +3079,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Register a new account',
         description:
-          "Creates a new user account, subject to the operator's REGISTRATION_MODE (published as `registration.mode` on GET /config). Returns the same generic success for every registration that is not refused outright (prevents email enumeration): an existing account receives a notification email instead of an error, and an address outside REGISTRATION_ALLOWED_DOMAINS gets the same answer with nothing created and nothing mailed. A closed server refuses every registration with 403, and a server that registers by invitation refuses one without a valid `invitationToken` for its address with 403; both refusals are decided before the account lookup, so neither says anything about whether the address is registered. Rate limited: 20 req/IP per 15 min, shared with the other credential endpoints.",
+          "Creates a new user account, subject to the operator's REGISTRATION_MODE (published as `registration.mode` on GET /config). Returns the same generic success for every registration that is not refused outright, so this answer does not tell a registered address from a new one (a later sign-in with the chosen password can: only a new address is asked to verify it): an existing account receives a notification email instead of an error, and an address outside REGISTRATION_ALLOWED_DOMAINS gets the same answer with nothing created and nothing mailed. A closed server refuses every registration with 403, and a server that registers by invitation refuses one without a valid `invitationToken` for its address with 403; both refusals are decided before the account lookup, so neither says anything about whether the address is registered. Rate limited: 20 req/IP per 15 min, shared with the other credential endpoints.",
         requestBody: jsonRequestBody('RegisterRequest'),
         responses: {
           201: successResponse('Registration initiated (check email for verification link)'),
@@ -2992,7 +3097,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Login with credentials',
         description:
-          'Authenticates with email and auth hash. If 2FA is enabled, returns a temporary token for the 2FA step — UNLESS the request carries a valid `trustedDevice` cookie for this account, in which case the 2FA step is skipped and the login completes directly (the cookie is checked strictly after the password comparison, so a wrong password never consumes it). A recognized trusted-device cookie is consumed and rotated, carrying its original expiry forward; an unknown/expired/foreign cookie is cleared and the login falls back to the normal 2FA prompt. A completed sign-in also sets (or rotates) the httpOnly `__hv_device` proof cookie (path `/api/v1/auth`, 30 days): while the PASSWORD of the account is locked after too many wrong attempts, a request presenting a live proof for this account is answered normally, and every other request gets exactly the answer a wrong password gets, whether or not the password was right (same status, message, delay and audit row), so a lockout never confirms a guess. A wrong password presented with a proof counts against the proof (five in 15 min revoke it), not against the account. Rate limited: 20 req/IP per 15 min. Progressive delay: 1s at 3+ failures, 3s at 5+, 5s at 7+.',
+          'Authenticates with email and auth hash. If 2FA is enabled, returns a temporary token for the 2FA step — UNLESS the request carries a valid `trustedDevice` cookie for this account, in which case the 2FA step is skipped and the login completes directly (the cookie is checked strictly after the password comparison, so a wrong password never consumes it). A recognized trusted-device cookie is consumed and rotated, carrying its original expiry forward; an unknown/expired/foreign cookie is cleared and the login falls back to the normal 2FA prompt. A completed sign-in also sets (or rotates) the httpOnly `__hv_device` proof cookie (path `/api/v1/auth`, 30 days): while the PASSWORD of the account is locked after too many wrong attempts, a request presenting a live proof for this account is answered normally, and every other request gets exactly the answer a wrong password gets, whether or not the password was right (same status, message, delay and audit row), so a lockout never confirms a guess. A wrong password presented with a proof counts against the proof (five in 15 min revoke it), not against the account. An attempt that counts is counted before the password is checked and taken back when it was right. Rate limited: 20 req/IP per 15 min. Progressive delay: 1s at 3+ failures at the address, 3s at 5+, 5s at 7+; a right password does not end it, and a request presenting a live proof for this account is neither delayed nor counted toward it.',
         requestBody: jsonRequestBody('LoginRequest'),
         responses: {
           200: {
@@ -3014,6 +3119,9 @@ export const swaggerSpec: JsonObject = {
           ),
           403: errorResponse(
             'The CSRF token is missing or invalid. Never a lockout: a password lockout answers 401 as above.',
+          ),
+          409: outdatedClientConflict(
+            'Nothing was counted, spent or issued: no challenge, no session, no trusted device.',
           ),
           429: { $ref: '#/components/responses/RateLimited' },
         },
@@ -3053,6 +3161,7 @@ export const swaggerSpec: JsonObject = {
           403: errorResponse(
             '`ACCOUNT_LOCKED`: the SECOND factor is locked after too many wrong codes (counted here and at every other code check). The password is already proven at this step, so naming the lock confirms nothing; a PASSWORD lockout does not refuse this step. The same status also answers a missing or invalid CSRF token.',
           ),
+          409: outdatedClientConflict('Neither the code nor the challenge was spent.'),
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3088,7 +3197,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Logout current session',
         description:
-          "Ends the caller's own session: deletes the refresh token named by the cookie and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
+          "Ends the caller's own session, whatever it has renewed to since the cookie was issued, and clears the refresh and CSRF cookies. When the cookie belongs to a different account, because another tab of the same browser signed in to it, nothing is deleted and both cookies are kept: they are that account's session. The sign-out is answered with 200 and recorded in the audit log in every case.",
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('Logged out'),
@@ -3123,6 +3232,7 @@ export const swaggerSpec: JsonObject = {
         requestBody: jsonRequestBody('VerifyUnlockRequest'),
         responses: {
           ...ACKNOWLEDGED_REAUTH_RESPONSES,
+          409: outdatedClientConflict('No unlock was recorded.'),
           200: jsonEnvelope(
             "Unlock verified. `data` is the account's CURRENT wrapped vault key and its generation, which the unlock derives the vault key from instead of the copy the browser cached at sign-in: a rotation made in another session re-wraps a new vault key under the same master key and revokes no session, so that cached copy would open the superseded key. Sent only after the auth hash matched; a 401 carries no `data`.",
             { $ref: '#/components/schemas/VerifyUnlockResult' },
@@ -3138,7 +3248,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Auth'],
         summary: 'Logout all other sessions',
         description:
-          'Revokes all refresh tokens except the current session, every trusted device, and every `__hv_device` proof, including the one this browser presented; a browser that presented a live proof for the account is given a fresh one in its place (single-use for single-use). Cancels every open two-factor challenge of the account. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients).',
+          'Ends every session except the current one, a session that renews at that very moment included, and revokes every trusted device, and every `__hv_device` proof, including the one this browser presented; a browser that presented a live proof for the account is given a fresh one in its place (single-use for single-use). Cancels every open two-factor challenge of the account. Suspends every backup recipient other than the account address until the owner saves the list again (PUT /backup/recipients). The current session is spared only while the refresh cookie sent with the request is unspent: when a copy of it has been renewed elsewhere, that session ends too, and the next refresh with the spent cookie reports the reuse.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         responses: {
           200: successResponse('All other sessions revoked'),
@@ -3239,6 +3349,9 @@ export const swaggerSpec: JsonObject = {
           200: successResponse('Password reset successful'),
           403: { $ref: '#/components/responses/Forbidden' },
           400: { $ref: '#/components/responses/ValidationError' },
+          409: errorResponse(
+            'The account holds a wrapped vault key bound to its epoch and generation, and the new one in this request is unbound (`newVaultKeyBinding` is absent): the page is older than the vault key. The password is unchanged and the link still works. Reload the app and open the link again.',
+          ),
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3299,6 +3412,7 @@ export const swaggerSpec: JsonObject = {
           200: pageEnvelope('Paginated vault items', '#/components/schemas/VaultItemResponse'),
           401: { $ref: '#/components/responses/Unauthorized' },
           429: { $ref: '#/components/responses/RateLimited' },
+          503: VAULT_LIST_BUSY,
         },
       },
       post: {
@@ -3315,8 +3429,10 @@ export const swaggerSpec: JsonObject = {
           429: { $ref: '#/components/responses/RateLimited' },
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            'The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported, which is retried unchanged once it finishes; and how a create whose `idNonce` derives an id that is already stored is refused, which on a retry means the first delivery landed.',
+            'The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported, which is retried unchanged once it finishes; and how a create whose `idNonce` derives an id that is already stored is refused, which on a retry means the first delivery landed.' +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
         },
       },
     },
@@ -3344,6 +3460,7 @@ export const swaggerSpec: JsonObject = {
           200: pageEnvelope('Paginated trashed items', '#/components/schemas/VaultItemResponse'),
           401: { $ref: '#/components/responses/Unauthorized' },
           429: { $ref: '#/components/responses/RateLimited' },
+          503: VAULT_LIST_BUSY,
         },
       },
     },
@@ -3402,7 +3519,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['Vault'],
         summary: 'Bulk re-encrypt vault items',
         description:
-          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) A rotation that succeeds also removes the copy of the replaced vault key stored with the backup settings (`bwkEncryptedVaultKey`, `bwkVaultKeyIv`, `bwkVaultKeyTag`); send a copy of the new key through POST /backup/setup or POST /backup/change-password. With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key and removes no copy. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
+          'Re-encrypts an account onto a new vault key: every item, every folder and every document key, in one request. (Changing the master password does not need this: it re-wraps the SAME vault key, through PUT /user/change-password.) A rotation that succeeds also removes the copy of the replaced vault key stored with the backup settings (`bwkEncryptedVaultKey`, `bwkVaultKeyIv`, `bwkVaultKeyTag`); send a copy of the new key through POST /backup/setup or PUT /backup/change-password. With `reseal: true` it re-seals every row under the SAME key instead, to move each row to the current field format, and stores no key and removes no copy. Verifies the current auth hash before proceeding. The payload must name EVERY row the account holds, including trashed ones — the request is refused with 409 when it does not, because a row created between the enumeration and the request would otherwise be left under the superseded key. ' +
           PASSWORD_VERIFY_LARGE_BODY_BUDGET +
           ' Each server process admits at most one restore or key rotation per account at a time, and a few in total; a request past the process budget waits for a slot before its body is read.',
         security: [{ bearerAuth: [], csrfToken: [] }],
@@ -3439,10 +3556,11 @@ export const swaggerSpec: JsonObject = {
           400: { $ref: '#/components/responses/ValidationError' },
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
-            "Every rotation is refused for a vault key version that is not the account's current one, or for none once the account has rotated. The same status, carrying no `data`, means the rotation was refused and the vault key was NOT changed: another rotation is already running, a named row could not be updated, the payload did not cover every row the account holds, an interrupted rotation is still outstanding and this request neither adopts its pending vault key nor sets discardPendingVaultKey (a re-seal must finish it first), a re-seal named a wrapper that is not the stored one, or the payload carries a field sealed to its row without `vaultFieldFormat: 2`. Re-read the vault and retry. It is also returned before the body is read when this account already has a restore or key rotation in flight." +
+            "Every rotation is refused for a vault key version that is not the account's current one, or for none once the account has rotated. The same status, carrying no `data`, means the rotation was refused and the vault key was NOT changed: another rotation is already running, a named row could not be updated, the payload did not cover every row the account holds, an interrupted rotation is still outstanding and this request neither adopts its pending vault key nor sets discardPendingVaultKey (a re-seal must finish it first), a re-seal named a wrapper that is not the stored one, the new wrapper is unbound while the account holds a bound one (an outdated page: reload it), the payload carries a field sealed to its row without `vaultFieldFormat: 2`, or the database rolled the rotation back, most often because it does not have the memory to hold it in one transaction (given up after three attempts: retry later, or give the database more memory). Re-read the vault and retry. It is also returned before the body is read when this account already has a restore or key rotation in flight." +
               ROW_CHANGED_SINCE_READ_CONFLICT +
               RESEAL_LOCK_BUSY,
           ),
+          ...LARGE_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3481,8 +3599,10 @@ export const swaggerSpec: JsonObject = {
           400: { $ref: '#/components/responses/ValidationError' },
           401: { $ref: '#/components/responses/Unauthorized' },
           409: errorResponse(
-            "Nothing was deleted: the account's vault key changed since the entries were checked (check again), an interrupted vault key rotation is outstanding (finish it first: its key may open these entries), or a vault key rotation is running. No `data`.",
+            "Nothing was deleted: the account's vault key changed since the entries were checked (check again), an interrupted vault key rotation is outstanding (finish it first: its key may open these entries), or a vault key rotation is running. No `data`." +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -3492,12 +3612,14 @@ export const swaggerSpec: JsonObject = {
         operationId: 'getVaultItem',
         tags: ['Vault'],
         summary: 'Get vault item',
-        description: 'Returns a single vault item by ID.',
+        description:
+          'Returns a single vault item by ID. Rate limited: 3,100 req/user per 15 min, a budget of its own.',
         security: [{ bearerAuth: [] }],
         parameters: [ID_PATH_PARAM],
         responses: {
           200: jsonEnvelope('Vault item', { $ref: '#/components/schemas/VaultItemResponse' }),
           401: { $ref: '#/components/responses/Unauthorized' },
+          429: { $ref: '#/components/responses/RateLimited' },
           404: { $ref: '#/components/responses/NotFound' },
         },
       },
@@ -3516,8 +3638,10 @@ export const swaggerSpec: JsonObject = {
           404: { $ref: '#/components/responses/NotFound' },
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            `The same status, carrying no \`data\`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes. ${ROW_CHANGED_CONFLICT}`,
+            `The same status, carrying no \`data\`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes. ${ROW_CHANGED_CONFLICT}` +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
         },
       },
       delete: {
@@ -3786,7 +3910,7 @@ export const swaggerSpec: JsonObject = {
           ),
           400: { $ref: '#/components/responses/ValidationError' },
           409: staleVaultKeyConflict(
-            'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with all three of those fields.' +
+            'This is the endpoint where the refusal matters most: the new wrapper REPLACES the stored one, so accepting a wrapper built from a superseded vault key would overwrite the only copy of the live one and there is nothing anywhere that could decrypt the vault afterwards. The same status, carrying no `data`, is also how a vault-key rotation that is currently in progress is reported; that one is retried unchanged once it finishes, and how a change is refused for not carrying an outstanding interrupted rotation forward (see `newPendingEncryptedVaultKey`), which is resolved by re-reading the profile and re-sending with that whole wrapper. It is also how a new wrapper that is unbound is refused while the account holds a bound one (an outdated page: reload it), and how two wrappers are refused that do not belong together: the carried interrupted rotation has to be unbound beside an unbound new wrapper, or bound in the same epoch with a higher generation.' +
               RESEAL_LOCK_BUSY,
           ),
           429: { $ref: '#/components/responses/RateLimited' },
@@ -3838,7 +3962,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Complete 2FA setup',
         description:
-          'Verifies a TOTP code to finalize 2FA setup. Returns backup codes. Rate limited: 20 req/user per 15 min.',
+          'Verifies a TOTP code to finalize 2FA setup. Returns backup codes, which no other answer shows. Ends every other session of the account, as POST /auth/logout-all does, and revokes every trusted device. If that fails, two-factor authentication is on all the same: the answer is still 200 with the backup codes, and `otherSessionsEnded` is false. Rate limited: 20 req/user per 15 min.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('Verify2faRequest'),
         responses: {
@@ -3864,6 +3988,12 @@ export const swaggerSpec: JsonObject = {
                           type: 'array',
                           items: { type: 'string' },
                         },
+                        otherSessionsEnded: {
+                          type: 'boolean',
+                          enum: [false],
+                          description:
+                            'Present only when the other sessions or the trusted devices could not all be ended. End them with POST /auth/logout-all.',
+                        },
                       },
                     },
                   },
@@ -3882,7 +4012,7 @@ export const swaggerSpec: JsonObject = {
         tags: ['User'],
         summary: 'Disable 2FA',
         description:
-          'Disables two-factor authentication. Requires the password and a current TOTP code (not a backup code). ' +
+          'Disables two-factor authentication. Requires the password and a current TOTP code (not a backup code). Ends every other session of the account, as POST /auth/logout-all does, and revokes every trusted device. ' +
           PASSWORD_VERIFY_BUDGET,
         security: [{ bearerAuth: [], csrfToken: [] }],
         requestBody: jsonRequestBody('Disable2faRequest'),
@@ -3961,7 +4091,8 @@ export const swaggerSpec: JsonObject = {
         operationId: 'revokeSession',
         tags: ['User'],
         summary: 'Revoke session',
-        description: 'Revokes a specific active session by its refresh token ID.',
+        description:
+          'Ends the session a listed ID belongs to, whatever it has renewed to since the list was read. 404 when it is already over.',
         security: [{ bearerAuth: [], csrfToken: [] }],
         parameters: [ID_PATH_PARAM],
         responses: {
@@ -4259,8 +4390,10 @@ export const swaggerSpec: JsonObject = {
           401: { $ref: '#/components/responses/Unauthorized' },
           409: staleVaultKeyConflict(
             'The same status, carrying no `data`, also reports a vault-key rotation in flight, another import for this account already running, an insert whose `idNonce` derives an id that is already stored (nothing is inserted), and an item an update targeted having been modified or removed mid-request. Under `skip` and `overwrite`, re-running the import is safe: the client re-resolves against the current vault and sends only what is left. Under `keep_both` nothing is ever matched, so a re-run inserts the rows that already landed a second time.' +
-              RESEAL_LOCK_BUSY,
+              RESEAL_LOCK_BUSY +
+              ACCOUNT_BODY_BUSY,
           ),
+          ...ACCOUNT_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },
@@ -4280,7 +4413,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: successResponse('Backup configured'),
           400: { $ref: '#/components/responses/ValidationError' },
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: BACKUP_KEY_PROOF_REFUSED,
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
             "The wrapper this request stores is the account's vault key sealed under the backup " +
@@ -4393,7 +4526,7 @@ export const swaggerSpec: JsonObject = {
         operationId: 'downloadBackup',
         tags: ['Backup'],
         summary: 'Download backup',
-        description: `Downloads the account's encrypted backup. Its rows never carry the account id (\`userId\`) or the version counter (\`__v\`); each keeps the \`_id\` a restore matches on. Streamed as it is read from the database (chunked; no \`Content-Length\`). The size is decided before the first byte, so an oversized backup is a whole 413. A client that has not taken the file by an absolute deadline (its estimated size at 128 KiB/s, plus 30 s) is cut off, and a failure after the first byte ends the connection rather than appending an error, so a truncated file is never mistaken for a whole one. The keys in the file are read before its first row and checked again after its last: if they changed meanwhile, the file is refused with 409 while nothing has been sent, and cut off before its end afterwards. The download is recorded (\`backup_download\` with \`completed\`) whether or not it finished. It carries no document: a browser-built full backup reads this download first and adds every document's stored ciphertext to it. Rate limited: 10 req/user per 15 min.${HEAVY_RESPONSE_ADMISSION}`,
+        description: `Downloads the account's encrypted backup. Its rows never carry the account id (\`userId\`) or the version counter (\`__v\`); each keeps the \`_id\` a restore matches on. Streamed as it is read from the database (chunked; no \`Content-Length\`). The size is decided before the first byte, so an oversized backup is a whole 413. A client that has not taken the file by an absolute deadline (its estimated size at 128 KiB/s, plus 30 s) is cut off, and a failure after the first byte ends the connection rather than appending an error, so a truncated file is never mistaken for a whole one. The keys in the file are read before its first row and checked again after its last: if they changed meanwhile, the file is refused with 409 while nothing has been sent, and cut off before its end afterwards. The download is recorded (\`backup_download\` with \`completed\`) whether or not it finished. \`HEAD\` is refused with 405, because it would record a backup that was never sent. It carries no document: a browser-built full backup reads this download first and adds every document's stored ciphertext to it. Rate limited: 10 req/user per 15 min.${HEAVY_RESPONSE_ADMISSION}`,
         security: [{ bearerAuth: [] }],
         responses: {
           400: errorResponse('Backup encryption has not been set up yet.'),
@@ -4445,7 +4578,7 @@ export const swaggerSpec: JsonObject = {
         responses: {
           200: successResponse('Backup password changed'),
           400: { $ref: '#/components/responses/ValidationError' },
-          401: { $ref: '#/components/responses/Unauthorized' },
+          401: BACKUP_KEY_PROOF_REFUSED,
           404: { $ref: '#/components/responses/NotFound' },
           409: staleVaultKeyConflict(
             "Re-keying backup encryption re-seals the account's vault key under a new backup " +
@@ -4488,7 +4621,7 @@ export const swaggerSpec: JsonObject = {
                         itemSkipReasons: {
                           type: 'array',
                           description:
-                            'One entry per item not stored as requested: `itemId` and a machine-readable `reason` such as `conflict_skipped`, `invalid_item_type`, `missing_encryption_fields`, or `storage_limit` (no room left in the account storage quota, or under the item limit once another request took the last place; the rest of the restore goes on).',
+                            'One entry per item not stored as requested: `itemId` (the item’s `_id` in the file; without a valid one, `unknown` for `invalid_item_type` and `missing_encryption_fields`, and an id the server made up otherwise) and a machine-readable `reason` such as `conflict_skipped`, `invalid_item_type`, `missing_encryption_fields`, or `storage_limit` (no room left in the account storage quota, or under the item limit once another request took the last place; the rest of the restore goes on).',
                           items: {
                             type: 'object',
                             properties: { itemId: { type: 'string' }, reason: { type: 'string' } },
@@ -4532,6 +4665,7 @@ export const swaggerSpec: JsonObject = {
               RESEAL_LOCK_BUSY +
               ' It also answers an overwrite whose row other requests kept changing while the restore saved it (three attempts); the rows restored before it stay restored.',
           ),
+          ...LARGE_BODY_REFUSALS,
           429: { $ref: '#/components/responses/RateLimited' },
         },
       },

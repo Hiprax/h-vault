@@ -246,7 +246,7 @@ async function run(
 ): Promise<FullBackupResult> {
   // ONE snapshot: the key, its generation and the master key are a statement
   // about the same instant, which the two key checks below depend on.
-  const { mek, vaultKey, vaultKeyVersion } = useAuthStore.getState();
+  const { mek, vaultKey, vaultKeyVersion, user } = useAuthStore.getState();
   if (mek === null || vaultKey === null) throw abortedStop(signal);
 
   options.onProgress({ phase: 'vault' });
@@ -269,7 +269,8 @@ async function run(
         'Your vault is larger than a restore accepts, so a full backup of it could not be restored.',
     };
   }
-  const fileRefusal = await checkFileKeys(vault, { mek, vaultKey }, options.signer.wrapper);
+  const session = { mek, vaultKey, email: user?.email };
+  const fileRefusal = await checkFileKeys(vault, session, options.signer.wrapper);
   if (fileRefusal !== null) return { saved: false, ...fileRefusal };
 
   const counts = vaultCounts(vault);

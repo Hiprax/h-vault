@@ -761,6 +761,27 @@ describe('Server Config Validation', () => {
       );
     });
 
+    it.each([
+      [undefined, false],
+      ['', false],
+      ['false', false],
+      ['true', true],
+    ])('DOCUMENT_ORPHAN_SWEEP_FORCE=%s resolves to %s (it defaults OFF)', async (value, on) => {
+      // It switches off the check that stops the hourly clean-up from deleting every
+      // file an older database does not know, so nothing but `true` may turn it on.
+      const { config } = await loadConfigWithEnv({ DOCUMENT_ORPHAN_SWEEP_FORCE: value });
+      expect(config.DOCUMENT_ORPHAN_SWEEP_FORCE).toBe(on);
+    });
+
+    it.each(['1', 'TRUE', 'yes', 'on', ' true'])(
+      'refuses DOCUMENT_ORPHAN_SWEEP_FORCE=%s rather than guessing what it meant',
+      async (value) => {
+        await expect(loadConfigWithEnv({ DOCUMENT_ORPHAN_SWEEP_FORCE: value })).rejects.toThrow(
+          'DOCUMENT_ORPHAN_SWEEP_FORCE',
+        );
+      },
+    );
+
     // -------------------------------------------------------------------------
     // The release check
     // -------------------------------------------------------------------------
@@ -1407,6 +1428,38 @@ describe('Server Config Validation', () => {
       );
     });
 
+    it.each(['26', '100'])(
+      'BACKUP_MAX_SIZE_MB=%s boots, is lowered to the 25 MB a restore accepts, and says so once',
+      async (value) => {
+        mockWarn.mockClear();
+
+        const { config } = await loadConfigWithEnv({ BACKUP_MAX_SIZE_MB: value });
+
+        expect(config.BACKUP_MAX_SIZE_MB).toBe(25);
+        const warnings = mockWarn.mock.calls.filter(([message]) =>
+          String(message).includes('BACKUP_MAX_SIZE_MB'),
+        );
+        expect(warnings).toEqual([
+          [
+            `BACKUP_MAX_SIZE_MB is ${value}, but a restore accepts at most 25 MB. ` +
+              'Using 25, so that no backup is made that is too large to restore.',
+          ],
+        ]);
+      },
+    );
+
+    it.each(['1', '24', '25'])(
+      'BACKUP_MAX_SIZE_MB=%s is used as it is, without a warning',
+      async (value) => {
+        mockWarn.mockClear();
+
+        const { config } = await loadConfigWithEnv({ BACKUP_MAX_SIZE_MB: value });
+
+        expect(config.BACKUP_MAX_SIZE_MB).toBe(Number(value));
+        expect(mockWarn).not.toHaveBeenCalledWith(expect.stringContaining('BACKUP_MAX_SIZE_MB'));
+      },
+    );
+
     it('BACKUP_RETENTION_DAYS above 365 is rejected', async () => {
       await expect(loadConfigWithEnv({ BACKUP_RETENTION_DAYS: '400' })).rejects.toThrow(
         /Invalid environment configuration/,
@@ -1808,10 +1861,11 @@ describe('Server Config Validation', () => {
       const { config, DEFAULT_DOCUMENT_PART_BODY_TIMEOUT_MS } = await loadConfigWithEnv({
         ...DEADLINE_KEYS,
       });
-      const { LARGE_JSON_BODY_LIMIT_BYTES } =
-        await import('../src/middleware/largeBodyAdmission.js');
-      const { DOCUMENT_CIPHERTEXT_CHUNK_BYTES, MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND } =
-        await import('@hvault/shared');
+      const {
+        DOCUMENT_CIPHERTEXT_CHUNK_BYTES,
+        LARGE_JSON_BODY_LIMIT_BYTES,
+        MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
+      } = await import('@hvault/shared');
       // The largest body any route accepts, and one sealed document segment, each
       // at the one divisor both deadlines share. A literal default that drifted
       // from either would still pass a test that only read the number back.

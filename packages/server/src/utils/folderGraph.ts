@@ -5,10 +5,11 @@ import { Folder } from '../models/Folder.js';
 /**
  * Shared folder-graph helpers.
  *
- * Ancestor traversal was previously module-private to `folderController`, but
- * the backup restore flow is a SECOND consumer (it must break folder cycles
- * planted by a tampered backup). Both call sites use the identical, tested
- * traversal here so the logic never diverges into two copies.
+ * Two questions, asked in two ways. A single folder being created or moved asks the
+ * DATABASE for that folder's ancestors (`getAncestorChain`, `hasCycle`): one query,
+ * whatever the account holds. A restore has written many folders at once and must find
+ * every cycle among them, so it reads all the parents ONCE and walks them in memory
+ * (`cycleClosingFolders`); one ancestor query per folder there costs minutes.
  */
 
 /**
@@ -79,9 +80,9 @@ export async function getAncestorChain(
  *
  * The ancestor traversal is bounded by `MAX_FOLDERS_PER_USER`, NOT by
  * `MAX_FOLDER_NESTING_DEPTH`: a cycle's start node only re-enters its own
- * ancestor set at recursion depth `cycleLength - 1`, and the restore path
- * (`restoreBackup`) writes folders directly, bypassing the nesting-depth guard —
- * so a tampered backup can plant a cycle far longer than 50. A cycle can involve
+ * ancestor set at recursion depth `cycleLength - 1`, and a restore writes folders
+ * directly, bypassing the nesting-depth guard, so chains far longer than 50 can be
+ * stored and one re-parent can then close a cycle as long. A cycle can involve
  * at most every folder the user owns, so a cap of `MAX_FOLDERS_PER_USER`
  * guarantees the start node is reached for ANY real cycle. For acyclic data the
  * traversal still stops at the real root well before the cap, so the higher
@@ -90,4 +91,42 @@ export async function getAncestorChain(
 export async function hasCycle(folderId: string, userId: string): Promise<boolean> {
   const { ancestorIds } = await getAncestorChain(folderId, userId, MAX_FOLDERS_PER_USER);
   return ancestorIds.includes(folderId);
+}
+
+/** A folder as `cycleClosingFolders` reads it: its id, and its parent's when it has one. */
+export interface FolderParent {
+  _id: mongoose.Types.ObjectId;
+  parentId?: mongoose.Types.ObjectId | null | undefined;
+}
+
+/**
+ * Of every cycle among `folders`, the ONE folder whose parent closes it: clearing the
+ * parent of each folder returned leaves no cycle, and no other folder needs to change.
+ *
+ * Each folder has one parent, so walking up from any of them reaches a root, a folder
+ * an earlier walk already settled, or a folder of this same walk; only the last is a
+ * cycle, and the folder just left is the one that closes it. A folder that merely HANGS
+ * OFF a cycle is on the walk too but is never met twice, so it is never returned. Every
+ * folder is passed once, so the cost is one step per folder.
+ */
+export function cycleClosingFolders(
+  folders: readonly FolderParent[],
+): { _id: mongoose.Types.ObjectId; parentId: mongoose.Types.ObjectId }[] {
+  const byId = new Map(folders.map((folder) => [String(folder._id), folder]));
+  /** Which walk reached a folder first. */
+  const reachedBy = new Map<FolderParent, FolderParent>();
+  const closing: ReturnType<typeof cycleClosingFolders> = [];
+  for (const start of folders) {
+    let current: FolderParent | undefined = start;
+    while (current !== undefined && !reachedBy.has(current)) {
+      reachedBy.set(current, start);
+      const { _id, parentId }: FolderParent = current;
+      if (!parentId) break;
+      current = byId.get(String(parentId));
+      if (current !== undefined && reachedBy.get(current) === start) {
+        closing.push({ _id, parentId });
+      }
+    }
+  }
+  return closing;
 }

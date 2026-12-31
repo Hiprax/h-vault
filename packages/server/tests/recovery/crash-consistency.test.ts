@@ -361,7 +361,7 @@ async function post(
 /**
  * Expires a lock the way its TTL does, without waiting minutes for it.
  *
- * `isVaultRotationLockHeld` reads `expiresAt > now` explicitly rather than
+ * `acquireJobLock` takes over a lock whose `expiresAt` has passed rather than
  * relying on the row being gone, precisely because MongoDB's TTL reaper runs on
  * its own schedule — so a backdated row IS the state a crashed rotation reaches
  * after five minutes, not an approximation of it. Asserted to have matched a

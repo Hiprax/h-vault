@@ -21,9 +21,9 @@
  *
  * and only for a factor whose lockout is not running at that moment.
  *
- * The process-local per-email throttle (`utils/loginThrottle.ts`) deliberately
- * keeps its old behaviour and is still cleared as soon as the password verifies:
- * it drives ONLY the progressive sleep on the password step.
+ * The process-local per-email throttle (`utils/loginThrottle.ts`) is a third count:
+ * it drives ONLY the progressive sleep on the password step, and no password, right
+ * or wrong, clears it.
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
@@ -271,12 +271,11 @@ describe('A1 — each factor keeps its own lockout counter across the two steps'
     60_000,
   );
 
-  it('clears the process-local throttle at the challenge, but not the durable counter', async () => {
-    // The two counters are easy to conflate and only one of them may be cleared
-    // by a password alone, so this pins BOTH halves of that split in one place.
-    // Both assertions can go red: moving `resetLoginAttempts` onto the
-    // completed-authentication paths leaves the throttle at 1, and restoring the
-    // old unconditional durable reset leaves the counter at 0.
+  it('a right password that still owes a code clears neither the throttle nor the durable counter', async () => {
+    // The two counters are easy to conflate, so this pins both in one place. Both
+    // assertions can go red: clearing the per-address count on a right password
+    // leaves the throttle at 0 (and lets a stranger measure that the owner signed
+    // in), and an unconditional durable reset leaves the counter at 0.
     const { user } = await create2faUser();
 
     const failed = await postLogin(agent, user.email, 'wrong-auth-hash');
@@ -286,10 +285,9 @@ describe('A1 — each factor keeps its own lockout counter across the two steps'
 
     await challenge(agent, user);
 
-    // The throttle drives only the progressive sleep on the password step, and
-    // a correct password is proof that guessing has ended, so it clears here...
-    expect(peekLoginAttempts(user.email)).toBe(0);
-    // ...while the PASSWORD factor's durable counter survives an authentication
+    // The throttle's count only ever runs out: no password, right or wrong, clears it.
+    expect(peekLoginAttempts(user.email)).toBe(1);
+    // And the PASSWORD factor's durable counter survives an authentication
     // that has not completed (only a completed sign-in clears it).
     const after = await counterOf(user.id);
     expect(after.attempts).toBe(1);

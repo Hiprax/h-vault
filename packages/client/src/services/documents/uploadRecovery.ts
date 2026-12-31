@@ -36,6 +36,9 @@
  *    a minute: a restarting app during a deploy, and the inner nginx turns the
  *    app's own 503 into a 502 without `Retry-After`.
  *  - **Server** (any other 5xx) keeps the original 1 s / 2 s / 4 s.
+ *  - **Spent** (a part's 409 with the shared `DOCUMENT_TRANSFER_BUDGET_MESSAGE`): the
+ *    upload has sent every byte the server will take for it, so no retry of it can
+ *    succeed. The store cancels it and starts the file again, once.
  *  - 404 and a session that is over abandon; 429 and every other refusal fail
  *    resumably; anything that is not an HTTP failure at all fails at once, so no
  *    bug in this client can turn into an endless loop.
@@ -48,7 +51,7 @@
  */
 
 import { isAxiosError } from 'axios';
-import { documentUploadResponseSchema } from '@hvault/shared';
+import { DOCUMENT_TRANSFER_BUDGET_MESSAGE, documentUploadResponseSchema } from '@hvault/shared';
 import { ensureCsrfToken } from '../api/client.js';
 import {
   completeDocumentUploadApi,
@@ -64,8 +67,10 @@ import {
   isAccountLocked,
   isSessionGone,
 } from '../auth/sessionFailure.js';
+import { liveWrapperOf } from '../crypto/accountVaultKey.js';
 import { cryptoService } from '../crypto/cryptoService.js';
 import { deriveWrapKey, wrapDek } from '../crypto/documentCryptoService.js';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor.js';
 import { logger } from '../../lib/logger.js';
 import { MAX_ERROR_MESSAGE_LENGTH, getApiErrorMessage } from '../../lib/utils.js';
 import { useAuthStore } from '../../stores/authStore.js';
@@ -139,6 +144,8 @@ export const LEDGER_UNREADABLE_MESSAGE =
   "The server's record of this upload could not be read, so it was not resumed. Select Retry to try again.";
 export const FILE_UNREADABLE_MESSAGE =
   'The file could not be read any more (it may have been moved, changed or deleted). Choose it again to upload it.';
+export const TRANSFER_SPENT_MESSAGE =
+  'This upload had to be sent too many times to be continued. Upload the file again.';
 export const GENERIC_UPLOAD_MESSAGE = 'The upload stopped. Select Retry to try again.';
 
 /**
@@ -163,6 +170,20 @@ export class UnresumableUploadError extends Error {
   ) {
     super(describeUploadFailure(cause, step));
     this.name = 'UnresumableUploadError';
+  }
+}
+
+/**
+ * The server will take no more bytes for this upload. Never seen outside the store,
+ * which starts the file again once or reports it through {@link toStoppedError}.
+ */
+export class TransferBudgetSpentError extends Error {
+  constructor(
+    readonly uploadId: string,
+    readonly cause: unknown,
+  ) {
+    super(TRANSFER_SPENT_MESSAGE);
+    this.name = 'TransferBudgetSpentError';
   }
 }
 
@@ -220,6 +241,9 @@ function quoting(before: string, server: string, after: string): string {
 /** `error` as an {@link UploadStoppedError}, keeping one that already is. */
 export function toStoppedError(error: unknown, step: RecoveryStep = 'part'): UploadStoppedError {
   if (error instanceof UploadStoppedError) return error;
+  if (error instanceof TransferBudgetSpentError) {
+    return new UploadStoppedError(error.message, error.cause);
+  }
   return new UploadStoppedError(describeUploadFailure(error, step), error);
 }
 
@@ -247,7 +271,8 @@ interface AttemptRecord {
   ourAbort: 'offline' | 'manual' | null;
 }
 
-type Verdict = 'unreached' | 'interrupted' | 'gateway' | 'server' | 'stale' | 'fail' | 'abandon';
+type Verdict =
+  'unreached' | 'interrupted' | 'gateway' | 'server' | 'stale' | 'spent' | 'fail' | 'abandon';
 
 function isBrowserOnline(): boolean {
   return navigator.onLine;
@@ -274,6 +299,13 @@ export function classifyFailure(
   if (status >= 500) return 'server';
   if (step === 'complete' && status === 409) {
     return staleVaultKeyVersion(error) === null ? 'gateway' : 'stale';
+  }
+  if (
+    step === 'part' &&
+    status === 409 &&
+    getApiErrorMessage(error, '') === DOCUMENT_TRANSFER_BUDGET_MESSAGE
+  ) {
+    return 'spent';
   }
   return 'fail';
 }
@@ -433,6 +465,7 @@ export async function retryStep<T>(
       const verdict = classifyFailure(error, step, record);
       if (verdict === 'abandon') throw new UnresumableUploadError(error, step);
       if (verdict === 'stale') throw error;
+      if (verdict === 'spent') throw new TransferBudgetSpentError(ctx.uploadId, error);
       if (verdict === 'fail') throw toStoppedError(error, step);
 
       if (verdict === 'unreached') {
@@ -519,28 +552,31 @@ export async function sendPart(
 }
 
 /**
- * Re-derive the account's CURRENT vault key from the server's copy and the MEK.
+ * Re-derive the account's CURRENT vault key from the server's copy and the MEK, with the
+ * version of the answer it came from.
  *
  * Deliberately does NOT write it into `authStore`: adopting a rotated vault key
  * mid-session is a decision about the whole session, and making it as a side
  * effect of finishing one upload would be a hidden state change nobody could
  * reason about later. The key returned here lives for one rewrap and is cleared.
  */
-async function currentVaultKey(signal: AbortSignal): Promise<CryptoKey> {
-  const { mek } = useAuthStore.getState();
-  if (!mek) throw new Error('Vault is locked. Unlock it before performing document operations.');
-  const profile = payloadOf(await getProfileApi(signal), 'read the profile');
-  const raw = await cryptoService.decryptVaultKey(
-    profile.encryptedVaultKey,
-    profile.vaultKeyIv,
-    profile.vaultKeyTag,
-    mek,
-  );
-  try {
-    return await cryptoService.importVaultKey(raw);
-  } finally {
-    cryptoService.clearKey(raw);
+async function currentVaultKey(
+  signal: AbortSignal,
+): Promise<{ vaultKey: CryptoKey; vaultKeyVersion: number }> {
+  const { mek, user } = useAuthStore.getState();
+  if (!mek || !user) {
+    throw new Error('Vault is locked. Unlock it before performing document operations.');
   }
+  const { email } = user;
+  const floor = await loadVaultKeyFloor();
+  const { account, verdict } = await floor.lookTwice(
+    async () => payloadOf(await getProfileApi(signal), 'read the profile'),
+    (profile) => floor.openCurrentVaultKey(liveWrapperOf(profile), mek, email),
+    // As it is: `retryStep` rides out a dropped connection, and asks for both again.
+    (error) => error,
+  );
+  // An account with no stored version has never rotated, so `0`.
+  return { vaultKey: verdict, vaultKeyVersion: account.vaultKeyVersion ?? 0 };
 }
 
 /**
@@ -599,12 +635,14 @@ export async function completeTransfer(
     // lost between them is recovered like any other, and every rotated key the
     // unit builds is cleared on its way out.
     return retryStep(ctx, 'complete', async (signal) => {
-      const rotatedKey = await currentVaultKey(signal);
+      const rotated = await currentVaultKey(signal);
       try {
         if (isAborted(ctx.signal)) throw new UploadCancelledError();
-        return await send(rotatedKey, version, signal);
+        // The version read WITH the key, not the refusal's: another rotation can have
+        // come between the two, and the number has to name the key this wraps under.
+        return await send(rotated.vaultKey, rotated.vaultKeyVersion, signal);
       } finally {
-        await cryptoService.clearCryptoKey(rotatedKey);
+        await cryptoService.clearCryptoKey(rotated.vaultKey);
       }
     });
   }

@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expectOnlyLocalGitConfig, hermeticGitEnv } from './gitFixture.js';
+import { slowStream } from './stdoutPreload.js';
 import {
   MUTATION_DIFF_BUDGETS,
   MUTATION_DIFF_FLOOR,
@@ -142,6 +143,8 @@ interface Fixture {
   /** Report paths whose mtime is pushed into the past, so they describe another tree. */
   stale?: string[];
   args?: string[];
+  /** Arguments for Node itself, before the script. */
+  nodeArgs?: string[];
 }
 
 /** The fixture's git, the ratchet it runs (which reads git itself), and the isolation check. */
@@ -175,11 +178,11 @@ function ratchet(fixture: Fixture): RatchetResult & { dir: string } {
     utimesSync(path.join(dir, rel), when, when);
   }
 
-  const proc = spawnSync(process.execPath, [RATCHET, '--json', ...(fixture.args ?? [])], {
-    cwd: dir,
-    env: GIT_ENV,
-    encoding: 'utf-8',
-  });
+  const proc = spawnSync(
+    process.execPath,
+    [...(fixture.nodeArgs ?? []), RATCHET, '--json', ...(fixture.args ?? [])],
+    { cwd: dir, env: GIT_ENV, encoding: 'utf-8' },
+  );
   const parsed = proc.stdout.trim()
     ? (JSON.parse(proc.stdout) as Omit<RatchetResult, 'exitCode' | 'stderr'>)
     : ({
@@ -286,6 +289,42 @@ describe('audit:ratchet', () => {
     expect(result.missing).toEqual([]);
     expect(result.absent).toEqual([]);
     expect(result.exitCode).toBe(0);
+  });
+
+  it.each([
+    ['a comparison', [], undefined],
+    ['an accept', ['--accept', '--reason', 'one more test'], { path: 'tests.count', value: 501 }],
+  ])('hands the JSON of %s to a slow reader whole', (_what, args, accepted) => {
+    // `process.exit()` right after the document dropped what a small pipe had
+    // not taken yet: 8 of 36 KB arrived.
+    const result = ratchet({
+      baseline: HEALTHY_BASELINE,
+      reports: { ...HEALTHY_REPORTS, '.testfortress/reports/junit-app.xml': junit(501) },
+      args,
+      nodeArgs: slowStream('stdout'),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.improvements.map((entry) => entry.path).sort()).toEqual([
+      'packages.packages/app.tests.count',
+      'tests.count',
+    ]);
+    expect(result.accepted?.find((entry) => entry.path === 'tests.count')).toEqual(accepted);
+  });
+
+  it('hands the reasons of a refused accept to a slow reader whole', () => {
+    const result = ratchet({
+      baseline: HEALTHY_BASELINE,
+      reports: { ...HEALTHY_REPORTS, '.testfortress/reports/junit-app.xml': junit(499) },
+      args: ['--accept', '--reason', 'one test fewer'],
+      nodeArgs: slowStream('stderr'),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('REGRESSION tests.count: 500 -> 499');
+    // The last line of the refusal, the one that says what to do.
+    expect(result.stderr).toContain('BASELINE-REDUCTION ledger entry');
+    expect(
+      JSON.parse(readFileSync(path.join(result.dir, '.testfortress/baseline.json'), 'utf-8')),
+    ).toEqual(HEALTHY_BASELINE);
   });
 
   describe('a task that re-runs tests another gate already counted', () => {

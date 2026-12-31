@@ -576,6 +576,7 @@ describe('authStore', () => {
           encrypted: 'enc',
           iv: 'iv',
           tag: 'tag',
+          binding: undefined,
         },
         kdfIterations: 700_000,
         twoFactorRequired: true,
@@ -743,8 +744,18 @@ describe('vaultStore', () => {
     const initial = useVaultStore.getInitialState();
     expect(initial.items).toEqual([]);
     expect(initial.trashItems).toEqual([]);
+    // Not counted yet, which is not the same as empty.
+    expect(initial.trashTotal).toBeNull();
+    expect(initial.trashTotalStale).toBe(false);
     expect(initial.folders).toEqual([]);
     expect(initial.loading).toBe(false);
+    expect(initial.itemsLoading).toBe(false);
+    expect(initial.trashLoading).toBe(false);
+    expect(initial.itemsLoaded).toBe(0);
+    expect(initial.itemsTotal).toBeNull();
+    expect(initial.decryptionFailures).toBe(0);
+    expect(initial.lastDecryptionError).toBeNull();
+    expect(initial.filteredItemCount).toBeNull();
     expect(initial.searchQuery).toBe('');
     expect(initial.selectedFolder).toBeNull();
     expect(initial.selectedType).toBeNull();
@@ -752,6 +763,25 @@ describe('vaultStore', () => {
     expect(initial.showTrash).toBe(false);
     expect(initial.sortBy).toBe('dateModified');
     expect(initial.sortOrder).toBe('desc');
+  });
+
+  it('clearStore puts every field back, whatever a session left in it', () => {
+    const initial = useVaultStore.getInitialState();
+    const fields = Object.entries(initial)
+      .filter(([, value]) => typeof value !== 'function')
+      .map(([field]) => field);
+    expect(fields).toEqual(expect.arrayContaining(['items', 'trashTotal', 'filteredItemCount']));
+    // A lock must not leave decrypted data behind, so this goes over the fields
+    // the store HAS, not over a list that a new field would have to be added to.
+    useVaultStore.setState(Object.fromEntries(fields.map((field) => [field, 'left behind'])));
+
+    useVaultStore.getState().clearStore();
+
+    const cleared = useVaultStore.getState();
+    expect(cleared).toEqual(initial);
+    expect(cleared.items).not.toBe(initial.items);
+    expect(cleared.trashItems).not.toBe(initial.trashItems);
+    expect(cleared.folders).not.toBe(initial.folders);
   });
 
   // -----------------------------------------------------------------------

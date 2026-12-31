@@ -18,13 +18,13 @@ const steps: Step[] = [
   {
     title: 'Zero-Knowledge Architecture',
     description:
-      'Your data is encrypted and decrypted entirely on your device. The server never sees your master password or unencrypted data. Even if the server were compromised, your vault remains secure.',
+      'Your entries are encrypted and decrypted entirely on your device. The server never sees your master password, nor the names and contents of your entries in readable form. Someone who copies its database cannot read them without your master password, or your backup password if you have set up encrypted backups.',
     icon: Lock,
   },
   {
     title: 'Your Master Password',
     description:
-      'Your master password is the single key to your vault. It is never stored or transmitted in plain text. If you lose it, your data cannot be recovered — so choose a strong, memorable password and keep it safe.',
+      'Your master password is the key to your vault, and it never leaves your device. If you lose it, your data cannot be recovered, unless you have already set up encrypted backups and still know the backup password. Choose a strong, memorable password and keep it safe.',
     icon: KeyRound,
   },
   {

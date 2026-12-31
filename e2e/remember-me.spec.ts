@@ -53,7 +53,9 @@ async function apiLogin(
 ): Promise<AuthenticatedUser> {
   const csrf = await getCsrf(request);
   const res = await request.post('/api/v1/auth/login', {
-    data: { email, authHash },
+    // The account was registered in the browser, so its vault key is bound, and a client
+    // that does not say it can open one is asked to reload instead of being signed in.
+    data: { email, authHash, vaultKeyFormat: 2 },
     headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
   });
   expect(res.ok()).toBe(true);

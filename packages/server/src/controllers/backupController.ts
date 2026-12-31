@@ -11,12 +11,14 @@ import { BackupLog } from '../models/BackupLog.js';
 import { createAuditLog } from '../services/auditService.js';
 import { sendEmail, escapeHtml } from '../utils/email.js';
 import { config, emailConfigured } from '../config/index.js';
+import { CREDENTIAL_MOVED_MESSAGE } from '../constants/index.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { trackJob } from '../utils/jobTracker.js';
 import {
   StaleVaultKeyError,
   assertMasterPasswordProof,
   acquireVaultRotationLock,
+  assertTenantRowLive,
   assertVaultKeyVersion,
   assertVaultNotRotating,
   getRequestContext,
@@ -46,7 +48,10 @@ import {
   sendJsonStream,
 } from '../utils/jsonStream.js';
 import { sendDeadlineMs } from '../utils/heavyResponseBudget.js';
-import { hasCycle } from '../utils/folderGraph.js';
+import { cycleClosingFolders } from '../utils/folderGraph.js';
+import { LARGE_JSON_LIMITS, findJsonStructureProblem } from '../utils/jsonStructure.js';
+import type { JsonStructureProblem } from '../utils/jsonStructure.js';
+import { RestoreRowShapeError, boundedRestoreRow } from '../utils/restoreRow.js';
 import {
   BACKUP_KEY_REFUSAL_TEXT,
   BackupKeyStateError,
@@ -76,6 +81,8 @@ import {
   MAX_ITEMS_PER_USER,
   MAX_FOLDERS_PER_USER,
   MAX_BACKUP_MAILS_PER_USER_PER_DAY,
+  RESTORED_FOLDER_FIELDS,
+  RESTORED_ITEM_FIELDS,
   ERROR_CODES,
   maskEmail,
   backupPayloadSchema,
@@ -100,32 +107,8 @@ const BACKUP_TRIGGER_LOCK_TTL_MS = 5 * 60 * 1000;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-// Neither list names `searchHash`: a backup written by an earlier release carries
-// a keyed hash of each row's name, and nothing stores one any more (F-12), so the
-// projection is what drops it.
-const ALLOWED_FOLDER_FIELDS = new Set([
-  'encryptedName',
-  'nameIv',
-  'nameTag',
-  'parentId',
-  'icon',
-  'color',
-  'sortOrder',
-]);
-
-const ALLOWED_ITEM_FIELDS = new Set([
-  'encryptedData',
-  'dataIv',
-  'dataTag',
-  'encryptedName',
-  'nameIv',
-  'nameTag',
-  'itemType',
-  'tags',
-  'favorite',
-  'folderId',
-  'passwordHistory',
-]);
+const RESTORED_FOLDER_FIELD_SET = new Set<string>(RESTORED_FOLDER_FIELDS);
+const RESTORED_ITEM_FIELD_SET = new Set<string>(RESTORED_ITEM_FIELDS);
 
 /**
  * Counts how many backup rows a restore will actually INSERT as net-new documents,
@@ -350,29 +333,60 @@ async function collectBackupData(
 /**
  * Answers the conditional wrapper write that matched nothing.
  *
- * Both backup writes that seal the vault key take the same shape — guard, then a
- * filtered `findOneAndUpdate` — and a miss means the same thing on both: the
- * account exists (the password proof above read it), so a rotation committed
- * between the guard's read and this write. Written once because the diagnosis and
- * the envelope must be identical on both, and because a second copy is a second
- * place for the number the client rewraps under to be left out.
+ * Both backup writes that seal the vault key take the same shape: the master-password
+ * proof, the vault-key guard, then ONE `findOneAndUpdate` filtered on what the two
+ * found. A miss means something moved in between, and one read of the primary says
+ * what. In this order: an account that is gone or being erased has no session; a
+ * credential that moved has ended the caller's session too, and a vault-key number
+ * would only send the client round again with a dead password; what is left is a
+ * rotation. Written once because the diagnosis and the envelope must be identical on
+ * both, and because a second copy is a second place for the number the client rewraps
+ * under to be left out.
  */
 async function sendSupersededBackupWrite(
   res: Response,
   userId: string,
-  guarded: number,
+  proven: { authHash: string; vaultKeyVersion: number },
   endpoint: string,
 ): Promise<void> {
-  const current = vaultKeyVersionOf(
-    await User.findById(userId).read('primary').select('vaultKeyVersion').lean(),
-  );
+  const current = await User.findById(userId)
+    .read('primary')
+    .select('authHash deletionPending vaultKeyVersion')
+    .lean();
+  assertTenantRowLive(current);
+  if (current.authHash !== proven.authHash) {
+    throw httpErrors.unauthorized(CREDENTIAL_MOVED_MESSAGE);
+  }
+  const currentVersion = vaultKeyVersionOf(current);
   logger.warn('A backup key write was refused: the vault key was rotated mid-request', {
     userId,
     endpoint,
-    guarded,
-    current,
+    guarded: proven.vaultKeyVersion,
+    current: currentVersion,
   });
-  sendStaleVaultKey(res, new StaleVaultKeyError(current, 'rotated'));
+  sendStaleVaultKey(res, new StaleVaultKeyError(currentVersion, 'rotated'));
+}
+
+/**
+ * What a backup key write is conditioned on: the credential that allowed it, an account
+ * that is not being erased, and the vault key it sealed.
+ *
+ * A password change re-wraps the SAME vault key and leaves its generation alone, so the
+ * generation cannot stand in for the credential. `vaultKeyVersionFilter` and NOT a bare
+ * `vaultKeyVersion: resolved`: the field has no backfill migration and MongoDB equality
+ * on `0` does not match a missing one, so a bare filter would refuse every legacy
+ * account for ever. The measurement is in that helper's docblock.
+ */
+function provenBackupWrite(
+  userId: string,
+  proven: { authHash: string; vaultKeyVersion: number },
+): Record<string, unknown> {
+  return {
+    _id: userId,
+    authHash: proven.authHash,
+    deletionPending: { $ne: true },
+    vaultKeyVersion: vaultKeyVersionFilter(proven.vaultKeyVersion),
+  };
 }
 
 /**
@@ -396,8 +410,9 @@ export const setupBackup = catchAsync(async (req: Request, res: Response): Promi
   const body = req.body as BackupSetupInput;
 
   // Verify current password before allowing backup setup — prevents an attacker
-  // with a stolen JWT from overwriting the backup encryption configuration.
-  const existingUser = await User.findById(userId).select('+authHash');
+  // with a stolen JWT from overwriting the backup encryption configuration. From the
+  // primary: the write below names the credential read here.
+  const existingUser = await User.findById(userId).read('primary').select('+authHash');
   if (!existingUser) {
     throw httpErrors.notFound('User not found');
   }
@@ -454,23 +469,17 @@ export const setupBackup = catchAsync(async (req: Request, res: Response): Promi
     updateOp.$unset = unsetFields;
   }
 
-  // `vaultKeyVersionFilter` and NOT a bare `vaultKeyVersion: resolved` — the
-  // field has no backfill migration and MongoDB equality on `0` does not match a
-  // missing one, so a bare filter would refuse every legacy account for ever. The
-  // measurement is in that helper's docblock.
-  const user = await User.findOneAndUpdate(
-    { _id: userId, vaultKeyVersion: vaultKeyVersionFilter(resolvedVaultKeyVersion) },
-    updateOp,
-    { returnDocument: 'after' },
-  )
+  const proven = { authHash: existingUser.authHash, vaultKeyVersion: resolvedVaultKeyVersion };
+  const user = await User.findOneAndUpdate(provenBackupWrite(userId, proven), updateOp, {
+    returnDocument: 'after',
+  })
     .select('-__v')
     .lean();
 
   if (!user) {
-    // The account exists — the password proof above read it — so a miss here is
-    // the narrow interleaving the guard's own read cannot see: a rotation
-    // committed between that read and this write. Nothing was written.
-    await sendSupersededBackupWrite(res, userId, resolvedVaultKeyVersion, 'backup_setup');
+    // The password, the vault key or the account itself moved between the checks above
+    // and this write. Nothing was written.
+    await sendSupersededBackupWrite(res, userId, proven, 'backup_setup');
     return;
   }
 
@@ -1083,8 +1092,9 @@ export const changeBackupPassword = catchAsync(
     const userId = getUserId(req);
     const body = req.body as BackupChangePasswordInput;
 
-    // Verify current password before allowing backup password change
-    const existingUser = await User.findById(userId).select('+authHash');
+    // Verify current password before allowing backup password change. From the primary,
+    // as in `setupBackup`.
+    const existingUser = await User.findById(userId).read('primary').select('+authHash');
     if (!existingUser) {
       throw httpErrors.notFound('User not found');
     }
@@ -1134,21 +1144,15 @@ export const changeBackupPassword = catchAsync(
       pwUpdateOp.$unset = pwUnsetFields;
     }
 
-    const user = await User.findOneAndUpdate(
-      { _id: userId, vaultKeyVersion: vaultKeyVersionFilter(resolvedVaultKeyVersion) },
-      pwUpdateOp,
-      { returnDocument: 'after' },
-    )
+    const proven = { authHash: existingUser.authHash, vaultKeyVersion: resolvedVaultKeyVersion };
+    const user = await User.findOneAndUpdate(provenBackupWrite(userId, proven), pwUpdateOp, {
+      returnDocument: 'after',
+    })
       .select('-__v')
       .lean();
 
     if (!user) {
-      await sendSupersededBackupWrite(
-        res,
-        userId,
-        resolvedVaultKeyVersion,
-        'change_backup_password',
-      );
+      await sendSupersededBackupWrite(res, userId, proven, 'change_backup_password');
       return;
     }
 
@@ -1186,14 +1190,29 @@ function arrayLength(payload: unknown, key: 'items' | 'folders'): number {
   return Array.isArray(value) ? value.length : 0;
 }
 
+/** What each problem of the structure scan says about a backup file. */
+const BACKUP_FILE_REFUSALS: Readonly<Record<JsonStructureProblem, string>> = {
+  'too-deep': 'is nested too deeply',
+  'too-dense': 'holds too many values',
+  'numbered-field': 'uses a number as a field name',
+};
+
 /**
  * Parses the restore's `data` string and checks its skeleton against
  * `backupPayloadSchema`, returning the payload AS PARSED (the schema's loose output
  * is a copy and is discarded). Refusals are 400s.
  *
- * Three refusals, in this order: malformed JSON, more entries in total than
- * `MAX_IMPORT_ITEMS` (counted before any row is read), and a skeleton that does
- * not match.
+ * Five refusals, in this order: a file nested too deeply or holding too many values
+ * to parse safely, malformed JSON, more entries in total than `MAX_IMPORT_ITEMS`
+ * (counted before any row is read), a skeleton that does not match, and a file with
+ * neither `items` nor `folders`. That last one is some other file: restoring it stored
+ * nothing and answered that it had succeeded. An EMPTY list is a backup, of an empty
+ * vault. It is decided here and not in the schema, which describes the shape of the two
+ * lists and leaves each of them optional.
+ *
+ * The first is a SECOND scan of the same request. The parser of the request body saw
+ * this file as one string, whose brackets count for nothing there
+ * (`utils/jsonStructure.ts`); here that string is parsed in its own right.
  *
  * Called BEFORE the rotation fence and the vault-key lock, never inside them. A
  * malformed or oversized file is the client's error whatever the account's state, so it is
@@ -1207,6 +1226,10 @@ function arrayLength(payload: unknown, key: 'items' | 'folders'): number {
  * is not answered with ten thousand sentences.
  */
 function parseBackupPayload(data: string): BackupPayload {
+  const problem = findJsonStructureProblem(data, LARGE_JSON_LIMITS);
+  if (problem !== null) {
+    throw httpErrors.badRequest(`Invalid backup data: it ${BACKUP_FILE_REFUSALS[problem]}`);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);
@@ -1232,7 +1255,38 @@ function parseBackupPayload(data: string): BackupPayload {
         : `Invalid backup data: ${message}`,
     );
   }
-  return parsed as BackupPayload;
+  const payload = parsed as BackupPayload;
+  if (payload.items === undefined && payload.folders === undefined) {
+    throw httpErrors.badRequest(
+      'Invalid backup data: it holds neither items nor folders, so it is not an H-Vault backup',
+    );
+  }
+  return payload;
+}
+
+/** True for an error that condemns ONE restored row, and not the restore. */
+function isRowDataError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err instanceof RestoreRowShapeError ||
+    err.name === 'ValidationError' ||
+    err.name === 'CastError' ||
+    (err as { code?: number }).code === 11000
+  );
+}
+
+/**
+ * How many entries were reported for each reason: what a restore's audit row holds
+ * in place of the lists. The lists have one entry per skipped row and stay in the
+ * response, where the page reads them; the names here come from a closed set, so
+ * the row stays small whatever the file held.
+ */
+function countByReason<R extends string>(
+  entries: readonly { reason: R }[],
+): Partial<Record<R, number>> {
+  const counts = new Map<R, number>();
+  for (const { reason } of entries) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  return Object.fromEntries(counts) as Partial<Record<R, number>>;
 }
 
 /** What a completed restore reports, so the lock can be released before it is sent. */
@@ -1436,7 +1490,7 @@ async function restoreUnderRotationLock(
           ? String(srcMatchedFolder._id)
           : undefined;
 
-      const sanitizedFolder = pickAllowedFields(folder, ALLOWED_FOLDER_FIELDS);
+      const sanitizedFolder = pickAllowedFields(folder, RESTORED_FOLDER_FIELD_SET);
       // A position of -0 is stored as a double where every other is an int32; it
       // is 0 (the folder schemas normalise it the same way for every other write).
       if (typeof sanitizedFolder.sortOrder === 'number') {
@@ -1461,30 +1515,33 @@ async function restoreUnderRotationLock(
       }
 
       // Each folder write is guarded so one bad row never aborts the whole
-      // restore: a residual persistence-layer data error — a ValidationError
+      // restore: a value of the wrong shape (`boundedRestoreRow`), or a
+      // residual persistence-layer data error — a ValidationError
       // (missing/over-length required field), a CastError, or an E11000 (no
       // unique index but `_id` remains on folders, and every insert below mints
       // a fresh one, so that is a race, not a shape a backup can carry) — skips
       // just that folder as `invalid_folder_data`, mirroring the item loop.
       // Anything else (a transient DB failure) still propagates and fails the
       // request. A backup's `searchHash` (an earlier release wrote one) is not in
-      // ALLOWED_FOLDER_FIELDS, so it never reaches a write.
+      // RESTORED_FOLDER_FIELDS, so it never reaches a write.
       // Set when the matched folder was deleted by another request while this
       // restore ran: it is gone, so nothing may be filed under it any more.
       let matchedFolderGone = false;
+      if (targetFolderId !== undefined && conflictStrategy === 'skip') {
+        foldersSkipped++;
+        folderSkipReasons.push({ folderId, reason: 'conflict_skipped' });
+        // Record backupRefId -> the existing row's real id so any restored
+        // child that references this backup id remaps onto the kept row.
+        folderIdMap.set(folderId, targetFolderId);
+        continue;
+      }
       try {
+        // Every write below takes this row, never the one above: see `utils/restoreRow.ts`.
+        const folderRow = boundedRestoreRow(sanitizedFolder);
         if (targetFolderId !== undefined) {
           // `targetFolderId` (narrowed to string) is the real `_id` of the matched
           // row — owned by backup id, or a prior-restored row keyed by sourceRefId.
           const matchedFolderId = targetFolderId;
-          if (conflictStrategy === 'skip') {
-            foldersSkipped++;
-            folderSkipReasons.push({ folderId, reason: 'conflict_skipped' });
-            // Record backupRefId -> the existing row's real id so any restored
-            // child that references this backup id remaps onto the kept row.
-            folderIdMap.set(folderId, matchedFolderId);
-            continue;
-          }
           if (conflictStrategy === 'overwrite') {
             // Through the byte quota (F-24): pinned on the row it measured, and
             // refused (skipped as `storage_limit`) when the growth does not fit.
@@ -1492,7 +1549,7 @@ async function restoreUnderRotationLock(
               kind: 'folder',
               userId,
               id: matchedFolderId,
-              update: { $set: { ...sanitizedFolder, userId } },
+              update: { $set: { ...folderRow, userId } },
             });
             if (overwritten) {
               foldersRestored++;
@@ -1509,7 +1566,7 @@ async function restoreUnderRotationLock(
           // Duplication is keep_both's contract, so this fires even for a
           // sourceRefId match. Stamp `sourceRefId = folderId` so a later restore
           // recognizes this row.
-          const duplicate = { ...sanitizedFolder, userId, sourceRefId: folderId };
+          const duplicate = { ...folderRow, userId, sourceRefId: folderId };
           const newFolder = await createCountedRow('folder', userId, duplicate, () =>
             Folder.create(duplicate),
           );
@@ -1527,7 +1584,7 @@ async function restoreUnderRotationLock(
           // `(userId, sourceRefId)` instead of duplicating it. Record backupRefId
           // -> newId so child folders and items that referenced the backup id are
           // rewired by the remap below.
-          const fresh = { ...sanitizedFolder, userId, sourceRefId: folderId };
+          const fresh = { ...folderRow, userId, sourceRefId: folderId };
           const newFolder = await createCountedRow('folder', userId, fresh, () =>
             Folder.create(fresh),
           );
@@ -1551,13 +1608,7 @@ async function restoreUnderRotationLock(
           folderSkipReasons.push({ folderId, reason: 'storage_limit' });
           continue;
         }
-        const isDataError =
-          err instanceof Error && (err.name === 'ValidationError' || err.name === 'CastError');
-        const isDuplicateKey =
-          err instanceof Error && 'code' in err && (err as { code?: number }).code === 11000;
-        if (!isDataError && !isDuplicateKey) {
-          throw err;
-        }
+        if (!isRowDataError(err)) throw err;
         foldersSkipped++;
         folderSkipReasons.push({ folderId, reason: 'invalid_folder_data' });
         logger.warn('Skipped malformed backup folder during restore', {
@@ -1634,47 +1685,34 @@ async function restoreUnderRotationLock(
     );
 
     // Defense-in-depth against a tampered backup planting a MULTI-folder cycle
-    // (A.parentId=B, B.parentId=A, or a longer A→B→C→A loop). The self-parent
-    // guard above only catches a 1-cycle; in a 2+-folder cycle every folder
-    // points at a real, existing folder, so neither the dangling cleanup nor the
-    // self-parent guard touches it — yet it loops any tree walker (sidebar
-    // render, depth checks). Break it with a GLOBAL sweep over ALL of the user's
-    // folders, matching the deliberately-global dangling/self-parent sweeps
-    // above. Every restore-managed folder (skip / overwrite / keep_both / fresh)
-    // is recorded in folderIdMap, so a folderIdMap-scoped candidate set would in
-    // practice catch the same cycles — any cycle this restore can create includes
-    // at least one folder whose parentId it wrote, and that folder is always a
-    // folderIdMap value. The sweep is global anyway for consistency with the
-    // adjacent sweeps and as defense-in-depth (it also breaks any cycle among
-    // folders NOT in folderIdMap), which is cheap and safe because it only ever
-    // touches already-broken data.
+    // (A.parentId=B, B.parentId=A, or a longer A→B→C→A loop). In one of those every
+    // folder points at a real, existing folder, so neither sweep above touches it,
+    // yet it loops any tree walker (sidebar render, depth checks). GLOBAL like
+    // them, over ALL of the user's folders: it only ever touches broken data.
     //
-    // The predicate is self-membership ONLY (`hasCycle` → the folder appears in
-    // its own ancestor chain), NEVER `depth >= MAX_FOLDER_NESTING_DEPTH`: a
-    // legitimate acyclic chain can reach the maximum nesting depth without being
-    // cyclic, and a depth check would wrongly detach a valid maximum-depth leaf.
+    // ONE read and at most ONE write, whatever the backup holds. This used to ask
+    // the database for the ancestors of each folder and to start over after every
+    // edge it cleared, so a backup full of cycles held the restore, and the vault-key
+    // lock with it, for minutes past that lock's five.
     //
-    // Break cycles ITERATIVELY — clear ONE offending parentId, then re-evaluate.
-    // A single pass that cleared every currently-flagged folder would detach
-    // BOTH edges of a 2-cycle (flattening the pair); clearing one edge at a time
-    // leaves the pair as an acyclic child→parent chain. Clearing a parentId can
-    // never create a new cycle, so every pass makes progress and the loop is
-    // bounded by the parented-folder count (each cleared edge strictly shrinks
-    // that set); it exits the moment a full pass finds no cycle. Only folders
-    // that HAVE a parentId can be in a cycle, so the scan is confined to those.
-    let brokeEdge = true;
-    while (brokeEdge) {
-      brokeEdge = false;
-      const parentedFolders = await Folder.find({ userId, parentId: { $exists: true } })
-        .select('_id')
-        .lean();
-      for (const candidate of parentedFolders) {
-        if (await hasCycle(String(candidate._id), userId)) {
-          await Folder.updateOne({ _id: candidate._id, userId }, { $unset: { parentId: 1 } });
-          brokeEdge = true;
-          break;
-        }
-      }
+    // Exactly one edge per cycle is cleared (`cycleClosingFolders`), so the rest of
+    // a loop survives as a chain. A cycle is a folder met twice on one walk, NEVER
+    // `depth >= MAX_FOLDER_NESTING_DEPTH`: a legal chain can reach that depth.
+    //
+    // Each filter names the parent that was read. A folder somebody moved since then
+    // is no longer the edge that closed the loop, and keeps its new parent.
+    const parents = await Folder.find({ userId }).read('primary').select('_id parentId').lean();
+    const closing = cycleClosingFolders(parents);
+    if (closing.length > 0) {
+      const ownerId = new mongoose.Types.ObjectId(userId);
+      await Folder.bulkWrite(
+        closing.map(({ _id, parentId }) => ({
+          updateOne: {
+            filter: { _id, userId: ownerId, parentId },
+            update: { $unset: { parentId: 1 } },
+          },
+        })),
+      );
     }
   }
 
@@ -1719,7 +1757,8 @@ async function restoreUnderRotationLock(
       // Validate itemType is a recognized enum value
       const itemType = typeof item.itemType === 'string' ? item.itemType : '';
       if (!(ITEM_TYPES as readonly string[]).includes(itemType)) {
-        const skipId = typeof item._id === 'string' ? item._id : 'unknown';
+        // Never the file's own text: what is not a row id is reported as unknown.
+        const skipId = backupRowId(item._id) ?? 'unknown';
         itemsSkipped++;
         itemSkipReasons.push({ itemId: skipId, reason: 'invalid_item_type' });
         continue;
@@ -1733,7 +1772,7 @@ async function restoreUnderRotationLock(
       const nameIv = typeof item.nameIv === 'string' ? item.nameIv : '';
       const nameTag = typeof item.nameTag === 'string' ? item.nameTag : '';
       if (!encryptedData || !dataIv || !dataTag || !encryptedName || !nameIv || !nameTag) {
-        const skipId = typeof item._id === 'string' ? item._id : 'unknown';
+        const skipId = backupRowId(item._id) ?? 'unknown';
         itemsSkipped++;
         itemSkipReasons.push({ itemId: skipId, reason: 'missing_encryption_fields' });
         continue;
@@ -1751,7 +1790,7 @@ async function restoreUnderRotationLock(
       const existingItem = ownedItem ?? srcMatchedItem;
       const isTrashed = existingItem?.deletedAt != null;
 
-      const sanitizedItem = pickAllowedFields(item, ALLOWED_ITEM_FIELDS);
+      const sanitizedItem = pickAllowedFields(item, RESTORED_ITEM_FIELD_SET);
 
       // A folder reference that is not a string id is no reference: Mongoose would
       // cast an object such as `{"_id": "<24 hex>"}` to that id, filing the item
@@ -1780,12 +1819,21 @@ async function restoreUnderRotationLock(
         sanitizedItem.folderId = undefined;
       }
 
+      if (existingItem && !isTrashed && conflictStrategy === 'skip') {
+        itemsSkipped++;
+        itemSkipReasons.push({ itemId, reason: 'conflict_skipped' });
+        continue;
+      }
+
       // Each per-item write is guarded so one bad row never aborts the whole
-      // restore. Only persistence-layer rejections (Mongoose ValidationError —
+      // restore. Only a row of the wrong shape (`boundedRestoreRow`) and
+      // persistence-layer rejections (Mongoose ValidationError —
       // e.g. an over-length encrypted field — or an E11000 duplicate key from a
       // tampered/legacy backup) are swallowed as a skip; any other error
       // (e.g. a transient DB failure) still propagates and fails the request.
       try {
+        // Every write below takes this row, never the one above: see `utils/restoreRow.ts`.
+        const itemRow = boundedRestoreRow(sanitizedItem);
         // Set when the matched row was permanently deleted by another request
         // while this restore ran: the backup row then comes back as a new one.
         let matchedRowGone = false;
@@ -1803,7 +1851,7 @@ async function restoreUnderRotationLock(
               kind: 'item',
               userId,
               id: matchedItemId,
-              update: { $set: { ...sanitizedItem, userId }, $unset: { deletedAt: 1 } },
+              update: { $set: { ...itemRow, userId }, $unset: { deletedAt: 1 } },
             });
             if (restored) {
               itemsRestored++;
@@ -1811,16 +1859,12 @@ async function restoreUnderRotationLock(
               continue;
             }
             matchedRowGone = true;
-          } else if (conflictStrategy === 'skip') {
-            itemsSkipped++;
-            itemSkipReasons.push({ itemId, reason: 'conflict_skipped' });
-            continue;
           } else if (conflictStrategy === 'overwrite') {
             const overwritten = await updateCountedRow({
               kind: 'item',
               userId,
               id: matchedItemId,
-              update: { $set: { ...sanitizedItem, userId } },
+              update: { $set: { ...itemRow, userId } },
             });
             if (overwritten) {
               itemsRestored++;
@@ -1831,7 +1875,7 @@ async function restoreUnderRotationLock(
             // keep_both: create a new item with a new _id. Duplication is its
             // contract, so this fires even for a sourceRefId match. Stamp
             // `sourceRefId = itemId` so a later restore recognizes this row.
-            const duplicate = { ...sanitizedItem, userId, sourceRefId: itemId };
+            const duplicate = { ...itemRow, userId, sourceRefId: itemId };
             await createCountedRow('item', userId, duplicate, () => VaultItem.create(duplicate));
             itemsRestored++;
           }
@@ -1845,7 +1889,7 @@ async function restoreUnderRotationLock(
           // Stamp `sourceRefId = itemId` (the backup ref id) so a REPEAT restore of
           // the same backup recognizes this row by `(userId, sourceRefId)` instead
           // of duplicating it.
-          const fresh = { ...sanitizedItem, userId, sourceRefId: itemId };
+          const fresh = { ...itemRow, userId, sourceRefId: itemId };
           await createCountedRow('item', userId, fresh, () => VaultItem.create(fresh));
           itemsRestored++;
         }
@@ -1860,7 +1904,9 @@ async function restoreUnderRotationLock(
           itemSkipReasons.push({ itemId, reason: 'storage_limit' });
           continue;
         }
-        // Persistence-layer data-quality rejections are skipped per-item:
+        // Data-quality rejections are skipped per-item (`isRowDataError`):
+        //   • RestoreRowShapeError — a list past its limit, or a list or object
+        //     where the row holds a single value; refused before the model sees it
         //   • ValidationError — a failed model validator (over-length field, etc.)
         //   • CastError — an un-castable field (e.g. a malformed passwordHistory
         //     `changedAt` date in a tampered/legacy backup; the update path
@@ -1871,13 +1917,7 @@ async function restoreUnderRotationLock(
         //     get a distinct fresh one. Kept defensively (races / future indexes).
         // Anything else (a transient DB failure, etc.) still propagates and
         // fails the request — we never want to silently swallow infra errors.
-        const isDataError =
-          err instanceof Error && (err.name === 'ValidationError' || err.name === 'CastError');
-        const isDuplicateKey =
-          err instanceof Error && 'code' in err && (err as { code?: number }).code === 11000;
-        if (!isDataError && !isDuplicateKey) {
-          throw err;
-        }
+        if (!isRowDataError(err)) throw err;
         itemsSkipped++;
         itemSkipReasons.push({ itemId, reason: 'invalid_item_data' });
         logger.warn('Skipped malformed backup item during restore', {
@@ -1970,9 +2010,11 @@ export const restoreBackup = catchAsync(async (req: Request, res: Response): Pro
       foldersRestored: outcome.foldersRestored,
       foldersSkipped: outcome.foldersSkipped,
       conflictStrategy,
-      ...(outcome.itemSkipReasons.length > 0 ? { itemSkipReasons: outcome.itemSkipReasons } : {}),
+      ...(outcome.itemSkipReasons.length > 0
+        ? { itemSkipCounts: countByReason(outcome.itemSkipReasons) }
+        : {}),
       ...(outcome.folderSkipReasons.length > 0
-        ? { folderSkipReasons: outcome.folderSkipReasons }
+        ? { folderSkipCounts: countByReason(outcome.folderSkipReasons) }
         : {}),
     },
     restoreCtx.ip,

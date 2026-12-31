@@ -4,11 +4,13 @@ import { MemoryRouter } from 'react-router';
 import { ACCOUNT_LOCKED_MESSAGE } from '../src/services/auth/sessionFailure';
 import { AxiosError, AxiosHeaders } from 'axios';
 import { UnlockScreen } from '../src/components/auth/UnlockScreen';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { sessionEpoch } from '../src/lib/sessionEpoch';
 import { useAuthStore } from '../src/stores/authStore';
 import { api, performTokenRefresh } from '../src/services/api/client';
 import { cryptoService } from '../src/services/crypto/cryptoService';
 import { installTestClock, uninstallTestClock } from './clock';
+import { loadBeforeTests } from './support/loadBeforeTests';
 
 /**
  * Build a real `AxiosError` carrying `status`, so the component's failure
@@ -88,6 +90,8 @@ vi.mock('../src/services/crypto/cryptoService', () => ({
 // The store's own `AuthState` is module-private, so derive it: the hook is
 // called with a selector over the FULL state and nothing narrower type-checks.
 type AuthState = ReturnType<typeof useAuthStore.getState>;
+
+loadBeforeTests(loadVaultKeyFloor);
 
 describe('unlock rate limiting — client-side lockout (real component)', () => {
   const fakeMek = { __cryptoKey: 'mek' } as unknown as CryptoKey;
@@ -277,7 +281,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });
@@ -315,7 +319,7 @@ describe('unlock rate limiting — server-side API ordering', () => {
     await waitFor(() => {
       expect(api.post).toHaveBeenCalledWith(
         '/auth/verify-unlock',
-        { authHash: 'mock-auth-hash' },
+        { authHash: 'mock-auth-hash', vaultKeyFormat: 2 },
         { _skipAuthRefresh: true, _hvEpoch: sessionEpoch() },
       );
     });

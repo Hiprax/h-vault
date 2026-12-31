@@ -1,8 +1,7 @@
 /**
- * The two ways an unlock can fail AFTER `verify-unlock` has accepted the master
- * password.
+ * The ways an unlock, or a sign-in, can fail although the master password is right.
  *
- * Neither is a wrong password, so the unlock screen reports each in its own words
+ * None is a wrong password, so the screens report each in its own words
  * and charges no attempt against the local lockout: the proof succeeded, and a
  * counter fed by failures the user did not cause locks them out of their own vault
  * for nothing.
@@ -38,3 +37,36 @@ export class UnlockSessionChangedError extends Error {
     this.name = 'UnlockSessionChangedError';
   }
 }
+
+/**
+ * The account's vault key opens, and is older than one this device has already accepted:
+ * the server went back in time, or presents what it kept. Nothing of it is used.
+ */
+export class VaultKeyRollbackError extends Error {
+  /**
+   * Takes the presented key for the newest one, once the person at this device has said
+   * that the server was restored from a backup. Absent where nobody is asked. It holds no
+   * key: only what the wrapper says of itself.
+   */
+  readonly accept: (() => Promise<void>) | undefined;
+
+  constructor(message: string, accept?: () => Promise<void>) {
+    super(message);
+    this.name = 'VaultKeyRollbackError';
+    this.accept = accept;
+  }
+}
+
+/** Whether the vault key is an older one could not be found out. Trying again can help. */
+export class VaultKeyCheckError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'VaultKeyCheckError';
+  }
+}
+
+/** Whether `error` is one of the two above, which every caller shows in its own words. */
+export const isVaultKeyRefusal = (
+  error: unknown,
+): error is VaultKeyRollbackError | VaultKeyCheckError =>
+  error instanceof VaultKeyRollbackError || error instanceof VaultKeyCheckError;

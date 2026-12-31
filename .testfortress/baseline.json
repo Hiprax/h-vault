@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "recordedAt": "2026-12-24",
-  "commit": "a708e83",
+  "recordedAt": "2026-12-31",
+  "commit": "23a5776",
   "tests": {
-    "count": 15996
+    "count": 17744
   },
   "coverage": {
     "diff": 100
@@ -28,10 +28,10 @@
     "packages/shared": {
       "coverage": {
         "line": 100,
-        "branch": 99.11,
+        "branch": 99.12,
         "function": 100,
-        "linesTotal": 848,
-        "branchesTotal": 449,
+        "linesTotal": 874,
+        "branchesTotal": 455,
         "filesMeasured": [
           "src/constants/index.ts",
           "src/index.ts",
@@ -43,32 +43,37 @@
           "src/schemas/releases.ts",
           "src/schemas/user.ts",
           "src/schemas/vault.ts",
+          "src/schemas/vaultBulk.ts",
           "src/utils/backupCodes.ts",
           "src/utils/index.ts",
           "src/utils/releaseVersion.ts",
+          "src/utils/restoreFields.ts",
           "src/utils/rowId.ts",
           "src/utils/updateSteps.ts",
           "src/zod.ts"
         ]
       },
       "tests": {
-        "count": 1627
+        "count": 1737
       }
     },
     "packages/server": {
       "coverage": {
-        "line": 99.47,
-        "branch": 95.39,
-        "function": 99.13,
-        "linesTotal": 6987,
-        "branchesTotal": 3926,
+        "line": 99.49,
+        "branch": 95.71,
+        "function": 99.22,
+        "linesTotal": 7606,
+        "branchesTotal": 4311,
         "filesMeasured": [
           "src/app.ts",
           "src/cli/cliIo.ts",
+          "src/cli/endSessions.ts",
+          "src/cli/endSessionsCli.ts",
           "src/cli/invite.ts",
           "src/cli/inviteCli.ts",
           "src/cli/seedBreachesArgs.ts",
           "src/cli/seedBreachesCli.ts",
+          "src/cli/withDatabase.ts",
           "src/config/clientArtifacts.ts",
           "src/config/database.ts",
           "src/config/envFile.ts",
@@ -99,6 +104,7 @@
           "src/jobs/tokenCleanup.ts",
           "src/jobs/trashCleanup.ts",
           "src/jobs/updateCheck.ts",
+          "src/middleware/accountBodyAdmission.ts",
           "src/middleware/admission.ts",
           "src/middleware/apiCacheControl.ts",
           "src/middleware/auth.ts",
@@ -106,10 +112,14 @@
           "src/middleware/documentPartBody.ts",
           "src/middleware/fetchMetadata.ts",
           "src/middleware/heavyResponseAdmission.ts",
+          "src/middleware/jsonStructureGuard.ts",
           "src/middleware/largeBodyAdmission.ts",
+          "src/middleware/listReadAdmission.ts",
+          "src/middleware/missingAsset.ts",
           "src/middleware/parameterLimits.ts",
           "src/middleware/rateLimitStore.ts",
           "src/middleware/rateLimiter.ts",
+          "src/middleware/refuseHeadRequest.ts",
           "src/middleware/requireStorage.ts",
           "src/middleware/sanitizeBody.ts",
           "src/middleware/validate.ts",
@@ -119,6 +129,7 @@
           "src/models/Challenge.ts",
           "src/models/DeviceProof.ts",
           "src/models/Document.ts",
+          "src/models/DocumentSweepRefusal.ts",
           "src/models/DocumentUpload.ts",
           "src/models/DocumentUploadAbort.ts",
           "src/models/Folder.ts",
@@ -171,6 +182,9 @@
           "src/utils/jobLock.ts",
           "src/utils/jobTracker.ts",
           "src/utils/jsonStream.ts",
+          "src/utils/jsonStructure.ts",
+          "src/utils/listPages.ts",
+          "src/utils/listReadBudget.ts",
           "src/utils/listenAddress.ts",
           "src/utils/liveRefreshSessions.ts",
           "src/utils/lockout.ts",
@@ -181,10 +195,13 @@
           "src/utils/outboundMailBudget.ts",
           "src/utils/partSemaphore.ts",
           "src/utils/releaseNotes.ts",
+          "src/utils/restoreRow.ts",
+          "src/utils/rotationTransaction.ts",
           "src/utils/rowIds.ts",
           "src/utils/secondFactor.ts",
           "src/utils/securityNotifications.ts",
           "src/utils/sessionCookies.ts",
+          "src/utils/sessionRevocation.ts",
           "src/utils/sizeEstimator.ts",
           "src/utils/storageBreaker.ts",
           "src/utils/storageHealth.ts",
@@ -197,25 +214,28 @@
           "src/utils/unverifiedAccounts.ts",
           "src/utils/updateCheck.ts",
           "src/utils/vaultFieldFormat.ts",
+          "src/utils/vaultKeyWrapper.ts",
           "src/utils/vaultQuota.ts"
         ]
       },
       "tests": {
-        "count": 6511
+        "count": 7470
       }
     },
     "packages/client": {
       "coverage": {
-        "line": 99.51,
-        "branch": 95.61,
-        "function": 99.24,
-        "linesTotal": 14209,
-        "branchesTotal": 10607,
+        "line": 99.55,
+        "branch": 95.76,
+        "function": 99.3,
+        "linesTotal": 14907,
+        "branchesTotal": 11091,
         "filesMeasured": [
           "src/App.tsx",
           "src/components/auth/ForgotPasswordPage.tsx",
           "src/components/auth/LoginPage.tsx",
           "src/components/auth/RegisterPage.tsx",
+          "src/components/auth/RestoredServerOffer.tsx",
+          "src/components/auth/RollbackOffer.tsx",
           "src/components/auth/UnlockScreen.tsx",
           "src/components/backup/BackupOptionsGuide.tsx",
           "src/components/backup/BackupPasswordPrompt.tsx",
@@ -332,11 +352,14 @@
           "src/lib/download.ts",
           "src/lib/identityPhones.ts",
           "src/lib/itemFormRules.ts",
+          "src/lib/kdfSalt.ts",
           "src/lib/lazyOptional.ts",
           "src/lib/lazySha256.ts",
           "src/lib/lazyUploadRecovery.ts",
+          "src/lib/lazyVaultKeyFloor.ts",
           "src/lib/lazyZxcvbn.ts",
           "src/lib/linkToken.ts",
+          "src/lib/listPage.ts",
           "src/lib/logger.ts",
           "src/lib/markdownWhitespace.ts",
           "src/lib/masterPasswordProof.ts",
@@ -385,10 +408,14 @@
           "src/sandbox/qrScan.ts",
           "src/sandbox/renderers/html.ts",
           "src/sandbox/renderers/image.ts",
+          "src/sandbox/renderers/limits.ts",
           "src/sandbox/renderers/markdown.ts",
           "src/sandbox/renderers/media.ts",
+          "src/sandbox/renderers/parseLimits.ts",
           "src/sandbox/renderers/pipeline.ts",
+          "src/sandbox/renderers/plain.ts",
           "src/sandbox/renderers/table.ts",
+          "src/sandbox/renderers/tables.ts",
           "src/sandbox/renderers/text.ts",
           "src/sandbox/sandbox.ts",
           "src/sandbox/sniff.ts",
@@ -416,6 +443,7 @@
           "src/services/backup/loadFullBackupJob.ts",
           "src/services/backup/openRestoreRows.ts",
           "src/services/backup/restoreFullBackupDocuments.ts",
+          "src/services/backup/vaultRestorePayload.ts",
           "src/services/clipboard/clipboardService.ts",
           "src/services/crypto/accountVaultKey.ts",
           "src/services/crypto/backupKeyCopy.ts",
@@ -425,6 +453,7 @@
           "src/services/crypto/fullBackupCrypto.ts",
           "src/services/crypto/passwordHistory.ts",
           "src/services/crypto/vaultField.ts",
+          "src/services/crypto/vaultKeyFloor.ts",
           "src/services/documents/archiveNames.ts",
           "src/services/documents/archiveTarget.ts",
           "src/services/documents/documentNames.ts",
@@ -452,6 +481,7 @@
           "src/services/import/csv.ts",
           "src/services/import/customFieldsLimit.ts",
           "src/services/import/encrypt.ts",
+          "src/services/import/errors.ts",
           "src/services/import/identity.ts",
           "src/services/import/index.ts",
           "src/services/import/itemBuilders.ts",
@@ -475,6 +505,7 @@
           "src/services/totpImport/migrationUri.ts",
           "src/services/totpImport/qrSandbox.ts",
           "src/services/totpImport/scanSession.ts",
+          "src/services/vault/rotationRequest.ts",
           "src/services/vault/unreadableEntries.ts",
           "src/services/vault/vaultRows.ts",
           "src/stores/authStore.ts",
@@ -490,12 +521,12 @@
         ]
       },
       "tests": {
-        "count": 7598
+        "count": 8275
       }
     },
     "e2e": {
       "tests": {
-        "count": 260
+        "count": 262
       }
     }
   },
@@ -694,9 +725,9 @@
     ]
   },
   "duplication": {
-    "percentage": 0.88,
-    "clones": 89,
-    "duplicatedLines": 1084,
+    "percentage": 0.83,
+    "clones": 87,
+    "duplicatedLines": 1072,
     "totalLines": 52849,
     "ceiling": 2.89,
     "sources": 190
@@ -730,7 +761,7 @@
       "spectral": 1
     }
   },
-  "reason": "Ownership, fidelity and lifetime fixes F1-F14 across sessions, imports, documents, backups and the breach seeder, plus the backup-key check from a stale tab: new regressions raise the test counts and coverage",
+  "reason": "Security remediation of the 2026-12 audit (SEC-01 to SEC-37 except SEC-31): new server, client, shared and end-to-end tests for every closed finding except the documentation-only SEC-18, SEC-30 and SEC-37, 31 newly measured source files, higher coverage of every package and less duplicated code. Improvements only; nothing lowered.",
   "bundle": {
     "budgetKb": {
       "VaultItemForm": 230,

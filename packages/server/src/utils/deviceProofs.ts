@@ -6,9 +6,11 @@
  * Every construction path of a proof is here — a completed sign-in
  * ({@link issueDeviceProof}) and the unlock link ({@link issueUnlockProof}) — and
  * so is every destruction path the application drives: the failure budget
- * ({@link recordProofFailure}) and the revocations ({@link revokeDeviceProofs},
- * called by reset, change-password, log-out-everywhere, refresh-token reuse and
- * both branches of the account-deletion cascade). The raw token is written only
+ * ({@link reserveProofAttempt}, settled by {@link refundProofAttempt} or
+ * {@link chargeProofFailure}) and the revocations ({@link revokeDeviceProofs},
+ * called by reset, change-password, log-out-everywhere, refresh-token reuse, the
+ * operator's `end-sessions` command and both branches of the account-deletion
+ * cascade). The raw token is written only
  * into `Set-Cookie`; it is never logged, returned in a body or stored.
  */
 import crypto from 'node:crypto';
@@ -242,67 +244,116 @@ export async function issueUnlockProof(
   }
 }
 
+/** A proof with this attempt counted in it, so its window has begun. */
+export type CountedDeviceProof = IDeviceProof & { failuresSince: Date };
+
 /**
- * Charges one wrong password to the proof it was presented with, and revokes the
- * proof when the failure reaches {@link MAX_DEVICE_PROOF_FAILURES} inside the
- * window. The account's own counter is not touched: the OWASP device-cookie
- * protocol locks the device cookie, not the account, so a typo on the owner's
- * browser never locks the owner's other new devices.
+ * Counts ONE sign-in attempt on the live proof it was presented with, BEFORE the
+ * password is compared, and returns the row with that attempt in it, or `null` when
+ * the proof has no attempt left ({@link MAX_DEVICE_PROOF_FAILURES} inside the
+ * window) or is gone. The caller then treats the browser as an unproven one.
  *
- * Two conditional writes rather than a read: the first opens a fresh window when
- * none is running (or the last one lapsed), the second counts inside a running
- * one, and a race between them can only open a window early. The revocation is a
- * `deleteOne` whose count decides who audits it, so it is recorded exactly once.
+ * Counted first for the reason `utils/lockout.ts` `reserveAttempt` gives: counted
+ * after the comparison, any number of requests sent together were all compared
+ * before the first of them revoked the proof.
+ *
+ * One update, which also restarts a window that has ended (or never began). The
+ * account's own counter is not touched: the OWASP device-cookie protocol locks the
+ * device cookie, not the account, so a typo on the owner's browser never locks the
+ * owner's other new devices.
  */
-export async function recordProofFailure(
-  res: Response,
-  proof: IDeviceProof,
-  context: { ip: string; userAgent: string },
-): Promise<void> {
+export async function reserveProofAttempt(proof: IDeviceProof): Promise<CountedDeviceProof | null> {
   const now = new Date();
   const windowStart = new Date(now.getTime() - FAILURE_WINDOW_MS);
-  const opened = await DeviceProof.updateOne(
+  // An absent start sorts below every date, so a proof nobody failed on yet counts
+  // as one whose window has ended.
+  const ended = { $lte: ['$failuresSince', windowStart] };
+  const counted = await DeviceProof.findOneAndUpdate(
     {
       _id: proof._id,
-      $or: [{ failuresSince: null }, { failuresSince: { $lte: windowStart } }],
+      $or: [
+        { failuresSince: null },
+        { failuresSince: { $lte: windowStart } },
+        { failures: { $lt: MAX_DEVICE_PROOF_FAILURES } },
+      ],
     },
-    { $set: { failures: 1, failuresSince: now } },
-  );
-  let failures = 1;
-  if (opened.modifiedCount === 0) {
-    const counted = await DeviceProof.findOneAndUpdate(
-      { _id: proof._id },
-      { $inc: { failures: 1 } },
-      { returnDocument: 'after' },
-    ).lean();
-    // Gone in between (revoked by a concurrent request, or reaped): nothing to charge.
-    if (!counted) return;
-    failures = counted.failures;
-  }
-  if (failures < MAX_DEVICE_PROOF_FAILURES) return;
+    [
+      {
+        $set: {
+          failures: { $cond: [ended, 1, { $add: ['$failures', 1] }] },
+          failuresSince: { $cond: [ended, now, '$failuresSince'] },
+        },
+      },
+    ],
+    { returnDocument: 'after', updatePipeline: true, timestamps: false },
+  ).lean();
+  return counted as CountedDeviceProof | null;
+}
 
-  const revoked = await DeviceProof.deleteOne({ _id: proof._id });
+/**
+ * Takes back the attempt `reserved` counted, for a password that was right. Matched
+ * on the window it was counted in, and the last attempt taken back ends that window.
+ * A single-use proof the right password spent is gone and matches nothing; one it was
+ * not spent for (a client too old to open the account's vault key) is given its attempt
+ * back like any other.
+ */
+export async function refundProofAttempt(reserved: CountedDeviceProof): Promise<void> {
+  await DeviceProof.updateOne(
+    { _id: reserved._id, failuresSince: reserved.failuresSince, failures: { $gt: 0 } },
+    [
+      {
+        $set: {
+          failures: { $subtract: ['$failures', 1] },
+          failuresSince: { $cond: [{ $lte: ['$failures', 1] }, '$$REMOVE', '$failuresSince'] },
+        },
+      },
+    ],
+    { updatePipeline: true, timestamps: false },
+  );
+}
+
+/**
+ * Keeps the attempt `reserved` counted, for a password that was wrong, and revokes
+ * the proof when that attempt used up the budget.
+ *
+ * Only the attempt that reached {@link MAX_DEVICE_PROOF_FAILURES} revokes, and only
+ * while the count still stands there: an attempt counted before it may have turned
+ * out right since, and then this browser has one left. The delete's own count
+ * decides who audits it, so a revocation is recorded exactly once.
+ */
+export async function chargeProofFailure(
+  res: Response,
+  reserved: CountedDeviceProof,
+  context: { ip: string; userAgent: string },
+): Promise<void> {
+  if (reserved.failures < MAX_DEVICE_PROOF_FAILURES) return;
+  const revoked = await DeviceProof.deleteOne({
+    _id: reserved._id,
+    failures: { $gte: MAX_DEVICE_PROOF_FAILURES },
+  });
+  if (revoked.deletedCount === 0) return;
+
   clearDeviceProofCookie(res);
-  if (revoked.deletedCount === 1) {
-    await createAuditLog(
-      proof.userId.toString(),
-      'device_proof_revoked',
-      { reason: 'failure_budget' },
-      context.ip,
-      context.userAgent,
-    );
-    notifySecurityEventLater(proof.userId, 'device_proof_revoked', { ip: context.ip });
-  }
+  await createAuditLog(
+    reserved.userId.toString(),
+    'device_proof_revoked',
+    { reason: 'failure_budget' },
+    context.ip,
+    context.userAgent,
+  );
+  notifySecurityEventLater(reserved.userId, 'device_proof_revoked', { ip: context.ip });
 }
 
 /**
  * Revokes EVERY proof an account holds. Pass `session` inside a transaction so the
  * revocation commits or aborts with the rest. Log-out-everywhere revokes the
  * caller's own proof too (a stolen copy of it is what that action exists to cut
- * off) and then re-proves the caller with a fresh one.
+ * off) and then re-proves the caller with a fresh one. `userId` is one account, or
+ * `{ $in }` of accounts that are already erased (the hourly sweep of what a racing
+ * request left behind).
  */
 export async function revokeDeviceProofs(
-  userId: mongoose.Types.ObjectId | string,
+  userId: mongoose.Types.ObjectId | string | { $in: string[] },
   options: { session?: mongoose.ClientSession } = {},
 ): Promise<number> {
   const result = await DeviceProof.deleteMany(

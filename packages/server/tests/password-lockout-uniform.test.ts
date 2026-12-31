@@ -435,7 +435,7 @@ describe('F-03 (e) — uniform cost', () => {
 
     expect(rightCalls).toEqual(wrongCalls);
     // Not merely equal: each is the bounded accounting, one write per model.
-    expect(wrongCalls).toEqual(['User.updateOne', 'AuditLog.updateOne']);
+    expect(wrongCalls).toEqual(['User.findOneAndUpdate', 'AuditLog.updateOne']);
   });
 
   it('an account mid-deletion makes the same round trips for a right password, and writes nothing', async () => {
@@ -454,7 +454,7 @@ describe('F-03 (e) — uniform cost', () => {
 
     expect(res.status).toBe(401);
     expect(res.body.message).toBe('Invalid email or password');
-    expect(calls).toEqual(['User.updateOne', 'AuditLog.updateOne']);
+    expect(calls).toEqual(['User.findOneAndUpdate', 'AuditLog.updateOne']);
     expect(JSON.stringify(await rawUser(user.id))).toBe(before);
     expect(await AuditLog.countDocuments({ userId: user.id })).toBe(rowsBefore);
     expect(await RefreshToken.countDocuments({ userId: user.id })).toBe(tokensBefore);
@@ -470,7 +470,7 @@ describe('F-03 (e) — uniform cost', () => {
 
     expect(res.status).toBe(401);
     expect(res.body.message).toBe('Invalid email or password');
-    expect(calls).toEqual(['User.updateOne', 'AuditLog.updateOne']);
+    expect(calls).toEqual(['User.findOneAndUpdate', 'AuditLog.updateOne']);
     expect(await AuditLog.countDocuments({})).toBe(rowsBefore);
     expect(await User.countDocuments({})).toBe(usersBefore);
   });

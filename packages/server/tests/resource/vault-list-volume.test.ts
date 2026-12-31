@@ -5,8 +5,8 @@
  *
  * The regression this exists for (F-25): a page was built as a lean array, then a
  * JSON string, then a buffer, three copies of up to ~180 MB (200 rows of up to half
- * a megabyte), on a route with no limiter. The rows are now serialized from the
- * cursor one at a time. The correctness half (same rows, same order, same
+ * a megabyte), on a route with no limiter. The rows are now read a few
+ * at a time and written before the next are read. The correctness half (same rows, same order, same
  * `totalPages`, never fewer per page) is pinned in the push tier by
  * `tests/vault-list-pages.test.ts`; this measures the cost.
  *

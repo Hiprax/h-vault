@@ -88,20 +88,21 @@ const E2E_ENV: Record<string, string> = {
 };
 
 /**
- * SERVER-121912 — let mongod actually start on Linux kernels >= 6.19 (Ubuntu 26.04).
+ * SERVER-121912 — let mongod actually start on Linux kernels 6.19.0 to 7.0.13.
  *
  * `mongodb-memory-server` downloads and spawns a REAL mongod, defaulting to the 8.x
  * line — the very line where TCMalloc moved to per-CPU caches that violate the rseq
  * ABI as it changed in that kernel, so mongod's startup check aborts. Without this,
  * `npm run test:e2e` (which the project's pre-completion checklist mandates) dies at
- * mongod launch on a modern host, for a reason that looks nothing like the change
+ * mongod launch on such a host, for a reason that looks nothing like the change
  * under test. The production stack pins mongo:8.0 and needs the same tunable, which
  * it sets in docker-compose.yml.
  *
- * One implementation, shared by all three Node launch sites so they cannot drift —
- * this harness, packages/server/tests/mongoHarness.ts and scripts/ci/smoke-gate.mjs —
+ * One implementation, shared by all four Node launch sites so they cannot drift —
+ * this harness, packages/server/tests/mongoHarness.ts, scripts/ci/smoke-gate.mjs and
+ * scripts/ci/sandbox-gate.mjs —
  * and a MERGE rather than an overwrite. The merge lives in scripts/ci/lib/mongo-rseq.mjs
- * (plain JS, because the smoke gate cannot import a .ts) and mongoKernelCompat.ts is the
+ * (plain JS, because the two gates cannot import a .ts) and mongoKernelCompat.ts is the
  * typed facade over it. The spawned mongod inherits process.env.
  */
 applyMongoKernelCompat();
@@ -151,7 +152,7 @@ async function main(): Promise<void> {
   } catch (error) {
     // A port clash genuinely means "a real MongoDB is already listening here",
     // which is fine — the harness just uses it. ANY other failure (above all
-    // mongod refusing to start, e.g. the rseq abort on Linux >= 6.19) must NOT be
+    // mongod refusing to start, e.g. the rseq abort on Linux 6.19.0 to 7.0.13) must NOT be
     // swallowed: doing so leaves the E2E run pointed at no database at all, and
     // every test then fails for a reason that has nothing to do with what it tests.
     const message = error instanceof Error ? error.message : String(error);

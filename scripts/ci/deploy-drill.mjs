@@ -41,7 +41,9 @@
  *     project's volumes. Sharing the operator's default name would mean a gate
  *     that deletes a running deployment's database. Its own name makes the drill
  *     safe to run on a host that is serving H-Vault, and its own port and
- *     subnets keep the two from colliding while both are up.
+ *     subnets keep the two from colliding while both are up. The subnets are
+ *     chosen per run (`pickScratchSubnets`), because Docker refuses a range that
+ *     overlaps ANY network of the host, another project's included.
  *
  *  b. EVERY REQUEST GOES THROUGH THE PUBLISHED PORT. Not one line here talks to
  *     the app container directly. The single-port topology IS the deployment —
@@ -95,7 +97,7 @@
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { captureExe, hasExe, repoRoot, runExe, runNpm } from './lib/proc.mjs';
@@ -112,6 +114,7 @@ import {
   mongoshExecArgs,
   parseComposePs,
   parseProvisionLog,
+  pickScratchSubnets,
   portExposureVerdict,
   publishedPorts,
   renderEnvFile,
@@ -146,8 +149,31 @@ import {
 /** (a) Everything about the drill's stack is namespaced away from a real one. */
 const STACK_NAME = 'hvault-drill';
 const HTTP_PORT = 18080;
-const EDGE_SUBNET = '172.31.244.0/24';
-const DATA_SUBNET = '172.31.245.0/24';
+/**
+ * The ranges this host already uses: those of its Docker networks, and those its
+ * interfaces are in (a LAN the drill must not shadow while it is up). A route
+ * that belongs to no interface address, as a VPN may add, is not seen.
+ *
+ * Without a Docker daemon the list is short and nothing is lost: the preflight
+ * below ends the run. The inspect's exit code is not judged, because a network
+ * that another project removes meanwhile makes it 1 with every other range printed.
+ */
+const rangesInUse = () => {
+  const ids = captureExe('docker', ['network', 'ls', '--quiet'])
+    .stdout.split(/\s+/)
+    .filter(Boolean);
+  const format = '{{range .IPAM.Config}}{{println .Subnet}}{{end}}';
+  const networks =
+    ids.length === 0
+      ? ''
+      : captureExe('docker', ['network', 'inspect', '--format', format, ...ids]).stdout;
+  const interfaces = Object.values(networkInterfaces()).flatMap((entries) => entries ?? []);
+  return [
+    ...networks.split(/\s+/).filter(Boolean),
+    ...interfaces.flatMap(({ cidr }) => (cidr === null ? [] : [cidr])),
+  ];
+};
+const { edgeSubnet: EDGE_SUBNET, dataSubnet: DATA_SUBNET } = pickScratchSubnets(rangesInUse());
 /**
  * The ports the stack must NOT publish: MongoDB, the app's internal listener, and
  * the object storage engine's S3 API.
@@ -155,8 +181,8 @@ const DATA_SUBNET = '172.31.245.0/24';
  * The storage port is here for the same reason the database's is, and it is the
  * more dangerous of the two: the bucket holds every stored document's ciphertext,
  * the engine authenticates with a static key pair out of `.env`, and it sits on
- * the `internal: true` network precisely so nothing outside the stack can reach
- * it. `docker-compose.dev.yml` DOES publish it on loopback for host tooling,
+ * the `internal: true` network precisely so no other machine can reach it.
+ * `docker-compose.dev.yml` DOES publish it on loopback for host tooling,
  * which is exactly the differential in (d): a developer running the dev stack
  * held the port before `up`, and the verdict says so rather than blaming this one.
  */
@@ -269,8 +295,9 @@ const record = (name, ok, detail, extra = {}) => {
  * Is anything listening on a loopback port right now?
  *
  * `refused` is the answer a port nobody published gives; `timeout` is what a
- * filtered port gives and is treated as "not reachable" rather than as an error,
- * because the claim being tested is reachability.
+ * filtered port gives and is a pass rather than an error, because the claim being
+ * tested is that nothing answers here. It says nothing about the container's own
+ * address in the internal network, which a host running Docker as root can reach.
  */
 function probeTcp(port) {
   return new Promise((resolve) => {
@@ -472,7 +499,9 @@ async function teardown() {
 // ---------------------------------------------------------------------------
 ensureReportDir();
 console.log(
-  color.bold(`\n  deployment clean room — project ${STACK_NAME}, port ${String(HTTP_PORT)}\n`),
+  color.bold(
+    `\n  deployment clean room — project ${STACK_NAME}, port ${String(HTTP_PORT)}, networks ${EDGE_SUBNET} and ${DATA_SUBNET}\n`,
+  ),
 );
 
 if (!hasExe('docker', ['version', '--format', '{{.Client.Version}}'])) {
@@ -688,7 +717,8 @@ try {
     // thing a later feature argues for). The bucket holds every stored document's
     // ciphertext and the engine authenticates with a static key pair out of
     // `.env`, so "no `ports:` at all, on the internal network only" is the control
-    // that keeps it unreachable, and it is one line of YAML away from being lost.
+    // that keeps it off every address of the host, and it is one line of YAML away
+    // from being lost.
     const storagePorts = publishedPorts(rows).filter((entry) => entry.service === 'hvault-s3');
     record(
       'storage-no-port',
@@ -703,7 +733,7 @@ try {
     );
 
     // -----------------------------------------------------------------------
-    // 5. (d) Nothing else is reachable from the host
+    // 5. (d) None of the stack's internal ports answers on the host's loopback
     // -----------------------------------------------------------------------
     for (const { port, label } of FORBIDDEN_PORTS) {
       const verdict = portExposureVerdict({
@@ -889,14 +919,13 @@ try {
         ]);
         const assetProblems = [
           // WHAT ANSWERED, before what it carried, and through the SAME helper the
-          // smoke gate uses so the two cannot decide it differently. The negative
-          // half of this check is the half that can pass on nothing, and it can do
-          // so in two shapes: `location /assets/` serves from disk, so a missing
-          // file is a real 404 — which carries no ACAO and no CORP either, i.e. a
-          // clean pass — and its own `try_files $uri @app` means the same request
-          // can instead reach Express and come back as the SPA shell, 200, with
-          // the application's own two headers. Status and content type together
-          // are what tell either from the asset. Nothing else in the drill fetches
+          // smoke gate uses so the two cannot decide it differently. A header check
+          // alone says nothing about WHICH response it read:
+          // `location /assets/` serves from disk and hands a missing file to
+          // Express (`try_files $uri @app`), whose 404 carries the application's
+          // own headers and not the asset's. Without `refuseMissingAsset` the same
+          // request would come back as the SPA shell, 200. Status and content type
+          // together are what tell either from the asset. Nothing else in the drill fetches
           // the app bundle — `spa-shell` reads only the document and its nonce —
           // so this is the only place that notices. Asserted on all three.
           ...assetResponseProblems(sandboxAsset, scriptRes),

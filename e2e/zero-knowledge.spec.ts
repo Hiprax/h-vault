@@ -326,11 +326,11 @@ function userIdOf(record: WireRecord): string {
  * test bug, not a field to guess at.
  */
 function open256Gcm(key: Buffer, sealed: SealedValue, aad?: string): Buffer {
-  const bound = sealed.iv.startsWith(V2_IV_MARKER);
-  if (bound && aad === undefined) throw new Error('a v2 field was opened without its binding');
-  const iv = bound ? sealed.iv.slice(V2_IV_MARKER.length) : sealed.iv;
+  const isV2Field = sealed.iv.startsWith(V2_IV_MARKER);
+  if (isV2Field && aad === undefined) throw new Error('a v2 field was opened without its binding');
+  const iv = isV2Field ? sealed.iv.slice(V2_IV_MARKER.length) : sealed.iv;
   const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64'));
-  if (bound) decipher.setAAD(Buffer.from(aad!, 'utf8'));
+  if (aad !== undefined) decipher.setAAD(Buffer.from(aad, 'utf8'));
   decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
   return Buffer.concat([
     decipher.update(Buffer.from(sealed.encrypted, 'base64')),
@@ -350,6 +350,33 @@ function sealedFrom(
     iv: String(body[ivKey] ?? ''),
     tag: String(body[tagKey] ?? ''),
   };
+}
+
+/**
+ * The vault key a request stores, opened with the epoch and generation it is bound to.
+ * Its IV travels INSIDE that binding and nowhere else, so that a server which does not
+ * know the binding refuses the request instead of dropping it.
+ */
+function openSentVaultKey(
+  mek: Buffer,
+  body: Record<string, unknown>,
+  names: { encrypted: string; iv: string; tag: string; binding: string },
+): { raw: Buffer; epochId: string; generation: number } {
+  const binding = body[names.binding] as { epochId: string; generation: number; iv: string };
+  expect(body).not.toHaveProperty(names.iv);
+  const sealed = {
+    encrypted: String(body[names.encrypted]),
+    iv: binding.iv,
+    tag: String(body[names.tag]),
+  };
+  const { epochId, generation } = binding;
+  const raw = open256Gcm(mek, sealed, `hvault/vault-key/v2|${epochId}|${String(generation)}`);
+  expect(raw, 'the unwrapped vault key must be 256 bits').toHaveLength(32);
+  // And it opens as no other: a server cannot pass it off as a newer key.
+  expect(() =>
+    open256Gcm(mek, sealed, `hvault/vault-key/v2|${epochId}|${String(generation + 1)}`),
+  ).toThrow();
+  return { raw, epochId, generation };
 }
 
 /**
@@ -597,18 +624,27 @@ test.describe('zero-knowledge boundary', () => {
     });
 
     // ── Reconstruct the keys the browser derived (guard 1) ──────────────────
-    const vaultKey = await test.step('reconstruct the MEK and unwrap the vault key', () => {
+    const registered = await test.step('reconstruct the MEK and unwrap the vault key', () => {
       const mek = deriveMek(MASTER_PASSWORD, email);
       const registration = firstJsonBody(wire, 'POST', '/api/v1/auth/register');
       expect(registration, 'the registration request must have been recorded').toBeDefined();
-      const wrapped = sealedFrom(registration!, 'encryptedVaultKey', 'vaultKeyIv', 'vaultKeyTag');
       // Throws unless every one of PBKDF2 salt, iteration count, output split and
       // GCM framing matches the browser exactly — which is the point.
-      const raw = open256Gcm(mek, wrapped);
-      expect(raw, 'the unwrapped vault key must be 256 bits').toHaveLength(32);
-      secrets.push(...keyEncodings('raw MEK', mek), ...keyEncodings('unwrapped vault key', raw));
-      return raw;
+      const opened = openSentVaultKey(mek, registration!, {
+        encrypted: 'encryptedVaultKey',
+        iv: 'vaultKeyIv',
+        tag: 'vaultKeyTag',
+        binding: 'vaultKeyBinding',
+      });
+      expect(opened.epochId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+      expect(opened.generation).toBe(0);
+      secrets.push(
+        ...keyEncodings('raw MEK', mek),
+        ...keyEncodings('unwrapped vault key', opened.raw),
+      );
+      return opened;
     });
+    const vaultKey = registered.raw;
 
     // ── One item of each of the five types ──────────────────────────────────
     await test.step('create a login carrying a custom field and a backup code', async () => {
@@ -789,12 +825,15 @@ test.describe('zero-knowledge boundary', () => {
       // the same way — and it must be as absent from the wire as the old one.
       const rotation = firstJsonBody(wire, 'POST', '/api/v1/vault/items/bulk-reencrypt');
       expect(rotation, 'the rotation request must have been recorded').toBeDefined();
-      const rotated = open256Gcm(
-        deriveMek(MASTER_PASSWORD, email),
-        sealedFrom(rotation!, 'newEncryptedVaultKey', 'newVaultKeyIv', 'newVaultKeyTag'),
-      );
-      expect(rotated, 'the rotated vault key must be 256 bits').toHaveLength(32);
-      secrets.push(...keyEncodings('rotated vault key', rotated));
+      const rotated = openSentVaultKey(deriveMek(MASTER_PASSWORD, email), rotation!, {
+        encrypted: 'newEncryptedVaultKey',
+        iv: 'newVaultKeyIv',
+        tag: 'newVaultKeyTag',
+        binding: 'newVaultKeyBinding',
+      });
+      // The next key of the same account, which is what lets a device tell the two apart.
+      expect(rotated).toMatchObject({ epochId: registered.epochId, generation: 1 });
+      secrets.push(...keyEncodings('rotated vault key', rotated.raw));
     });
 
     // ── Export (plaintext, client-side) ─────────────────────────────────────

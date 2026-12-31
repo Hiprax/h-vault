@@ -56,13 +56,16 @@ vi.mock('../src/lib/lazyZxcvbn', () => ({
 }));
 
 import { cryptoService } from '../src/services/crypto/cryptoService';
+import { FLOOR_KEY_PREFIX, rememberVaultKey } from '../src/services/crypto/vaultKeyFloor';
 import { useAuthStore } from '../src/stores/authStore';
 import { accessTokenFor } from './support/accessTokens.js';
+import { LIVE, bindKey, inAnAnswer } from './support/boundWrapper';
 import { loadBeforeTests } from './support/loadBeforeTests';
 import { WORK_END_LIMIT_MS } from './support/settlePage';
 import { freshVaultKey, sealV2, specAad } from './support/vaultFieldSealer.js';
 
 const BACKUP_PASSWORD = 'the backup password';
+const EMAIL = 'test@example.com';
 
 type Row = Record<string, unknown>;
 
@@ -115,22 +118,25 @@ async function itemRow(id: string, text: string, key: CryptoKey, bound = false):
 /** A backup, signed with its backup key (this account's by default) as the page signs one. */
 async function backupFile(
   contents: { items: Row[]; folders?: Row[] },
-  keys: { wrapped: CryptoKey; under?: CryptoKey; copy: CryptoKey },
+  keys: { wrapped: CryptoKey; under?: CryptoKey; copy: CryptoKey | null; wrapper?: Row },
   { bwk, wrapper: bwkWrapper }: BackupKey = backupKey,
 ): Promise<File> {
   const wrapper = await cryptoService.encryptVaultKey(keys.wrapped, keys.under ?? mek);
-  const copy = await cryptoService.encryptVaultKeyWithBWK(keys.copy, bwk);
+  const copy = keys.copy && (await cryptoService.encryptVaultKeyWithBWK(keys.copy, bwk));
   const body: Row = {
     folders: [],
     ...contents,
     encryptedVaultKey: wrapper.encrypted,
     vaultKeyIv: wrapper.iv,
     vaultKeyTag: wrapper.tag,
+    ...keys.wrapper,
     backupEncryption: {
       ...bwkWrapper,
-      bwkEncryptedVaultKey: copy.encrypted,
-      bwkVaultKeyIv: copy.iv,
-      bwkVaultKeyTag: copy.tag,
+      ...(copy && {
+        bwkEncryptedVaultKey: copy.encrypted,
+        bwkVaultKeyIv: copy.iv,
+        bwkVaultKeyTag: copy.tag,
+      }),
     },
   };
   body.integrity = await cryptoService.computeBackupHmac(JSON.stringify(body), bwk);
@@ -224,7 +230,7 @@ beforeEach(async () => {
   backupKey = await newBackupKey(BACKUP_PASSWORD);
   useAuthStore.setState({
     accessToken: accessTokenFor('u1'),
-    user: { userId: 'u1', email: 'test@example.com' },
+    user: { userId: 'u1', email: EMAIL },
     isAuthenticated: true,
     isLocked: false,
     vaultKey: liveKey,
@@ -301,6 +307,44 @@ describe('restoring a backup whose rows are under more than one key', () => {
     expect(useAuthStore.getState().vaultKey).toBe(liveKey);
   });
 
+  it('restores a backup whose only key is bound to its epoch and generation', async () => {
+    // An account that stores no copy of its vault key puts none in the file: the
+    // wrapper is then the only way in, and it opens only with the binding beside it.
+    const wrapper = await bindKey(oldKey, mek, LIVE);
+    const file = await backupFile(
+      { items: [await itemRow(A, 'bound', oldKey, true)] },
+      { wrapped: oldKey, copy: null, wrapper: inAnAnswer(wrapper) },
+    );
+    const sent = await restore(file);
+
+    expect(sent.items).toHaveLength(1);
+    expect(await read(sent.items[0])).toEqual(['data bound', 'name bound']);
+    expect(mockToast.mock.calls).toEqual(SUCCESS);
+    expect(useAuthStore.getState().vaultKey).toBe(liveKey);
+  });
+
+  it('restores a backup from before a rotation this device has seen', async () => {
+    // The device accepted generation 9; the file's only key is of generation 3. A file is
+    // as old as it is: refusing it would refuse every backup made before a rotation.
+    await rememberVaultKey(await bindKey(liveKey, mek, { ...LIVE, generation: 9 }), EMAIL);
+    const remembered = { ...localStorage };
+    expect(Object.keys(remembered).filter((key) => key.startsWith(FLOOR_KEY_PREFIX))).toHaveLength(
+      1,
+    );
+    const wrapper = await bindKey(oldKey, mek, { ...LIVE, generation: 3 });
+    const file = await backupFile(
+      { items: [await itemRow(A, 'before', oldKey, true)] },
+      { wrapped: oldKey, copy: null, wrapper: inAnAnswer(wrapper) },
+    );
+
+    const sent = await restore(file);
+
+    expect(await read(sent.items[0])).toEqual(['data before', 'name before']);
+    expect(mockToast.mock.calls).toEqual(SUCCESS);
+    // And it is no key this device now takes for the account's.
+    expect({ ...localStorage }).toEqual(remembered);
+  });
+
   it('restores, as it is, a backup whose wrapper no longer opens and whose copy is outdated', async () => {
     // Made before a master password change, by a version that left the copy of an older
     // key behind: neither key in the file opens the entry, and the live one does.
@@ -348,5 +392,52 @@ describe('restoring a backup whose rows are under more than one key', () => {
         },
       ],
     ]);
+  });
+
+  it('keeps the ids and the folder tree of rows it seals again', async () => {
+    // The server matches a row to the one the account already has by its id, and files it
+    // by its parent's: a re-sealed row that lost either would come back as a duplicate, at
+    // the top level.
+    const C = 'cccccccccccccccccccccccc';
+    const folder = async (id: string, text: string, parentId?: string): Promise<Row> => {
+      const name = await cryptoService.encryptData(text, oldKey);
+      return {
+        _id: id,
+        encryptedName: name.encrypted,
+        nameIv: name.iv,
+        nameTag: name.tag,
+        ...(parentId ? { parentId } : {}),
+        icon: 'star',
+        color: '#112233',
+        sortOrder: 3,
+      };
+    };
+    const filed = {
+      ...(await itemRow(A, 'filed', oldKey, true)),
+      folderId: C,
+      tags: ['work'],
+      favorite: true,
+    };
+    const sent = await restore(
+      await backupFile(
+        { items: [filed], folders: [await folder(B, 'parent'), await folder(C, 'child', B)] },
+        { wrapped: liveKey, copy: oldKey },
+      ),
+    );
+
+    expect(sent.items).toHaveLength(1);
+    expect(sent.items[0]).toMatchObject({
+      _id: A,
+      itemType: 'login',
+      folderId: C,
+      tags: ['work'],
+      favorite: true,
+    });
+    expect(await read(sent.items[0])).toEqual(['data filed', 'name filed']);
+    expect(sent.folders).toHaveLength(2);
+    const look = { icon: 'star', color: '#112233', sortOrder: 3 };
+    expect(sent.folders[0]).toMatchObject({ _id: B, ...look });
+    expect(sent.folders[0]).not.toHaveProperty('parentId');
+    expect(sent.folders[1]).toMatchObject({ _id: C, parentId: B, ...look });
   });
 });

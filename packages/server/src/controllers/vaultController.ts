@@ -3,7 +3,7 @@ import { catchAsync, httpErrors } from '@hiprax/errors';
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import { VaultItem } from '../models/VaultItem.js';
+import { VAULT_ITEM_LIST_INDEX, VaultItem } from '../models/VaultItem.js';
 import { Folder } from '../models/Folder.js';
 import { Document } from '../models/Document.js';
 import { User } from '../models/User.js';
@@ -27,15 +27,19 @@ import {
   StaleVaultKeyError,
   vaultKeyVersionFilter,
 } from '../utils/controllerHelpers.js';
+import {
+  PENDING_WRAPPER_DROPPED,
+  WRAPPER_BINDING_FIELDS,
+  assertBindingKept,
+  isPendingWrapper,
+  newLiveWrapper,
+  wrapperWrite,
+} from '../utils/vaultKeyWrapper.js';
 import { MASTER_PASSWORD_PROOF_REFUSED_MESSAGE } from '@hvault/shared';
 import { carriesBoundField } from '../utils/vaultFieldFormat.js';
 import { supportsTransactions } from '../utils/transactionSupport.js';
-import {
-  ROW_CURSOR_BATCH_SIZE,
-  closingMembers,
-  jsonArrayOf,
-  sendJsonStream,
-} from '../utils/jsonStream.js';
+import { runRotationTransaction } from '../utils/rotationTransaction.js';
+import { sendListPage } from '../utils/listPages.js';
 import { createdRowId, isDuplicateIdError, ROW_ID_TAKEN_MESSAGE } from '../utils/rowIds.js';
 import {
   addVaultBytes,
@@ -154,18 +158,6 @@ const RESEAL_KEY_MOVED_MESSAGE =
   "account's current one.";
 
 /**
- * The rotation's transaction reads at `snapshot`, so the two account totals it
- * takes (before its first write and after its last) see ONE snapshot plus its own
- * writes, and their difference is exactly the rotation's own change (F-24); at
- * `local` a transaction only "might" read from one snapshot. The write concern is
- * the deployment's default, deliberately: forcing `majority` without a time limit
- * could hold a degraded replica set's commit (and the raised fence) indefinitely.
- */
-const ROTATION_TRANSACTION_OPTIONS = {
-  readConcern: { level: 'snapshot' },
-} as const;
-
-/**
  * What a rotation (or re-seal, finish, discard) is told when a row it names was
  * rewritten after the page enumerated it. Under 200 characters, remedy first.
  */
@@ -256,64 +248,17 @@ async function lowerRotationFence(userId: string): Promise<void> {
  * which the old copy is the only way back to the old rows.
  */
 const SUPERSEDED_BY_ROTATION = {
-  pendingEncryptedVaultKey: '',
-  pendingVaultKeyIv: '',
-  pendingVaultKeyTag: '',
+  ...PENDING_WRAPPER_DROPPED,
   'settings.backup.bwkEncryptedVaultKey': '',
   'settings.backup.bwkVaultKeyIv': '',
   'settings.backup.bwkVaultKeyTag': '',
 } as const;
 
-/**
- * Sends one page of vault items, serialized from the cursor a row at a time.
- *
- * A page is up to 200 rows of up to half a megabyte each, and building it as a lean
- * array, then a string, then a buffer held it three times over. The rows now go
- * from the cursor to the socket with backpressure (`utils/jsonStream.ts`). What does
- * NOT change is the contract the client's walk depends on: the same query (filter,
- * sort with its `_id` tiebreak, `skip`, `limit`), so the same rows in the same
- * order and never fewer per page, and the same `pagination` with `totalPages =
- * ceil(total / limit)`. The client requests page N and trusts `totalPages`, so a
- * short page would move its next `skip` past rows it never saw.
- *
- * The count is read first, so `pagination` is known before the first byte. A
- * failure after that point destroys the connection rather than appending an error
- * to a half-sent page.
- */
-async function sendItemPage(
-  res: Response,
-  filter: Record<string, unknown>,
-  sort: Record<string, 1 | -1>,
-  page: number,
-  limit: number,
-): Promise<void> {
-  const total = await VaultItem.countDocuments(filter);
-  const rows = VaultItem.find(filter)
-    .select('-userId -sourceRefId -searchHash')
-    .sort(sort)
-    .skip((page - 1) * limit)
-    .limit(limit)
-    // Small driver batches, or the cursor would hold the first 101 rows at once
-    // (the server's default first batch): up to ~50 MB of half-megabyte rows before
-    // the first byte is written.
-    .batchSize(ROW_CURSOR_BATCH_SIZE)
-    .lean()
-    .cursor();
+/** What every vault row leaves the server without. */
+const VAULT_ITEM_PROJECTION = '-userId -sourceRefId -searchHash';
 
-  res.status(200);
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  await sendJsonStream(
-    res,
-    (async function* itemPage() {
-      yield '{"success":true,"data":';
-      yield* jsonArrayOf(rows);
-      yield closingMembers({
-        pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-      });
-    })(),
-    { label: 'Vault list page' },
-  );
-}
+/** The rows of the trash. `$exists` beside it would have the database read every row. */
+const IN_TRASH = { $ne: null };
 
 // ── Handlers ─────────────────────────────────────────────────────────
 
@@ -326,71 +271,50 @@ export const listItems = catchAsync(async (req: Request, res: Response): Promise
   const filter: Record<string, unknown> = { userId };
 
   if (itemType) {
-    filter.itemType = itemType;
+    filter.itemType = { $eq: itemType };
   }
 
   if (folderId) {
-    filter.folderId = folderId;
+    filter.folderId = { $eq: folderId };
   }
 
   if (favorite !== undefined) {
-    filter.favorite = favorite;
+    filter.favorite = { $eq: favorite };
   }
 
-  if (trash) {
-    filter.deletedAt = { $exists: true, $ne: null };
-  } else {
-    filter.deletedAt = null;
-  }
+  filter.deletedAt = trash ? IN_TRASH : null;
 
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-  const safeSortBy = resolveSortField(ALLOWED_SORT_FIELDS, sortBy, 'updatedAt');
-
-  // `_id` as a TIEBREAK, so the sort is a TOTAL order rather than a partial one.
-  // Without it, `updatedAt` ties — which an import's `insertMany` and a hundred-row
-  // bulk move both produce by stamping one instant across every row they touch —
-  // leave the order within the tie unspecified, and a `skip`/`limit` walk can then
-  // return one row on two pages while never returning another. That is exactly the
-  // `[A, A, B]` rotation payload `bulkReEncryptSchema`'s duplicate-id refusal and
-  // `assertRotationCoversEveryRow` exist to catch, arriving from an ordinary client
-  // rather than a hostile one. `documentController`'s own list has carried this
-  // tiebreak from the start.
+  // `sendListPage` adds `_id` as a TIEBREAK, so the sort is a TOTAL order. Without it,
+  // `updatedAt` ties (an import's `insertMany` and a hundred-row bulk move both stamp
+  // one instant across every row they touch) leave the order within the tie
+  // unspecified, and a `skip`/`limit` walk can then return one row on two pages while
+  // never returning another. That is exactly the `[A, A, B]` rotation payload
+  // `bulkReEncryptSchema`'s duplicate-id refusal and `assertRotationCoversEveryRow`
+  // exist to catch, arriving from an ordinary client rather than a hostile one.
   //
-  // Two things it is NOT. It does not make a `skip`-based walk safe under
-  // concurrent INSERTS or DELETES — only keyset pagination (`_id > lastId`, which
-  // this codebase uses where that matters) would — so the two refusals above stay
-  // the backstop rather than becoming decoration.
+  // It does not make a `skip`-based walk safe under concurrent INSERTS or DELETES
+  // (only keyset pagination would), so those two refusals stay the backstop.
   //
-  // And it is NOT free, stated at its real size rather than as a shrug. None of
-  // `VaultItem`'s COMPOUND indexes carries `_id` (every collection has the
-  // automatic `_id_` index, which is no help to a compound sort), so
-  // `{updatedAt: -1, _id: -1}` can no longer be served by
-  // `{userId: 1, updatedAt: -1}` and the planner adds a blocking SORT. That SORT
-  // sits ABOVE the FETCH, so a page no longer reads roughly `skip + limit` rows —
-  // the old plan fetched at least that many, and more on an account with trash,
-  // since `deletedAt` was a residual filter on the index rather than a bound in it
-  // — it reads EVERY row the filter matches, bounded by `MAX_ITEMS_PER_USER`, and
-  // sorts them, holding at most `skip + limit` of them in the sort buffer because
-  // the `limit` bounds it. On the MongoDB this project pins (8.0; the behaviour
-  // dates from 6.0) a sort past the 100 MB limit SPILLS TO TEMPORARY FILES rather
-  // than failing, so the price is latency and IO and never an error the user sees.
-  //
-  // It is accepted rather than bought off with indexes because the cheaper fix is
-  // not cheap here: `_id` would have to be appended to every sort-serving compound
-  // index, and `scripts/create-indexes.ts` never removes an index the schema
-  // stopped declaring, so each superseded prefix would linger until a drop migration
-  // retired it. It is also the same cost the document list already pays
-  // (`documentController`'s `sendDocumentPage`).
-  await sendItemPage(res, filter, { [safeSortBy]: sortDirection, _id: sortDirection }, page, limit);
+  // What it costs is a sort of the account's index entries, up to
+  // `MAX_ITEMS_PER_USER` of them, on every page; no row is read for it.
+  await sendListPage(res, {
+    model: VaultItem,
+    filter,
+    sortBy: resolveSortField(ALLOWED_SORT_FIELDS, sortBy, 'updatedAt'),
+    sortOrder,
+    page,
+    limit,
+    projection: VAULT_ITEM_PROJECTION,
+    index: VAULT_ITEM_LIST_INDEX,
+    label: 'Vault list page',
+  });
 });
 
 export const getItem = catchAsync(async (req: Request, res: Response): Promise<void> => {
   const userId = getUserId(req);
   const { id } = req.params as { id: string };
 
-  const item = await VaultItem.findOne({ _id: id, userId })
-    .select('-userId -sourceRefId -searchHash')
-    .lean();
+  const item = await VaultItem.findOne({ _id: id, userId }).select(VAULT_ITEM_PROJECTION).lean();
 
   if (!item) {
     throw httpErrors.notFound('Vault item not found');
@@ -740,18 +664,19 @@ export const listTrash = catchAsync(async (req: Request, res: Response): Promise
 
   const { page, limit, sortBy, sortOrder } = query;
 
-  const filter = {
-    userId,
-    deletedAt: { $exists: true, $ne: null },
-  };
-
-  const sortDirection = sortOrder === 'asc' ? 1 : -1;
-  const safeSortBy = resolveSortField(ALLOWED_TRASH_SORT_FIELDS, sortBy, 'deletedAt');
-
-  // The same `_id` tiebreak `listItems` carries, and the tie is the NORMAL case
-  // here rather than an unlucky one: a bulk delete stamps one `deletedAt` across
-  // every row it touches. See the note above for what this does and does not buy.
-  await sendItemPage(res, filter, { [safeSortBy]: sortDirection, _id: sortDirection }, page, limit);
+  // The `_id` tiebreak matters most here, where the tie is the NORMAL case: a bulk
+  // delete stamps one `deletedAt` across every row it touches. See `listItems`.
+  await sendListPage(res, {
+    model: VaultItem,
+    filter: { userId, deletedAt: IN_TRASH },
+    sortBy: resolveSortField(ALLOWED_TRASH_SORT_FIELDS, sortBy, 'deletedAt'),
+    sortOrder,
+    page,
+    limit,
+    projection: VAULT_ITEM_PROJECTION,
+    index: VAULT_ITEM_LIST_INDEX,
+    label: 'Vault trash page',
+  });
 });
 
 export const emptyTrash = catchAsync(async (req: Request, res: Response): Promise<void> => {
@@ -806,13 +731,12 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
     folders,
     documents,
     newEncryptedVaultKey,
-    newVaultKeyIv,
-    newVaultKeyTag,
     discardPendingVaultKey,
     reseal,
     vaultFieldFormat,
     vaultKeyVersion,
   } = req.body as BulkReEncryptInput;
+  const newWrapper = newLiveWrapper(req.body as BulkReEncryptInput);
 
   /**
    * A RE-SEAL: every row rewritten under the SAME vault key, to move it to the
@@ -896,9 +820,9 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
   }
 
   // Acquire the per-user vault-key exclusion lock. It prevents concurrent
-  // rotations, it is what login crash-recovery probes (via
-  // `isVaultRotationLockHeld`) to tell a live rotation from a crashed one, and it
-  // is what every other write whose vault-key check cannot be folded into its own
+  // rotations, it is what login crash-recovery takes (via
+  // `tryAcquireVaultRotationLock`) so that it can never lower the fence of a live
+  // one, and it is what every other write whose vault-key check cannot be folded into its own
   // filter holds across its check-to-commit span.
   //
   // Through the shared helper rather than an `acquireJobLock` spelled here, so
@@ -982,20 +906,23 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
   {
     let refusal: Error | undefined;
     try {
-      // Read for every request (one small projection) so the re-seal's proof keeps
-      // its place; only a re-seal compares it.
       const stored = await User.findById(userId)
         .read('primary')
-        .select('encryptedVaultKey vaultKeyIv vaultKeyTag')
+        .select(`encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`)
         .lean();
       if (
         resealing &&
-        (stored?.encryptedVaultKey !== newEncryptedVaultKey ||
-          stored.vaultKeyIv !== newVaultKeyIv ||
-          stored.vaultKeyTag !== newVaultKeyTag)
+        (stored?.encryptedVaultKey !== newWrapper.encrypted ||
+          stored.vaultKeyIv !== newWrapper.iv ||
+          stored.vaultKeyTag !== newWrapper.tag)
       ) {
         throw httpErrors.conflict(RESEAL_KEY_MOVED_MESSAGE);
       }
+      // A re-seal only NAMES the stored wrapper and writes none. Every other request
+      // stores its own, and an outdated page's would take the binding away, or, as a
+      // Discard, the bound key of the rows an interrupted rotation moved. Before the
+      // generation, whose answer would have that page send the same form again.
+      if (!resealing && stored) assertBindingKept(stored, [newWrapper]);
       await assertVaultKeyVersion(userId, vaultKeyVersion);
     } catch (error) {
       refusal = error instanceof Error ? error : new Error(String(error));
@@ -1064,8 +991,9 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
 
   // The byte quota's touch (F-24): installs a missing counter and marks the account
   // busy for the recount BEFORE any row is rewritten. A rotation is never refused
-  // for size (its growth is bounded by one request body, which the completeness
-  // check makes cover every row); its exact change is counted below.
+  // for size: each one can add up to one request body, and repeated ones can add
+  // more, because an omitted `passwordHistory` keeps the stored one. Its exact change
+  // is counted below.
   let quotaDelta = 0;
   try {
     await reserveVaultWrite(userId, { bytes: 0 });
@@ -1090,12 +1018,11 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
     // refused for a wrapper its own commit removed.
     const outstanding = await User.findById(userId)
       .read('primary')
-      .select('pendingEncryptedVaultKey')
+      .select(`pendingEncryptedVaultKey pendingVaultKeyTag ${WRAPPER_BINDING_FIELDS}`)
       .lean();
-    const pendingWrapper = outstanding?.pendingEncryptedVaultKey;
     if (
-      pendingWrapper !== undefined &&
-      pendingWrapper !== newEncryptedVaultKey &&
+      outstanding?.pendingEncryptedVaultKey !== undefined &&
+      !isPendingWrapper(outstanding, newWrapper) &&
       discardPendingVaultKey !== true
     ) {
       logger.warn('Vault key rotation refused: an interrupted rotation is still outstanding', {
@@ -1245,11 +1172,12 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
       try {
         const txnSession = await mongoose.startSession();
         session = txnSession;
-        await txnSession.withTransaction(async () => {
+        await runRotationTransaction(txnSession, userId, async () => {
           // The account's counted bytes as this transaction's snapshot sees them,
           // before its first write: the difference to the total after its last
           // one is exactly this rotation's own change (F-24). Snapshot read
-          // concern (below) is what makes the two totals one snapshot apart.
+          // concern (`runRotationTransaction`) is what makes the two totals one
+          // snapshot apart.
           const quotaBefore = await storedVaultBytes(userId, { session: txnSession });
 
           // Update all vault items with new encrypted data. Each write bumps the
@@ -1359,11 +1287,8 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
           }
 
           // Update the encrypted vault key and idempotency key on the user
-          const userUpdate: Record<string, unknown> = {
-            encryptedVaultKey: newEncryptedVaultKey,
-            vaultKeyIv: newVaultKeyIv,
-            vaultKeyTag: newVaultKeyTag,
-          };
+          const wrapper = wrapperWrite('live', newWrapper);
+          const userUpdate = { ...wrapper.$set };
           if (idempotencyKey) {
             userUpdate.lastRotationKey = idempotencyKey;
             userUpdate.lastRotationAt = new Date();
@@ -1388,7 +1313,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             {
               $set: userUpdate,
               $inc: { vaultKeyVersion: 1 },
-              $unset: SUPERSEDED_BY_ROTATION,
+              $unset: { ...SUPERSEDED_BY_ROTATION, ...wrapper.$unset },
             },
             { session: txnSession },
           );
@@ -1398,10 +1323,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             });
             throw httpErrors.conflict(credentialMovedMessage);
           }
-        }, ROTATION_TRANSACTION_OPTIONS);
+        });
       } finally {
         // Lower the fence on BOTH outcomes — a committed rotation and an aborted
-        // one (e.g. a missing item id). `withTransaction` has already committed
+        // one (e.g. a missing item id). The transaction has already committed
         // or rolled back by the time we get here, so this write is safe outside
         // the session. Clearing before `endSession` guarantees it runs even if
         // ending the session throws; a failure to clear is logged rather than
@@ -1527,15 +1452,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
       // password that was proved. Stored over a newer one it could never be opened,
       // and no abort removes it, so every later rotation and backup would be refused
       // until the owner discarded it. A miss stops here, with no row rewritten.
+      const pendingWrite = resealing ? undefined : wrapperWrite('pending', newWrapper);
       const marked = await User.updateOne(unchangedCredentialFilter, {
-        $set: resealing
-          ? { rotationInProgress: true }
-          : {
-              rotationInProgress: true,
-              pendingEncryptedVaultKey: newEncryptedVaultKey,
-              pendingVaultKeyIv: newVaultKeyIv,
-              pendingVaultKeyTag: newVaultKeyTag,
-            },
+        $set: { rotationInProgress: true, ...pendingWrite?.$set },
+        $unset: { ...pendingWrite?.$unset },
       });
       if (marked.matchedCount === 0) {
         logger.warn('Vault key rotation refused: the master password changed before it began', {
@@ -2085,11 +2005,10 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             throw httpErrors.conflict(RESEAL_KEY_MOVED_MESSAGE);
           }
         } else {
+          const wrapper = wrapperWrite('live', newWrapper);
           const keyWrite = await User.updateOne(unchangedCredentialFilter, {
             $set: {
-              encryptedVaultKey: newEncryptedVaultKey,
-              vaultKeyIv: newVaultKeyIv,
-              vaultKeyTag: newVaultKeyTag,
+              ...wrapper.$set,
               rotationInProgress: false,
               ...(idempotencyKey
                 ? { lastRotationKey: idempotencyKey, lastRotationAt: new Date() }
@@ -2099,7 +2018,7 @@ export const bulkReEncrypt = catchAsync(async (req: Request, res: Response): Pro
             // value computed from the `user` read above, which happened before the
             // rotation lock was taken.
             $inc: { vaultKeyVersion: 1 },
-            $unset: SUPERSEDED_BY_ROTATION,
+            $unset: { ...SUPERSEDED_BY_ROTATION, ...wrapper.$unset },
           });
           if (keyWrite.matchedCount === 0) {
             logger.warn('Vault key rotation aborted: the master password changed mid-rotation', {

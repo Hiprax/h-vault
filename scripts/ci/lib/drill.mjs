@@ -13,6 +13,7 @@
  * (`scripts/ci/release-images.mjs`) asks a subset of the same questions, with
  * the same answers.
  */
+import { BlockList, isIPv4 } from 'node:net';
 
 /**
  * What each service must be doing once `up --wait` returns.
@@ -149,7 +150,7 @@ export function serviceVerdicts(rows, expectations = SERVICE_EXPECTATIONS) {
  *
  * `Publishers` entries with no `PublishedPort` are container-side ports Compose
  * lists for completeness (an `expose`, or a mapping that was never bound); only
- * a non-zero published port is reachable from the host, so only those count.
+ * a non-zero published port is bound on the host, so only those count.
  */
 export function publishedPorts(rows) {
   const ports = [];
@@ -263,7 +264,7 @@ export function portExposureVerdict({ port, before, after, label }) {
       ok: true,
       before,
       after,
-      detail: `not reachable from the host (${after})`,
+      detail: `nothing answers on 127.0.0.1:${String(port)} (${after})`,
     };
   }
   if (before === 'open') {
@@ -354,6 +355,59 @@ export function renderOverride(envFileAbsolutePath) {
   return `services:\n${services}`;
 }
 
+/** The private blocks a scratch stack may take a /24 from, in order of preference. */
+const SCRATCH_SUBNET_BLOCKS = ['172.31', '10.231', '192.168'];
+/**
+ * The /24s of a block the drill chooses from. Not 240 and 241, the default pair
+ * of a real deployment, and not 246 and 247, the release smoke test's.
+ */
+const DRILL_SUBNET_OCTETS = [244, 245, 248, 249, 250, 251, 252, 253];
+
+const isScratchSubnet = (subnet) => {
+  const [, address = '', block] = /^((\d+\.\d+)\.\d+\.0)\/24$/.exec(String(subnet)) ?? [];
+  return isIPv4(address) && SCRATCH_SUBNET_BLOCKS.includes(block);
+};
+
+/** Whether the IPv4 range `outer` contains the address `inner` starts at. */
+const holdsStartOf = (outer, inner) => {
+  const [address, prefix] = outer.split('/');
+  const range = new BlockList();
+  range.addSubnet(address, Number(prefix));
+  return range.check(inner.split('/')[0]);
+};
+
+/**
+ * Two ranges for the drill's networks that overlap nothing in `taken`.
+ *
+ * Docker refuses to create a network whose range overlaps another network's
+ * ("Pool overlaps with other one on this address space"). With two fixed ranges
+ * the drill therefore failed, before it had tested anything, on a host where
+ * another project's network covered them. An operator moves the ranges in `.env`;
+ * the drill has nobody to do that, so it picks free ones, the usual pair first.
+ *
+ * Two ranges overlap exactly when one of them holds the address the other starts
+ * at, so an entry may also be an interface's own address (`172.31.0.1/16`). An
+ * entry that is not an IPv4 range cannot overlap and is passed over.
+ *
+ * @param {string[]} taken the ranges already in use on this host
+ * @returns {{ edgeSubnet: string, dataSubnet: string }}
+ */
+export function pickScratchSubnets(taken) {
+  const inUse = taken.filter((range) => isIPv4(range.split('/')[0]));
+  const [edgeSubnet, dataSubnet] = SCRATCH_SUBNET_BLOCKS.flatMap((block) =>
+    DRILL_SUBNET_OCTETS.map((octet) => `${block}.${String(octet)}.0/24`),
+  ).filter(
+    (candidate) =>
+      !inUse.some((range) => holdsStartOf(range, candidate) || holdsStartOf(candidate, range)),
+  );
+  if (dataSubnet === undefined) {
+    throw new Error(
+      'no two free ranges for a scratch stack: Docker networks or host interfaces hold them all (docker network ls)',
+    );
+  }
+  return { edgeSubnet, dataSubnet };
+}
+
 /**
  * The throwaway configuration a scratch deployment boots with.
  *
@@ -403,8 +457,9 @@ export function scratchStackEnvironment({
     throw new Error(`a scratch stack needs an unprivileged port, got: ${String(httpPort)}`);
   }
   for (const subnet of [edgeSubnet, dataSubnet]) {
-    if (!/^172\.31\.\d{1,3}\.0\/24$/.test(String(subnet))) {
-      throw new Error(`a scratch stack subnet must be a 172.31.x.0/24, got: ${String(subnet)}`);
+    if (!isScratchSubnet(subnet)) {
+      const allowed = SCRATCH_SUBNET_BLOCKS.map((block) => `${block}.x.0/24`).join(' or ');
+      throw new Error(`a scratch stack subnet must be a ${allowed}, got: ${String(subnet)}`);
     }
   }
   if (edgeSubnet === dataSubnet) throw new Error('the edge and data subnets must differ');

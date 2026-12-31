@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import { z } from 'zod';
@@ -121,5 +121,76 @@ describe('validate middleware — query coercion and defaults', () => {
     const res = await request(testApp).get('/test/abc');
     expect(res.status).toBe(200);
     expect(res.body.params.id).toBe('ABC');
+  });
+});
+
+/**
+ * A refusal is short whatever the body was. The parsers admit a body with tens of
+ * thousands of broken values, and a sentence for each made an answer of 41 MB, joined
+ * in memory before it was sent (SEC-02).
+ */
+describe('validate middleware: the size of a refusal', () => {
+  const rows = z.object({ rows: z.array(z.string()) });
+
+  /** The refusal `validate` passes on for `body`, or fails when it lets it through. */
+  function refusalOf(schema: z.ZodType, body: unknown): { statusCode?: number; message: string } {
+    const next = vi.fn();
+    validate(schema)({ body } as express.Request, {} as express.Response, next);
+    expect(next).toHaveBeenCalledOnce();
+    const [error] = next.mock.calls[0] as [{ statusCode?: number; message: string } | undefined];
+    expect(error, 'the body was accepted').toBeDefined();
+    return error!;
+  }
+
+  const problemsIn = (message: string): number => message.split('; ').length;
+
+  it.each([
+    [19, 19],
+    [20, 20],
+    [21, 20],
+    [50_000, 20],
+  ])('names the problems of a body with %i of them, up to 20', (broken, named) => {
+    const { statusCode, message } = refusalOf(rows, {
+      rows: Array.from({ length: broken }, () => 1),
+    });
+
+    expect(statusCode).toBe(400);
+    expect(problemsIn(message)).toBe(named);
+    // The FIRST ones, each still with its path.
+    expect(message).toMatch(/^rows\.0: \S/);
+    expect(message).toContain(`; rows.${String(named - 1)}: `);
+    expect(message).not.toContain(`rows.${String(named)}: `);
+  });
+
+  it('reads no problem past the twentieth into the refusal', () => {
+    const read = vi.fn(() => 'broken');
+    const issue = {
+      code: 'custom' as const,
+      path: ['row'],
+      get message() {
+        return read();
+      },
+    };
+    const schema = {
+      safeParse: () => ({
+        success: false,
+        error: { issues: Array.from({ length: 1_000 }, () => issue) },
+      }),
+    } as unknown as z.ZodType;
+
+    expect(problemsIn(refusalOf(schema, {}).message)).toBe(20);
+    expect(read).toHaveBeenCalledTimes(20);
+  });
+
+  it('cuts one long problem at 2,000 characters and leaves a shorter one whole', () => {
+    // One issue can be as long as the body: a strict object names every key it refuses.
+    const strict = z.strictObject({});
+    const envelope = refusalOf(strict, { k: 1 }).message.length - 1;
+
+    const whole = refusalOf(strict, { ['k'.repeat(2_000 - envelope)]: 1 }).message;
+    expect(whole).toHaveLength(2_000);
+    const cut = refusalOf(strict, { ['k'.repeat(2_001 - envelope)]: 1 }).message;
+    expect(cut).toBe(`${whole.slice(0, -1)}k`);
+    expect(refusalOf(strict, { ['k'.repeat(50_000)]: 1 }).message).toHaveLength(2_000);
   });
 });

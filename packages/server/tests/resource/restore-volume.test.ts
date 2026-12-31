@@ -9,7 +9,7 @@
  * STRING VALUE and every quote inside it doubles on the wire. A real backup —
  * thousands of small items, each with a password history and tags — is a few per
  * cent quotes, so a document that is legal by the schema arrives as a body of
- * 27-29 MB. Under the global 2 MB parser, or under a 26 MB one "matching" the
+ * 27-29 MB. Under the default 64 KB parser, or under a 26 MB one "matching" the
  * schema cap, that is a 413 before Zod ever runs: a backup this application
  * produced and cannot restore.
  *

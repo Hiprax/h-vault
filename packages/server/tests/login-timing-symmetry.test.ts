@@ -10,8 +10,9 @@
  *
  * The delay is now driven by the process-local per-email throttle
  * (`utils/loginThrottle.ts`), which counts attempts against ANY email. Every
- * branch of `login` that returns the generic "Invalid email or password" 401
- * must record exactly once, so all of them sleep for exactly the same time:
+ * branch of `login` that returns the generic "Invalid email or password" 401 to a
+ * browser that has not proven itself must record exactly once, so all of them sleep
+ * for exactly the same time:
  *
  *   (a) the email does not exist;
  *   (b) wrong password against a LOCKED account (returns the same generic 401,
@@ -34,13 +35,16 @@ vi.mock('../src/utils/loginThrottle.js', async (importOriginal) => {
   return {
     ...actual,
     recordFailedLoginAttempt: vi.fn(actual.recordFailedLoginAttempt),
-    resetLoginAttempts: vi.fn(actual.resetLoginAttempts),
   };
 });
 
 import request from 'supertest';
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import app from '../src/app.js';
 import { User } from '../src/models/User.js';
+import { DeviceProof } from '../src/models/DeviceProof.js';
+import { hashToken } from '../src/utils/token.js';
 import { getProgressiveDelay } from '../src/controllers/authController.js';
 import {
   recordFailedLoginAttempt,
@@ -217,67 +221,92 @@ describe('login progressive-delay symmetry (#1)', () => {
     });
   });
 
-  describe('a successful login clears the throttle', () => {
-    it('resets the count after correct credentials', async () => {
+  describe('a correct password does not touch the count (SEC-33)', () => {
+    /** A sign-in from a browser of its own, so no cookie of an earlier one is sent. */
+    async function signIn(
+      email: string,
+      authHash: string,
+      proof?: string,
+    ): Promise<request.Response> {
+      const cookie = proof === undefined ? csrf.cookie : `${csrf.cookie}; __hv_device=${proof}`;
+      return request(app)
+        .post(`${API}/auth/login`)
+        .set('x-csrf-token', csrf.token)
+        .set('Cookie', cookie)
+        .send({ email, authHash });
+    }
+
+    async function seedProof(userId: string): Promise<string> {
+      const raw = crypto.randomBytes(32).toString('hex');
+      await DeviceProof.create({
+        userId: new mongoose.Types.ObjectId(userId),
+        tokenHash: hashToken(raw),
+        expiresAt: new Date(Date.now() + LOCKOUT_MS),
+      });
+      return raw;
+    }
+
+    it('four wrong tries and one sign-in of the owner count like four tries at an unknown address', async () => {
       const user = await createTestUser({ emailVerified: true });
+      const unknown = 'nobody-signs-in-here@example.com';
+      for (let i = 0; i < 4; i++) {
+        expect((await signIn(user.email, 'wrong-password')).status).toBe(401);
+        expect((await signIn(unknown, 'wrong-password')).status).toBe(401);
+      }
 
-      await failedLogin(user.email);
-      await failedLogin(user.email);
-      expect(peekLoginAttempts(user.email)).toBe(2);
+      expect((await signIn(user.email, user.rawPassword)).status).toBe(200);
 
-      const res = await withCsrf(
-        agent.post(`${API}/auth/login`).send({ email: user.email, authHash: user.rawPassword }),
-        csrf,
-      );
-
-      expect(res.status).toBe(200);
-      expect(peekLoginAttempts(user.email)).toBe(0);
+      // A count that vanished here told whoever was guessing that the address is
+      // registered and that its owner has just signed in.
+      expect(peekLoginAttempts(user.email)).toBe(4);
+      expect(peekLoginAttempts(user.email)).toBe(peekLoginAttempts(unknown));
     });
 
-    it('resets a count accrued while the account was locked, once it unlocks', async () => {
-      const user = await createTestUser({ emailVerified: true });
-      await User.findByIdAndUpdate(user.id, {
-        $set: { failedLoginAttempts: 10, lockoutUntil: new Date(Date.now() + LOCKOUT_MS) },
-      });
-
-      // Attempts on the locked branch never touch `failedLoginAttempts`...
-      await failedLogin(user.email);
-      await failedLogin(user.email);
-      expect(peekLoginAttempts(user.email)).toBe(2);
-
-      // ...so once the lockout is lifted, a successful login lands with the DB
-      // counter already at 0. The throttle reset must NOT be gated on that
-      // counter, or this stale count of 2 would survive and delay the next typo.
-      await User.findByIdAndUpdate(user.id, {
-        $set: { failedLoginAttempts: 0 },
-        $unset: { lockoutUntil: 1 },
-      });
-
-      const res = await withCsrf(
-        agent.post(`${API}/auth/login`).send({ email: user.email, authHash: user.rawPassword }),
-        csrf,
-      );
-
-      expect(res.status).toBe(200);
-      expect(peekLoginAttempts(user.email)).toBe(0);
-    });
-
-    it('resets before the 2FA step returns its temp token', async () => {
+    it('keeps the count when the password step hands over to the second factor', async () => {
       const user = await createTestUser({ emailVerified: true, twoFactorEnabled: true });
+      expect((await signIn(user.email, 'wrong-password')).status).toBe(401);
 
-      await failedLogin(user.email);
-      expect(peekLoginAttempts(user.email)).toBe(1);
-
-      const res = await withCsrf(
-        agent.post(`${API}/auth/login`).send({ email: user.email, authHash: user.rawPassword }),
-        csrf,
-      );
+      const res = await signIn(user.email, user.rawPassword);
 
       expect(res.status).toBe(200);
       expect(res.body.data.twoFactorRequired).toBe(true);
-      // The password check succeeded, so the throttle is cleared even though
-      // `login` returns early for the 2FA step.
+      expect(peekLoginAttempts(user.email)).toBe(1);
+    });
+
+    it('keeps the count when the password was right but the address is not verified', async () => {
+      const user = await createTestUser({ emailVerified: false });
+      expect((await signIn(user.email, 'wrong-password')).status).toBe(401);
+
+      const res = await signIn(user.email, user.rawPassword);
+
+      expect(res.status).toBe(401);
+      expect(res.body.data).toEqual({ reason: 'email_not_verified' });
+      expect(peekLoginAttempts(user.email)).toBe(1);
+    });
+
+    it("a wrong password from the owner's own browser neither waits nor is counted", async () => {
+      const user = await createTestUser({ emailVerified: true });
+      const proof = await seedProof(user.id);
+
+      const res = await signIn(user.email, 'wrong-password', proof);
+
+      expect(res.status).toBe(401);
+      expect(res.body.message).toBe('Invalid email or password');
+      // The count is also the only input of the wait, so none was applied.
+      expect(mockedRecord).not.toHaveBeenCalled();
       expect(peekLoginAttempts(user.email)).toBe(0);
+    });
+
+    it('a browser holding a proof for ANOTHER account waits and is counted like any stranger', async () => {
+      const user = await createTestUser({ emailVerified: true });
+      const other = await createTestUser({ emailVerified: true });
+      const foreign = await seedProof(other.id);
+
+      expect((await signIn(user.email, 'wrong-password', foreign)).status).toBe(401);
+
+      expect(mockedRecord).toHaveBeenCalledTimes(1);
+      expect(peekLoginAttempts(user.email)).toBe(1);
+      expect(peekLoginAttempts(other.email)).toBe(0);
     });
   });
 

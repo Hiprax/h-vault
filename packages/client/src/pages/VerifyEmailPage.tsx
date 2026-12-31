@@ -15,9 +15,8 @@ import {
 import { StandalonePage } from '../components/layout/StandalonePage';
 
 export default function VerifyEmailPage() {
-  // From the link's fragment (or, for one release, a query from an older email),
-  // and removed from the address bar once read. `lib/linkToken.ts`.
-  const token = useLinkToken({ acceptQuery: true });
+  // From the link's fragment, and removed from the address bar once read. `lib/linkToken.ts`.
+  const token = useLinkToken();
 
   const [status, setStatus] = useState<'loading' | 'success' | 'error'>('loading');
   const [message, setMessage] = useState('');

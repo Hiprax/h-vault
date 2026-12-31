@@ -18,6 +18,7 @@
  */
 
 import { KDF_ITERATIONS } from '@hvault/shared';
+import { saltEmail } from '../../lib/kdfSalt.js';
 
 /*
  * The PBKDF2 work factor for every password-based derivation here (the master
@@ -75,7 +76,7 @@ export class CryptoService {
   ): Promise<{ masterEncryptionKey: CryptoKey; authKey: ArrayBuffer }> {
     const encoder = new TextEncoder();
     const passwordBytes = encoder.encode(masterPassword);
-    const salt = encoder.encode(email.trim().toLowerCase());
+    const salt = encoder.encode(saltEmail(email));
 
     // Import password as PBKDF2 base key
     const baseKey = await this.subtle.importKey('raw', passwordBytes, 'PBKDF2', false, [
@@ -186,8 +187,9 @@ export class CryptoService {
    * SECURITY TRADE-OFF: an extractable key means page script can call
    * `exportKey()` to obtain raw key material. Accepted for the VAULT key (and
    * not for the MEK, which is non-extractable) because a rotation retires it:
-   * the bytes of a superseded vault key open nothing written after the rotation,
-   * while the MEK outlives every rotation.
+   * the bytes of a superseded vault key open no entry written after the rotation
+   * (a document's details are the exception, because its own key is only wrapped
+   * again: SECURITY.md), while the MEK outlives every rotation.
    */
   async importVaultKey(rawKey: ArrayBuffer): Promise<CryptoKey> {
     return this.subtle.importKey('raw', rawKey, { name: 'AES-GCM', length: AES_KEY_BITS }, true, [
@@ -205,10 +207,13 @@ export class CryptoService {
    *
    * Accepts a CryptoKey vault key — exports its raw bytes internally for
    * encryption, then zeroes the exported buffer.
+   *
+   * What `additionalData` names has to be given again to open it.
    */
   async encryptVaultKey(
     vaultKey: CryptoKey,
     mek: CryptoKey,
+    additionalData?: BufferSource,
   ): Promise<{ encrypted: string; iv: string; tag: string }> {
     let rawBytes: ArrayBuffer | undefined;
     try {
@@ -216,7 +221,12 @@ export class CryptoService {
       const iv = globalThis.crypto.getRandomValues(new Uint8Array(IV_BYTES));
 
       const ciphertextWithTag = await this.subtle.encrypt(
-        { name: 'AES-GCM', iv, tagLength: TAG_BYTES * 8 },
+        {
+          name: 'AES-GCM',
+          iv,
+          tagLength: TAG_BYTES * 8,
+          ...(additionalData ? { additionalData } : {}),
+        },
         mek,
         rawBytes,
       );
@@ -249,6 +259,7 @@ export class CryptoService {
     iv: string,
     tag: string,
     mek: CryptoKey,
+    additionalData?: BufferSource,
   ): Promise<ArrayBuffer> {
     try {
       const ciphertext = new Uint8Array(this.base64ToArrayBuffer(encrypted));
@@ -261,7 +272,12 @@ export class CryptoService {
       combined.set(tagBytes, ciphertext.length);
 
       const decrypted = await this.subtle.decrypt(
-        { name: 'AES-GCM', iv: ivBytes, tagLength: TAG_BYTES * 8 },
+        {
+          name: 'AES-GCM',
+          iv: ivBytes,
+          tagLength: TAG_BYTES * 8,
+          ...(additionalData ? { additionalData } : {}),
+        },
         mek,
         combined.buffer,
       );
@@ -283,7 +299,10 @@ export class CryptoService {
    * Returns the new VK as a CryptoKey and the encrypted form for server storage.
    * The intermediate raw ArrayBuffer is zeroed immediately after import.
    */
-  async rotateVaultKey(mek: CryptoKey): Promise<{
+  async rotateVaultKey(
+    mek: CryptoKey,
+    additionalData?: BufferSource,
+  ): Promise<{
     newVaultKey: CryptoKey;
     encrypted: string;
     iv: string;
@@ -292,7 +311,7 @@ export class CryptoService {
     const rawVaultKey = this.generateVaultKey();
     const newVaultKey = await this.importVaultKey(rawVaultKey);
     this.clearKey(rawVaultKey);
-    const enc = await this.encryptVaultKey(newVaultKey, mek);
+    const enc = await this.encryptVaultKey(newVaultKey, mek, additionalData);
     return {
       newVaultKey,
       encrypted: enc.encrypted,

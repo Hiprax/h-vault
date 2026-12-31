@@ -297,12 +297,9 @@ export const PART_BODY_LIMIT_BYTES = DOCUMENT_CIPHERTEXT_CHUNK_BYTES + PART_BODY
  * parser runs after `hppx`, after the sanitizer and after the request logger, none
  * of which ever see a Buffer.
  *
- * There is deliberately NO entry added to `CUSTOM_BODY_LIMIT_PATHS` for this route.
- * That Set is matched against the literal path (lowercased, one trailing slash
- * dropped, as the router matches), so a parameterised path can never match it and
- * the entry would do nothing; and adding a dead entry would read
- * as though the global JSON parser were the hazard here, when the hazard is the
- * sanitizer. The global parser is inert on this route anyway: it only parses
+ * The default JSON parser in `app.ts` deliberately does NOT skip this route: an
+ * exemption (`parsesItsOwnJson`) would read as though that parser were the hazard
+ * here, when the hazard is the sanitizer. It is inert on this route anyway: it only parses
  * `application/json`, and `body-parser` leaves `req.body` undefined when it skips.
  *
  * `inflate: false`, so a `Content-Encoding` other than `identity` is refused with

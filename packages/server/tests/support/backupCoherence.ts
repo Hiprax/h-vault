@@ -27,6 +27,7 @@ import {
   type Bytes,
   type Sealed,
 } from '../recovery/vaultFormat.js';
+import { openBoundKey, plant, sealBoundKey, type Binding } from './boundWrapper.js';
 
 type Key = webcrypto.CryptoKey;
 
@@ -117,7 +118,7 @@ export async function createCryptoAccount(
 }
 
 /** Every stored row of the account, opened under its current key and sealed under `to`. */
-async function rowsSealedUnder(
+export async function rowsSealedUnder(
   account: CryptoAccount,
   to: Key,
 ): Promise<{ items: Record<string, string>[]; folders: Record<string, string>[] }> {
@@ -268,6 +269,7 @@ export interface BackupFile {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: Binding;
   backupEncryption: Partial<
     Record<'bwkEncryptedVaultKey' | 'bwkVaultKeyIv' | 'bwkVaultKeyTag', string>
   >;
@@ -275,22 +277,36 @@ export interface BackupFile {
   folders: Record<string, string>[];
 }
 
+/** Binds the account's stored wrapper: the same vault key, sealed with `binding`. */
+export async function bindVaultKey(account: CryptoAccount, binding: Binding): Promise<void> {
+  const stored = (await User.findById(account.user.id).lean())!;
+  const raw = await open(
+    { encrypted: stored.encryptedVaultKey, iv: stored.vaultKeyIv, tag: stored.vaultKeyTag },
+    account.mek,
+  );
+  await plant(account.user.id, 'live', await sealBoundKey(raw, account.mek, binding), binding);
+}
+
 /**
- * Asserts that `file` is coherent: its own wrapper opens under the master key, its
- * copy under the backup key, both to a key that opens EVERY row in it, and the
- * rows are exactly the account's.
+ * Asserts that `file` is coherent: its own wrapper opens under the master key (with
+ * the binding the FILE names, when it names one), its copy under the backup key, both
+ * to a key that opens EVERY row in it, and the rows are exactly the account's.
  */
 export async function expectOpensWithItsOwnKeys(
   account: CryptoAccount,
   file: BackupFile,
   options: { copy: 'present' | 'absent' | 'any' } = { copy: 'present' },
 ): Promise<void> {
+  const wrapper = {
+    encrypted: file.encryptedVaultKey,
+    iv: file.vaultKeyIv,
+    tag: file.vaultKeyTag,
+  };
   const keys = [
     await importKey(
-      await open(
-        { encrypted: file.encryptedVaultKey, iv: file.vaultKeyIv, tag: file.vaultKeyTag },
-        account.mek,
-      ),
+      file.vaultKeyBinding
+        ? await openBoundKey(wrapper, account.mek, file.vaultKeyBinding)
+        : await open(wrapper, account.mek),
     ),
   ];
   const { bwkEncryptedVaultKey, bwkVaultKeyIv, bwkVaultKeyTag } = file.backupEncryption;

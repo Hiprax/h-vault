@@ -187,6 +187,7 @@ import {
 // The one parser for an LCOV document, shared with `coverage-check.mjs` — see
 // `fromLcov` below. `pct` comes with it for the same reason.
 import { parseLcov, pct } from './lib/lcov.mjs';
+import { exitAfterOutput } from './lib/proc.mjs';
 // The two scanner gates' own report parsers, for the reason `parseLcov` is
 // shared: two readers of one artifact is the intended shape, two PARSERS of it
 // would eventually disagree about what "a finding" is. Both scripts guard their
@@ -1351,7 +1352,7 @@ if (has('--accept')) {
     console.error(
       'A justified reduction needs a BASELINE-REDUCTION ledger entry and judge sign-off, then re-run.',
     );
-    process.exit(1);
+    await exitAfterOutput(1);
   }
   // (i) A mutation floor is banked ONLY from evidence measured from scratch.
   // Stryker's incremental mode reuses a mutant's previous result whenever its
@@ -1458,7 +1459,7 @@ if (has('--accept')) {
           : '') +
         `. Reason: ${reason}`,
     );
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 const result = {
@@ -1526,4 +1527,4 @@ else {
   }
 }
 
-process.exit(blocking ? 1 : 0);
+await exitAfterOutput(blocking ? 1 : 0);

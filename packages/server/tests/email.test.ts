@@ -796,6 +796,30 @@ describe('Email utility', () => {
       expect(html).toContain('http://localhost:5000/login');
     });
 
+    it('promises nothing about the account and tells both possible readers what to do', async () => {
+      const { sendRegistrationAttemptEmail } = await importWithSmtp();
+
+      await sendRegistrationAttemptEmail('user@example.com');
+
+      const html = (mockSendMail as Mock).mock.calls[0]?.[0]?.html as string;
+      // Nothing stands before the doctype or after the end tag.
+      expect(html).toMatch(/^<!DOCTYPE html>[\s\S]*<\/html>$/);
+      const text = html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+      // The address may belong to an account somebody else created, with a password
+      // only they know, so nothing here may call it safe or tell the reader to ignore it.
+      expect(text).not.toMatch(/account is (secure|safe)/i);
+      expect(text).not.toMatch(/safely ignore/i);
+      // Nor may it claim the reader has an account of their own.
+      expect(text).not.toMatch(/you already have an account/i);
+      expect(text).toContain(
+        'If you have never signed in to this account, even if you just tried to register, somebody else may have used your address and chosen the password. Choose "Forgot password?" on the sign-in page to set one that only you know.',
+      );
+      // The owner of a working account must not be sent into a reset, which costs the vault.
+      expect(text).toContain(
+        'If you use this account, you have nothing to do. Do not reset your password because of this email: a reset gives the account a new vault key, and what you saved before it no longer opens. If you set up encrypted backups before, your backup password may let you recover it afterwards in Settings.',
+      );
+    });
+
     it('should include APP_URL in HTML', async () => {
       const { sendRegistrationAttemptEmail } = await importWithSmtp();
 

@@ -601,8 +601,8 @@ describe('Vault key rotation fence', () => {
   // completion and the master-password change all take it across their own
   // check-to-commit spans — so "lock held" means "somebody is mid-span", not
   // "a rotation is live". The implication the login branch needs still runs the
-  // right way: a live rotation always holds it, so a `false` answer is still
-  // proof that no rotation is running, and a `true` answer merely DEFERS the
+  // right way: a live rotation always holds it, so a sign-in that TAKES it has
+  // proof that no rotation is running, and one that cannot merely DEFERS the
   // cleanup of a stuck flag to the next login. What the cases below pin is that
   // branch, so they take the lock by hand and say nothing about who holds it.
 

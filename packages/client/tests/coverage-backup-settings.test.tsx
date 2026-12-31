@@ -143,6 +143,7 @@ import { cryptoService } from '../src/services/crypto/cryptoService';
 import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
 import { OTHER_VAULT_KEY, held, switchAccount, type Held } from './support/restoringSession';
+import { settleBusyPage } from './support/settlePage';
 import { accessTokenFor } from './support/accessTokens.js';
 import { loadBeforeTests } from './support/loadBeforeTests';
 
@@ -347,7 +348,7 @@ const CANCEL_UNVERIFIED = 'Cancel Restore';
  * regression that stopped raising the prompt at all still fails there.
  */
 async function performRestore(
-  fileData: Record<string, unknown>,
+  fileData: unknown,
   opts: { sizeOverride?: number; unverified?: 'confirm' | 'cancel' | 'leave' } = {},
 ) {
   const { container } = await renderBackup();
@@ -1128,6 +1129,8 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     await waitFor(() => {
       expect(mockApiGet).toHaveBeenCalledWith('/backup/download', { responseType: 'text' });
     });
+    // To its end, or its toast lands in the next test.
+    await settleBusyPage();
 
     anchorClick.mockRestore();
     URL.createObjectURL = origCreate;
@@ -1290,7 +1293,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     const downloads = (): number =>
       mockApiGet.mock.calls.filter(([url]) => url === '/backup/download').length;
 
-    async function download(): Promise<void> {
+    async function startDownload(): Promise<void> {
       await openDownloadPrompt();
       fireEvent.change(screen.getByPlaceholderText('Backup password'), {
         target: { value: 'BackupPass!' },
@@ -1298,6 +1301,12 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: /^Download$/ }));
       });
+    }
+
+    /** Downloads, and waits for the end of it, which the toast is not. */
+    async function download(): Promise<void> {
+      await startDownload();
+      await settleBusyPage();
     }
 
     /** Refused: no file, no signature, no success, and exactly this said. */
@@ -1440,12 +1449,13 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
         release();
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      await settleBusyPage();
     }
 
     it('asks for no backup once another account signed in while the password was checked', async () => {
       const unwrap = held<ArrayBuffer>();
       vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => unwrap.resolve(ACCOUNT_BWK));
 
@@ -1458,7 +1468,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a wrong password to the account that signed in meanwhile', async () => {
       const unwrap = held<ArrayBuffer>();
       vi.mocked(cryptoService.decryptBWK).mockReturnValueOnce(unwrap.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => unwrap.reject(new Error('GCM tag mismatch')));
 
@@ -1471,7 +1481,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       mockGetProfileApi
         .mockResolvedValueOnce(profileWith(CONFIGURED_BACKUP))
         .mockReturnValueOnce(read.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() => read.resolve(profileWith({ isConfigured: false })));
 
@@ -1482,7 +1492,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a failure to the account that signed in meanwhile', async () => {
       const answer = held<unknown>();
       serve(() => answer.promise);
-      await download();
+      await startDownload();
       expect(downloads()).toBe(1);
       await switchAccount();
       await settleTurn(() => answer.reject(new Error('network')));
@@ -1494,7 +1504,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('says nothing about a file it refused to the account that signed in meanwhile', async () => {
       const answer = held<unknown>();
       serve(() => answer.promise);
-      await download();
+      await startDownload();
       await switchAccount();
       await settleTurn(() =>
         answer.resolve({
@@ -1510,8 +1520,8 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
     it('saves nothing, and says nothing, when the vault locked while the file was being signed', async () => {
       const signature = held<string>();
       vi.mocked(cryptoService.computeBackupHmac).mockReturnValueOnce(signature.promise);
-      await download();
-      expect(cryptoService.computeBackupHmac).toHaveBeenCalledTimes(1);
+      await startDownload();
+      await waitFor(() => expect(cryptoService.computeBackupHmac).toHaveBeenCalledTimes(1));
       await act(async () => {
         await useAuthStore.getState().lock();
       });
@@ -1555,6 +1565,140 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
       });
     });
     expect(mockApiPost).not.toHaveBeenCalledWith('/backup/restore', expect.anything());
+  });
+
+  /** Everything that left the page in a request body, as text. */
+  const everythingSent = (): string =>
+    JSON.stringify([...mockApiPost.mock.calls, ...mockApiPut.mock.calls]);
+
+  it.each([
+    ['another program’s export', { vaults: { bank: { password: 'SENTINEL-PLAINTEXT' } } }],
+    ['a version alone', { version: 1, note: 'SENTINEL-PLAINTEXT' }],
+    ['lists that are not lists', { items: 'SENTINEL-PLAINTEXT', folders: {} }],
+    ['one list, and something else where the other belongs', { items: [], folders: 'x' }],
+    ['a list at the top', [{ password: 'SENTINEL-PLAINTEXT' }]],
+    ['text', 'SENTINEL-PLAINTEXT'],
+    ['nothing', null],
+    // A backup's own key block does not make it one.
+    ['a key block without rows', { backupEncryption: FILE_ENCRYPTION_META }],
+  ])('refuses %s: nothing is sent, derived or reported as restored', async (_label, file) => {
+    await performRestore(file, { unverified: 'leave' });
+
+    await waitFor(() => {
+      expect(mockToast.mock.calls).toEqual([
+        [
+          {
+            title: 'This file is not an H-Vault backup',
+            description:
+              'A backup holds a list of items, of folders, or both. Nothing was restored.',
+            type: 'error',
+          },
+        ],
+      ]);
+    });
+    expect(mockApiPost).not.toHaveBeenCalled();
+    expect(everythingSent()).not.toContain('SENTINEL');
+    // Only the read the page itself makes when it opens; no key is derived for the file.
+    expect(mockGetProfileApi).toHaveBeenCalledTimes(1);
+    expect(cryptoService.deriveBEK).not.toHaveBeenCalled();
+    expect(screen.queryByText(CONFIRM_UNVERIFIED)).toBeNull();
+    // The form is still open, for the right file.
+    expect(screen.getByText('Restore')).toBeEnabled();
+  });
+
+  it.each([
+    ['both lists empty', { items: [], folders: [] }],
+    ['no folders', { items: [SAMPLE_ITEM] }],
+    ['no items', { folders: [SAMPLE_FOLDER] }],
+  ])('accepts a backup with %s, and sends the lists it has', async (_label, file) => {
+    await performRestore({ ...serverBackup(), items: undefined, folders: undefined, ...file });
+
+    await waitFor(() => {
+      expect(mockToast).toHaveBeenCalledWith({
+        title: 'Backup restored successfully',
+        type: 'success',
+      });
+    });
+    expect(restoredPayload()).toEqual({ version: 1, ...file });
+  });
+
+  it.each([
+    ['items', { items: [SAMPLE_ITEM] }],
+    ['folders', { folders: [SAMPLE_FOLDER] }],
+  ])('sends nothing for a backup with only %s when no key opens any of them', async (_l, file) => {
+    vi.mocked(cryptoService.decryptData).mockRejectedValue(new Error('wrong key'));
+
+    await performRestore({ ...serverBackup(), items: undefined, folders: undefined, ...file });
+
+    await waitFor(() => {
+      expect(mockToast.mock.calls).toEqual([
+        [
+          {
+            title:
+              'All items and folders failed decryption. The backup may use a different encryption key.',
+            type: 'error',
+          },
+        ],
+      ]);
+    });
+    expect(mockApiPost).not.toHaveBeenCalled();
+  });
+
+  it('sends the fields a restore reads and nothing else the file holds', async () => {
+    const item = {
+      ...SAMPLE_ITEM,
+      itemType: 'login',
+      tags: ['work'],
+      favorite: true,
+      folderId: SAMPLE_FOLDER._id,
+      passwordHistory: [
+        { encryptedPassword: 'hp', iv: 'hi', tag: 'ht', changedAt: '2026-01-02T00:00:00.000Z' },
+      ],
+    };
+    const folder = {
+      ...SAMPLE_FOLDER,
+      parentId: 'cccccccccccccccccccccccc',
+      icon: 'star',
+      color: '#112233',
+      sortOrder: 4,
+    };
+    await performRestore(
+      serverBackup({
+        exportDate: '2026-12-01T00:00:00.000Z',
+        // The page shows this count; the server has no use for it.
+        documentSummary: { count: 2, totalBytes: 10 },
+        plaintextNotes: 'SENTINEL-TOP',
+        items: [
+          {
+            ...item,
+            password: 'SENTINEL-ROW',
+            passwordHistory: [
+              { ...item.passwordHistory[0], password: 'SENTINEL-HISTORY' },
+              'SENTINEL-ENTRY',
+            ],
+          },
+        ],
+        folders: [{ ...folder, note: 'SENTINEL-FOLDER' }],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mockApiPost).toHaveBeenCalledWith('/backup/restore', expect.anything());
+    });
+    expect(everythingSent()).not.toContain('SENTINEL');
+    // The ids and the parents are among them: without the ids every row would be
+    // restored as a second copy, without the parents the tree would be flat.
+    expect(restoredPayload()).toEqual({
+      version: 1,
+      exportDate: '2026-12-01T00:00:00.000Z',
+      items: [item],
+      folders: [folder],
+    });
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: expect.stringContaining('holding 2 document(s)') as string,
+      }),
+    );
   });
 
   it('names the generation every restored row was re-encrypted to', async () => {
@@ -2247,6 +2391,7 @@ describe('BackupSettingsPage — emails, download, restore branches', () => {
         release();
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
+      await settleBusyPage();
     }
 
     it('sends nothing when another account signed in while the rows were being re-encrypted', async () => {

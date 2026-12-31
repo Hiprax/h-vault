@@ -1,4 +1,5 @@
-import { rowsToRecords } from './csv';
+import { parseCsv } from './csv';
+import { ImportParseError } from './errors';
 import { parseFirefox } from './parsers/firefox';
 import { parseChrome } from './parsers/chrome';
 import { parseLastpass } from './parsers/lastpass';
@@ -22,13 +23,7 @@ export { IMPORT_BATCH_MAX_BYTES, chunkBySize, chunkImportOperations } from './ba
 export { assertInsertedWhereSealed, buildImportOperations } from './operations';
 export { resolveImport } from './resolve';
 
-/** Thrown when a source file cannot be parsed into vault items. */
-export class ImportParseError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ImportParseError';
-  }
-}
+export { ImportParseError } from './errors';
 
 export interface ImportFormatMeta {
   value: ImportSourceFormat;
@@ -106,9 +101,13 @@ export function parseImportData(
  * Guess the source format of a CSV file from its header row, so the UI can
  * pre-select a sensible format. Returns `'csv'` (generic) when no signature
  * matches.
+ *
+ * It runs on every uploaded file, whatever its size, so it reads the first record and
+ * builds nothing, and it never throws: a file over the import limits is refused where
+ * it is parsed, with a message.
  */
 export function detectCsvFormat(text: string): ImportSourceFormat {
-  const { headers } = rowsToRecords(text);
+  const [headers = []] = parseCsv(text, 1);
   const set = new Set(headers.map((h) => h.trim().toLowerCase()));
   const has = (...names: string[]): boolean => names.every((n) => set.has(n));
   const any = (...names: string[]): boolean => names.some((n) => set.has(n));

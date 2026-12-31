@@ -65,7 +65,7 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { runNpm, runExe, repoRoot, hasExe } from './lib/proc.mjs';
+import { runNpm, runExe, repoRoot, hasExe, exitAfterOutput } from './lib/proc.mjs';
 import {
   color,
   symbol,
@@ -106,7 +106,7 @@ const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')
  * Enforces the Node floor the project actually supports.
  *
  * This is what remains of the old Node 22 + 24 CI matrix. The matrix itself is
- * not reproduced: the repo pins Node 24 (.nvmrc, `node:24-alpine3.23` in every
+ * not reproduced: the repo pins Node 24 (.nvmrc, `node:24-alpine3.25` in every
  * production image), and `engines.node` was tightened to `>=24` to match — so the
  * old 22 leg tested a runtime nothing here ships on, and standing a second
  * toolchain up on every push would cost more than it defends. Enforcing `engines`
@@ -592,9 +592,11 @@ const GATES = [
     // server, and `docker` builds the images without ever starting one — so a
     // defect in the emitted tree (a missing file, an import that only resolved
     // through the TypeScript path map, a production-only branch of the config
-    // schema) had no gate in front of it until this one. It costs ~5 s because
-    // it is deliberately one journey, not a suite: the exhaustive assertions
-    // live in `test-integration` and `e2e`.
+    // schema) had no gate in front of it until this one. It is deliberately one
+    // journey, not a suite (the exhaustive assertions live in
+    // `test-integration` and `e2e`), and then the hostile request bodies of
+    // `lib/hostile-bodies.mjs`, which only a process with production's heap can
+    // be judged by. The bodies are most of its ~30 s.
     title: 'Boot the built artifact in production mode and complete one vault journey',
     ci: 'new — no hosted job ever started the thing this repository emits',
     dependsOn: ['build'],
@@ -1069,7 +1071,7 @@ if (flag('list') && asJson) {
       2,
     )}\n`,
   );
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,7 +1105,7 @@ if (flag('list')) {
       `  ${' '.repeat(17)}     ${color.gray(`${gate.task} → ${reportsOf(gate).join(', ')}`)}\n`,
     );
   }
-  process.exit(0);
+  await exitAfterOutput(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,14 +1305,15 @@ if (asJson) {
 
 if (exitCode === EXIT_FAILED) {
   console.error(color.red(`${symbol.fail} Pipeline failed — push aborted.\n`));
-  process.exit(EXIT_FAILED);
+  await exitAfterOutput(EXIT_FAILED);
 }
 if (exitCode === EXIT_CANNOT_RUN) {
   console.error(color.red(`${symbol.fail} Pipeline could not run every gate — verdict unknown.\n`));
-  process.exit(EXIT_CANNOT_RUN);
+  await exitAfterOutput(EXIT_CANNOT_RUN);
 }
 
 console.log(color.green(`${symbol.pass} Pipeline passed.\n`));
+await exitAfterOutput(0);
 
 /** In-process gates hand back their output; give it the same transcript file a child would get. */
 function writeTranscript(gate, output) {

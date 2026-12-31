@@ -37,7 +37,7 @@ const ON_DEMAND_EVICTION_EVERY = 500;
 /**
  * How long one maintenance run may spend evicting before it leaves the rest for
  * the next hour. The maintenance lock lasts 15 minutes and is never renewed, and
- * the audit trim ahead of this step may take 10 of them, so this keeps the whole
+ * the audit trim ahead of this step may take 9 of them, so this keeps the whole
  * run inside the lock. A run always removes at least one batch.
  */
 const CAP_STEP_BUDGET_MS = 3 * 60 * 1000;

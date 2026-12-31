@@ -4,11 +4,11 @@
  *
  * The link carries its token in the URL FRAGMENT (`#token=…`), which a browser
  * never sends to a server, so the token reaches no access log and no `Referer`.
- * Pinned for each page: the fragment token is read and used exactly as a query
- * token was; the token is then removed from the address bar (and so from the
- * history entry and any bookmark); a link from the previous release, with the token
- * in the query, still works for this transition release and is stripped too; a
- * link with neither shows the page's existing error state and sends nothing.
+ * Pinned for each page: the fragment token is read and used; the token is then
+ * removed from the address bar (and so from the history entry and any bookmark); a
+ * token in the query, the form older releases mailed, is removed as well but never
+ * used; a link without a fragment token shows the page's own error state and sends
+ * nothing.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -132,16 +132,17 @@ describe.each([
     expect(location()).toBe(path);
   });
 
-  it('still accepts a query token from a link mailed before this release, and strips it', async () => {
+  it('does not use a query token: it says so, sends nothing and strips it', async () => {
     renderAt(path, `${path}?token=${TOKEN}&from=mail`, page());
 
-    expect(await screen.findByRole('heading', { level: 1, name: success })).toBeInTheDocument();
-    expect(api()).toHaveBeenCalledWith({ token: TOKEN });
+    expect(await screen.findByText(missing)).toBeInTheDocument();
     // The token leaves the URL; an unrelated parameter stays.
-    expect(location()).toBe(`${path}?from=mail`);
+    await waitFor(() => expect(location()).toBe(`${path}?from=mail`));
+    expect(api()).not.toHaveBeenCalled();
+    expect(screen.queryByRole('heading', { level: 1, name: success })).not.toBeInTheDocument();
   });
 
-  it('prefers the fragment when a link somehow carries both, and removes both', async () => {
+  it('uses the fragment when a link somehow carries both, and removes both', async () => {
     renderAt(path, `${path}?token=stale.query.token#token=${TOKEN}`, page());
 
     await screen.findByRole('heading', { level: 1, name: success });
@@ -257,17 +258,15 @@ describe('ResetPasswordPage', () => {
     );
   });
 
-  it('still completes from a query token during the transition, and strips it', async () => {
-    renderAt('/reset-password', `/reset-password?token=${TOKEN}`, <ResetPasswordPage />);
+  it('does not use a query token: it shows the invalid-link state and strips it', async () => {
+    renderAt('/reset-password', `/reset-password?token=${TOKEN}&from=mail`, <ResetPasswordPage />);
 
-    expect(await screen.findByLabelText('New Master Password')).toBeInTheDocument();
-    await waitFor(() => expect(location()).toBe('/reset-password'));
-
-    await submitNewPassword();
-
-    await waitFor(() =>
-      expect(mockReset).toHaveBeenCalledWith(expect.objectContaining({ token: TOKEN })),
-    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Invalid Link' }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(location()).toBe('/reset-password?from=mail'));
+    expect(screen.queryByLabelText('New Master Password')).not.toBeInTheDocument();
+    expect(mockReset).not.toHaveBeenCalled();
   });
 
   it('shows the invalid-link state for a link with no token, and offers a new one', async () => {

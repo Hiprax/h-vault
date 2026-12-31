@@ -62,14 +62,18 @@ vi.mock('../../src/components/ui/Toast', () => ({
 }));
 
 import { UnreadableEntriesCard } from '../../src/components/settings/UnreadableEntriesCard';
+import { SessionOwnershipError } from '../../src/lib/sessionOwnership';
+import { VAULT_KEY_CHECK_UNAVAILABLE_MESSAGE } from '../../src/lib/lazyVaultKeyFloor';
+import { VaultKeyCheckError, VaultKeyRollbackError } from '../../src/services/auth/unlockFailures';
 import { useAuthStore } from '../../src/stores/authStore';
 import { useUIStore } from '../../src/stores/uiStore';
 import type { UnreadableScan } from '../../src/services/vault/unreadableEntries';
 
 const HELD_KEY = { held: true } as unknown as CryptoKey;
 const MEK = { mek: true } as unknown as CryptoKey;
-const WRAPPER = { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag' };
+const WRAPPER = { encrypted: 'wrapped', iv: 'wrap-iv', tag: 'wrap-tag', binding: undefined };
 const CREATED = '2026-01-02T00:00:00.000Z';
+const OLDER_KEY = 'This server sent an older vault key, so it was not used.';
 const DATE = new Date(CREATED).toLocaleDateString();
 
 const ITEM_A = {
@@ -403,6 +407,31 @@ describe('UnreadableEntriesCard: the check', () => {
     expect(screen.queryByText('Every entry opens with your current key.')).toBeNull();
   });
 
+  it('says why it judged nothing when the server presents an older vault key', async () => {
+    mockScan.mockRejectedValue(new VaultKeyRollbackError(OLDER_KEY));
+    renderCard();
+    await check();
+
+    expect(screen.getByRole('alert')).toHaveTextContent(OLDER_KEY);
+    expect(screen.queryByRole('button', { name: /^Delete|^Recover/ })).toBeNull();
+    // Not a key replaced elsewhere, which would lock the vault.
+    expect(mockCheckHeld).not.toHaveBeenCalled();
+  });
+
+  it('says nothing about a check that failed because its session ended', async () => {
+    mockScan.mockImplementation(() => {
+      useAuthStore.setState({ vaultKey: null });
+      return Promise.reject(new SessionOwnershipError('stale'));
+    });
+    renderCard();
+    await check();
+
+    expect(screen.getByRole('button', { name: 'Check entries' })).toBeEnabled();
+    expect(mockScan).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/could not finish/i)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('drops a result the moment the store holds another key', async () => {
     renderCard();
     await check();
@@ -515,6 +544,45 @@ describe('UnreadableEntriesCard: deleting', () => {
     expect(mockFetchItems).not.toHaveBeenCalled();
   });
 
+  it('deletes nothing under an older vault key, and does not call the password wrong', async () => {
+    mockProve.mockRejectedValue(new VaultKeyRollbackError('Said of the wrapper it was judged by.'));
+    renderCard();
+    await check();
+    // What the account presents by now; another tab may have rotated since the check.
+    mockScan.mockRejectedValue(new VaultKeyRollbackError(OLDER_KEY));
+    const dialog = await openDelete();
+    fireEvent.change(within(dialog).getByLabelText('Your master password'), {
+      target: { value: 'MasterPassword1!' },
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete permanently' }));
+    });
+
+    expect(await screen.findByText(OLDER_KEY)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText(/incorrect|Said of the wrapper/)).toBeNull();
+    expect(mockScan).toHaveBeenCalledTimes(2);
+    expect(mockPurge).not.toHaveBeenCalled();
+  });
+
+  it('says to reload, and deletes nothing, when the check for an older key did not load', async () => {
+    mockProve.mockRejectedValue(new VaultKeyCheckError(VAULT_KEY_CHECK_UNAVAILABLE_MESSAGE));
+    renderCard();
+    await check();
+    const dialog = await openDelete();
+    fireEvent.change(within(dialog).getByLabelText('Your master password'), {
+      target: { value: 'MasterPassword1!' },
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete permanently' }));
+    });
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      VAULT_KEY_CHECK_UNAVAILABLE_MESSAGE,
+    );
+    expect(mockPurge).not.toHaveBeenCalled();
+  });
+
   it('deletes exactly the rows judged, with their IVs, then reads everything again', async () => {
     renderCard();
     await check();
@@ -611,6 +679,23 @@ describe('UnreadableEntriesCard: deleting', () => {
       within(dialog).getByRole('checkbox', { name: /I tried Recover with backup password/ }),
     );
     expect(confirm).toBeEnabled();
+  });
+
+  it('shows a 400 as the server wrote it', async () => {
+    mockPurge.mockRejectedValue(refusal(400, 'The entries changed. Check them again.'));
+    renderCard();
+    await check();
+    const dialog = await openDelete();
+    fireEvent.change(within(dialog).getByLabelText('Your master password'), {
+      target: { value: 'pw' },
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete permanently' }));
+    });
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'The entries changed. Check them again.',
+    );
   });
 
   it('shows a refusal verbatim, raises the stale-key notice, and checks again', async () => {

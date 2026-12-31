@@ -269,36 +269,28 @@ export const BACKUP_RECIPIENTS_MOVED_MESSAGE =
  */
 const backupRecipientEmailSchema = z.email().max(254).toLowerCase();
 
-export const backupSettingsSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    scheduleHour: z.number().int().min(0).max(23).optional(),
-    // REFUSED, never silently stripped. The recipient list moved to
-    // `PUT /backup/recipients`, behind the master-password proof, because where a
-    // mailed backup goes is where the whole vault leaves the server. Dropping the
-    // key from this schema would not refuse it: strip mode would discard it, an
-    // older tab's combined save (`{enabled, scheduleHour, backupEmails}`) would
-    // answer 200, and the user would believe recipients were saved that never
-    // were. So the key stays declared and any value at all is a 400 whose message
-    // names the route to use instead. No inner bound: Zod skips a later refinement
-    // once a check has failed (length checks are the exception, they still run),
-    // so an over-long list or entry would be refused with a message that did not
-    // say where recipients went (the body limit bounds size).
-    backupEmails: z
-      .array(z.string({ error: BACKUP_RECIPIENTS_MOVED_MESSAGE }), {
-        error: BACKUP_RECIPIENTS_MOVED_MESSAGE,
-      })
-      .optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.backupEmails !== undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['backupEmails'],
-        message: BACKUP_RECIPIENTS_MOVED_MESSAGE,
-      });
-    }
-  });
+export const backupSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  scheduleHour: z.number().int().min(0).max(23).optional(),
+  // REFUSED, never silently stripped. The recipient list moved to
+  // `PUT /backup/recipients`, behind the master-password proof, because where a
+  // mailed backup goes is where the whole vault leaves the server. Dropping the
+  // key from this schema would not refuse it: strip mode would discard it, an
+  // older tab's combined save (`{enabled, scheduleHour, backupEmails}`) would
+  // answer 200, and the user would believe recipients were saved that never
+  // were. So the key stays declared and any value at all is a 400 whose message
+  // names the route to use instead.
+  //
+  // Refused for being PRESENT, whatever it holds, and never read: declared as an
+  // array it would be walked entry by entry, one issue for each bad one, only to be
+  // refused all the same.
+  backupEmails: z
+    .transform((_value, ctx) => {
+      ctx.addIssue({ code: 'custom', message: BACKUP_RECIPIENTS_MOVED_MESSAGE });
+      return z.NEVER;
+    })
+    .optional(),
+});
 
 /**
  * `PUT /backup/recipients`: the whole recipient list, and the master-password
@@ -390,13 +382,18 @@ export const restoreBackupSchema = z.object({
 /**
  * An array of at most `max` objects, its LENGTH checked before any element is.
  *
- * `z.array(row).max(max)` would not bound anything: Zod 4 parses every element
- * first and runs the length check only afterwards, keeping an issue for every
- * element that failed, so a 25 MiB array of `null` would be answered only after
- * collecting an issue object for each of its millions of entries. Here the
- * elements are first taken as `unknown` (references only), the length is checked,
- * and only an array within it is piped on to have each element checked as an
- * object: a pipe whose first stage failed never runs its second.
+ * The elements are first taken as `unknown` (references only), the length is
+ * checked, and only an array within it is piped on to have each element checked as
+ * an object: a pipe whose first stage failed never runs its second. The Zod this
+ * project uses (4.6.7) gives a plain `z.array(row).max(max)` the same order, an
+ * oversized array failing before any element is parsed; here the order is spelled
+ * out, so it does not rest on that. Read entry by entry, a 25 MiB array of `null`
+ * would leave an issue object for each of its millions of entries.
+ *
+ * For rows checked as bare objects ONLY. The second stage keeps nothing a row schema
+ * would do, so an array whose rows have fields to check (an import's, a rotation's)
+ * carries `.max()` on itself instead. What a restored row holds is judged row by row,
+ * by the server's `utils/restoreRow.ts`.
  */
 const boundedRows = (max: number) =>
   z
@@ -518,16 +515,30 @@ export const importUpdateItemSchema = z.object({
   passwordHistory: z.array(importPasswordHistoryEntrySchema).max(PASSWORD_HISTORY_MAX).optional(),
 });
 
+/** What an import of too many entries, or of none, is refused with. */
+const IMPORT_COUNT_MESSAGE = `operations must contain between 1 and ${String(MAX_IMPORT_ITEMS)} items`;
+
 /**
  * The structured import payload: explicit `inserts` and `updates`. Both default
  * to `[]` so a caller may send only one kind. The combined length bound (1..
  * `MAX_IMPORT_ITEMS`) is enforced on `importSchema` itself, so it can produce a
  * clear message when `operations` carries no work at all.
+ *
+ * Each list ALSO carries that maximum itself. The combined bound is a refinement,
+ * which runs only after every entry has been parsed, so on its own it limits
+ * what is accepted and not the work. An array's own `.max()` is judged before its first entry
+ * is read.
  */
 export const importOperationsSchema = z
   .object({
-    inserts: z.array(importInsertItemSchema).default([]),
-    updates: z.array(importUpdateItemSchema).default([]),
+    inserts: z
+      .array(importInsertItemSchema)
+      .max(MAX_IMPORT_ITEMS, IMPORT_COUNT_MESSAGE)
+      .default([]),
+    updates: z
+      .array(importUpdateItemSchema)
+      .max(MAX_IMPORT_ITEMS, IMPORT_COUNT_MESSAGE)
+      .default([]),
   })
   // Two inserts naming one nonce would derive one id: the second insert collides
   // with the first, and on a server without transactions the first is already
@@ -577,9 +588,10 @@ export const importSchema = z
     // `optionalVaultKeyVersionSchema`.
     vaultKeyVersion: optionalVaultKeyVersionSchema,
   })
-  // The combined item count must be in range. There is no byte cap on the
-  // structured shape: the real server-side byte bound is the global 2 MB body
-  // parser (`/tools/import` is not in `CUSTOM_BODY_LIMIT_PATHS`) plus this count
+  // The combined item count must be in range: neither list is over its own cap here,
+  // but the two together may be, or both may be empty. There is no byte cap on the
+  // structured shape: the real server-side byte bound is the 2 MB body parser
+  // the route mounts (server `middleware/accountBodyAdmission.ts`) plus this count
   // cap — the client's size-based batching is a convention on top (PLAN.md §1.7).
   .refine(
     (val) => {
@@ -587,7 +599,7 @@ export const importSchema = z
       return total >= 1 && total <= MAX_IMPORT_ITEMS;
     },
     {
-      message: `operations must contain between 1 and ${String(MAX_IMPORT_ITEMS)} items`,
+      message: IMPORT_COUNT_MESSAGE,
       path: ['operations'],
     },
   );

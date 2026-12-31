@@ -40,6 +40,7 @@ import {
   DOCUMENT_CIPHERTEXT_SIZE_MISMATCH_MESSAGE,
   DOCUMENT_DECLARED_FRAMING_MESSAGE,
   DOCUMENT_FRAMING_MISMATCH_MESSAGE,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   DOCUMENT_META_TOO_LARGE_MESSAGE,
   completeDocumentUploadSchema,
   documentChunkCountFor,
@@ -1549,6 +1550,18 @@ describe('documentUsageResponseSchema', () => {
     expect(documentUsageResponseSchema.safeParse({ ...base, usedBytes: -1 }).success).toBe(false);
     expect(documentUsageResponseSchema.safeParse({ ...base, documentCount: 1.5 }).success).toBe(
       false,
+    );
+  });
+});
+
+describe('the refusal of an upload that has sent all it may', () => {
+  it('keeps its exact wording, which open tabs and the server recognise each other by', () => {
+    // The browser tells this 409 from every other one by the sentence. A tab loaded
+    // before an update compares it with the old words, so a rewording would leave that
+    // tab offering a Retry the server can only refuse again; an empty one would match
+    // any answer that carries no message.
+    expect(DOCUMENT_TRANSFER_BUDGET_MESSAGE).toBe(
+      'This upload has sent more data than its file size allows. Start the upload again.',
     );
   });
 });

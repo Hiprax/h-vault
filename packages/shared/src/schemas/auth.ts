@@ -1,12 +1,11 @@
 import { z } from '../zod.js';
+import { ENCRYPTION_VERSION, MAX_INVITATION_TOKEN_LENGTH } from '../constants/index.js';
 import {
-  ENCRYPTION_VERSION,
-  MAX_INVITATION_TOKEN_LENGTH,
-  MAX_VAULT_KEY_IV_LENGTH,
-  MAX_VAULT_KEY_TAG_LENGTH,
-  MAX_WRAPPED_VAULT_KEY_LENGTH,
-} from '../constants/index.js';
-import { optionalVaultKeyVersionSchema } from './common.js';
+  optionalVaultKeyVersionSchema,
+  requireOneWrapperIv,
+  sentVaultKeyBindingSchema,
+  vaultKeyFormatSchema,
+} from './common.js';
 
 export const emailSchema = z
   .email()
@@ -43,21 +42,40 @@ export const invitationTokenSchema = z
   .max(MAX_INVITATION_TOKEN_LENGTH)
   .regex(/^[A-Za-z0-9_-]+$/, 'Invalid invitation');
 
-export const registerSchema = z.object({
-  email: emailSchema,
-  authHash: z.string().min(1).max(100),
-  encryptedVaultKey: z.string().min(1).max(200),
-  vaultKeyIv: z.string().min(1).max(24),
-  vaultKeyTag: z.string().min(1).max(32),
-  kdfIterations: z.number().int().min(500_000).max(10_000_000),
-  kdfAlgorithm: z.literal('PBKDF2-SHA256'),
-  encryptionVersion: z.number().int().min(1).max(ENCRYPTION_VERSION).default(ENCRYPTION_VERSION),
-  // The invitation a registration presents on a server whose REGISTRATION_MODE is
-  // `invite`. Optional because the other two modes ignore it, and base64url because
-  // that is the only alphabet a minted token uses: anything else cannot be one, so
-  // it is refused here rather than hashed and looked up.
-  invitationToken: invitationTokenSchema.optional(),
-});
+/**
+ * A wrapper a request carries is either unbound (its plain IV field) or bound (the IV
+ * inside its binding), never both and never neither: see `sentVaultKeyBindingSchema`.
+ */
+const newWrapperHasOneIv = (
+  data: {
+    newVaultKeyIv?: string | undefined;
+    newVaultKeyBinding?: z.infer<typeof sentVaultKeyBindingSchema> | undefined;
+  },
+  ctx: z.RefinementCtx,
+): void => {
+  requireOneWrapperIv(ctx, 'newVaultKeyIv', data.newVaultKeyIv, data.newVaultKeyBinding);
+};
+
+export const registerSchema = z
+  .object({
+    email: emailSchema,
+    authHash: z.string().min(1).max(100),
+    encryptedVaultKey: z.string().min(1).max(200),
+    vaultKeyIv: z.string().min(1).max(24).optional(),
+    vaultKeyTag: z.string().min(1).max(32),
+    vaultKeyBinding: sentVaultKeyBindingSchema.optional(),
+    kdfIterations: z.number().int().min(500_000).max(10_000_000),
+    kdfAlgorithm: z.literal('PBKDF2-SHA256'),
+    encryptionVersion: z.number().int().min(1).max(ENCRYPTION_VERSION).default(ENCRYPTION_VERSION),
+    // The invitation a registration presents on a server whose REGISTRATION_MODE is
+    // `invite`. Optional because the other two modes ignore it, and base64url because
+    // that is the only alphabet a minted token uses: anything else cannot be one, so
+    // it is refused here rather than hashed and looked up.
+    invitationToken: invitationTokenSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    requireOneWrapperIv(ctx, 'vaultKeyIv', data.vaultKeyIv, data.vaultKeyBinding);
+  });
 
 export const loginSchema = z.object({
   email: emailSchema,
@@ -69,6 +87,7 @@ export const loginSchema = z.object({
   // (login2faSchema deliberately has no rememberMe). Defaults to false, so an
   // absent field reproduces today's standard-session behaviour exactly.
   rememberMe: z.boolean().default(false),
+  vaultKeyFormat: vaultKeyFormatSchema,
   deviceInfo: z
     .object({
       userAgent: z.string().max(512).default(''),
@@ -86,6 +105,7 @@ export const login2faSchema = z.object({
     .refine((val) => /^[a-zA-Z0-9]+$/.test(val), {
       message: 'Code must contain only alphanumeric characters',
     }),
+  vaultKeyFormat: vaultKeyFormatSchema,
   deviceInfo: z
     .object({
       userAgent: z.string().max(512).default(''),
@@ -98,60 +118,79 @@ export const forgotPasswordSchema = z.object({
   email: emailSchema,
 });
 
-export const resetPasswordSchema = z.object({
-  token: z.string().min(1).max(2000),
-  email: emailSchema,
-  newAuthHash: z.string().min(1).max(100),
-  newEncryptedVaultKey: z.string().min(1).max(200),
-  newVaultKeyIv: z.string().min(1).max(24),
-  newVaultKeyTag: z.string().min(1).max(32),
-});
+export const resetPasswordSchema = z
+  .object({
+    token: z.string().min(1).max(2000),
+    email: emailSchema,
+    newAuthHash: z.string().min(1).max(100),
+    newEncryptedVaultKey: z.string().min(1).max(200),
+    newVaultKeyIv: z.string().min(1).max(24).optional(),
+    newVaultKeyTag: z.string().min(1).max(32),
+    newVaultKeyBinding: sentVaultKeyBindingSchema.optional(),
+  })
+  .superRefine(newWrapperHasOneIv);
 
 export const verifyEmailSchema = z.object({
   token: z.string().min(1).max(2000),
 });
 
-export const changePasswordSchema = z.object({
-  currentAuthHash: z.string().min(1).max(100),
-  newAuthHash: z.string().min(1).max(100),
-  newEncryptedVaultKey: z.string().min(1).max(200),
-  newVaultKeyIv: z.string().min(1).max(24),
-  newVaultKeyTag: z.string().min(1).max(32),
-  // The generation this new wrapper supersedes — the one the session believes
-  // the account is on. A change of master password rewraps the vault key ITSELF,
-  // so a wrapper built from a key a rotation has already replaced overwrites the
-  // only copy of the live one and costs the whole vault. `resetPasswordSchema`
-  // deliberately carries no version: a reset MINTS a fresh vault key and accepts
-  // that everything under the old one is gone, so there is no generation to
-  // supersede. See `optionalVaultKeyVersionSchema`.
-  vaultKeyVersion: optionalVaultKeyVersionSchema,
-  /**
-   * The INTERRUPTED rotation's vault key, re-wrapped under the new MEK.
-   *
-   * A crashed sequential rotation leaves a second key on the account:
-   * `User.pendingEncryptedVaultKey`, the key it was moving to, wrapped under the
-   * master-encryption key in force at the time. Every row the rotation had
-   * already re-sealed is readable only with THAT key, and nothing else anywhere
-   * stores it — which is why login crash-recovery keeps it and `GET /user/profile`
-   * reports it as `interruptedRotation`.
-   *
-   * A master-password change re-wraps the LIVE vault key under the new MEK. If it
-   * leaves the pending wrapper alone, that wrapper is still sealed under a MEK
-   * nobody can derive any more: "Finish Rotation" can never open it again and the
-   * rows behind it are lost for good, silently, at the moment the password
-   * changes. So the two wrappers move together or not at all.
-   *
-   * Optional on the wire because almost no account has one. The server refuses
-   * the change when the account HAS a pending wrapper and the request does not
-   * carry its replacement, and ignores a replacement offered for an account that
-   * has none — it must never write a wrapper for a rotation that is not
-   * outstanding, because that is what `bulkReEncrypt`'s outstanding-rotation
-   * guard reads, and inventing one would block every future rotation.
-   */
-  newPendingEncryptedVaultKey: z.string().min(1).max(200).optional(),
-  newPendingVaultKeyIv: z.string().min(1).max(24).optional(),
-  newPendingVaultKeyTag: z.string().min(1).max(32).optional(),
-});
+export const changePasswordSchema = z
+  .object({
+    currentAuthHash: z.string().min(1).max(100),
+    newAuthHash: z.string().min(1).max(100),
+    newEncryptedVaultKey: z.string().min(1).max(200),
+    newVaultKeyIv: z.string().min(1).max(24).optional(),
+    newVaultKeyTag: z.string().min(1).max(32),
+    newVaultKeyBinding: sentVaultKeyBindingSchema.optional(),
+    // The generation this new wrapper supersedes — the one the session believes
+    // the account is on. A change of master password rewraps the vault key ITSELF,
+    // so a wrapper built from a key a rotation has already replaced overwrites the
+    // only copy of the live one and costs the whole vault. `resetPasswordSchema`
+    // deliberately carries no version: a reset MINTS a fresh vault key and accepts
+    // that everything under the old one is gone, so there is no generation to
+    // supersede. See `optionalVaultKeyVersionSchema`.
+    vaultKeyVersion: optionalVaultKeyVersionSchema,
+    /**
+     * The INTERRUPTED rotation's vault key, re-wrapped under the new MEK.
+     *
+     * A crashed sequential rotation leaves a second key on the account:
+     * `User.pendingEncryptedVaultKey`, the key it was moving to, wrapped under the
+     * master-encryption key in force at the time. Every row the rotation had
+     * already re-sealed is readable only with THAT key, and nothing else anywhere
+     * stores it — which is why login crash-recovery keeps it and `GET /user/profile`
+     * reports it as `interruptedRotation`.
+     *
+     * A master-password change re-wraps the LIVE vault key under the new MEK. If it
+     * leaves the pending wrapper alone, that wrapper is still sealed under a MEK
+     * nobody can derive any more: "Finish Rotation" can never open it again and the
+     * rows behind it are lost for good, silently, at the moment the password
+     * changes. So the two wrappers move together or not at all.
+     *
+     * Optional on the wire because almost no account has one. The server refuses
+     * the change when the account HAS a pending wrapper and the request does not
+     * carry its replacement, and ignores a replacement offered for an account that
+     * has none — it must never write a wrapper for a rotation that is not
+     * outstanding, because that is what `bulkReEncrypt`'s outstanding-rotation
+     * guard reads, and inventing one would block every future rotation.
+     */
+    newPendingEncryptedVaultKey: z.string().min(1).max(200).optional(),
+    newPendingVaultKeyIv: z.string().min(1).max(24).optional(),
+    newPendingVaultKeyTag: z.string().min(1).max(32).optional(),
+    newPendingVaultKeyBinding: sentVaultKeyBindingSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    newWrapperHasOneIv(data, ctx);
+    // Only BOTH places is refused here. A pending wrapper that is incomplete, its IV
+    // included, is the handler's to refuse, with the remedy it names.
+    if (data.newPendingVaultKeyBinding !== undefined && data.newPendingVaultKeyIv !== undefined) {
+      requireOneWrapperIv(
+        ctx,
+        'newPendingVaultKeyIv',
+        data.newPendingVaultKeyIv,
+        data.newPendingVaultKeyBinding,
+      );
+    }
+  });
 
 export const unlockAccountSchema = z.object({
   token: z.string().min(1).max(2000),
@@ -159,23 +198,7 @@ export const unlockAccountSchema = z.object({
 
 export const verifyUnlockSchema = z.object({
   authHash: z.string().min(1).max(100),
-});
-
-/**
- * What `POST /auth/verify-unlock` answers with once the password is proved: the
- * account's CURRENT wrapped vault key and the generation it names.
- *
- * The unlock derives the vault key from this rather than from the copy the
- * browser cached at sign-in. A rotation made in another session re-wraps a NEW
- * key under the same master key and signs nothing out, so the cached copy still
- * opens there — onto the superseded key, which opens no row the rotation
- * rewrote. Bounds are the request side's for the same three fields (`registerSchema`).
- */
-export const verifyUnlockResultSchema = z.object({
-  encryptedVaultKey: z.string().min(1).max(MAX_WRAPPED_VAULT_KEY_LENGTH),
-  vaultKeyIv: z.string().min(1).max(MAX_VAULT_KEY_IV_LENGTH),
-  vaultKeyTag: z.string().min(1).max(MAX_VAULT_KEY_TAG_LENGTH),
-  vaultKeyVersion: z.number().int().min(0),
+  vaultKeyFormat: vaultKeyFormatSchema,
 });
 
 export const resendVerificationSchema = z.object({

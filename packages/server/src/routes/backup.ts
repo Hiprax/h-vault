@@ -16,6 +16,7 @@ import {
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot,
 } from '../middleware/heavyResponseAdmission.js';
+import { refuseHeadRequest } from '../middleware/refuseHeadRequest.js';
 import { sanitizeRequestBody } from '../middleware/sanitizeBody.js';
 import {
   backupSetupSchema,
@@ -82,8 +83,10 @@ router.post(
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot(triggerBackup),
 );
+// `HEAD` is refused first: this handler would record a complete backup and send none.
 router.get(
   '/download',
+  refuseHeadRequest,
   heavyOpLimiter,
   holdHeavyResponseSlot,
   holdingHeavyResponseSlot(downloadBackup),
@@ -103,7 +106,7 @@ router.put(
 // Restore accepts a 30 MB body, so the ORDER in front of its parser is the control
 // (see `middleware/largeBodyAdmission.ts`): the limiter and the admission slot run
 // BEFORE the body is read, or they bound nothing. The sanitizer runs straight AFTER
-// the parser: the global parser in `app.ts` skips this path, so the app-level
+// the parser: the default parser in `app.ts` skips this path, so the app-level
 // sanitizer ran before this body existed and filtered only the query.
 router.post(
   '/restore',

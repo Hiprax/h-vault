@@ -160,6 +160,20 @@ export const MAX_WRAPPED_VAULT_KEY_LENGTH = 200;
 export const MAX_VAULT_KEY_IV_LENGTH = 24;
 export const MAX_VAULT_KEY_TAG_LENGTH = 32;
 /**
+ * The vault-key wrapper format a client that opens BOUND wrappers names at sign-in,
+ * second factor and unlock. A bound wrapper is sealed with its epoch and generation
+ * as additional data, so a client that does not know them cannot open it: without
+ * this number such an account is told to reload instead of that its password is wrong.
+ */
+export const VAULT_KEY_FORMAT = 2;
+/**
+ * The epoch of a vault-key binding: 16 random bytes in base64url, or `legacy`, the
+ * fixed epoch every account whose wrapper was never bound belongs to. Neither may
+ * contain the `|` that separates the parts of the additional data.
+ */
+export const VAULT_KEY_EPOCH_PATTERN = /^(?:legacy|[A-Za-z0-9_-]{22})$/;
+export const MAX_VAULT_KEY_EPOCH_LENGTH = 22;
+/**
  * The longest IV a sealed vault field carries on the wire: twelve random bytes in
  * base64, behind the `v2:` marker of a field bound to its row. The bound the
  * existing field schemas spell inline as `.max(24)`; named here for the fields
@@ -424,7 +438,7 @@ export const MAX_ADDRESS_DELIVERY_NOTES_LENGTH = 1_000;
 
 // Per-request byte budget the CLIENT batches an import against. It is a client
 // convention, not a server bound: the structured `operations` body is bounded
-// server-side by the global 2 MB body parser and by MAX_IMPORT_ITEMS.
+// server-side by the route's 2 MB body parser and by MAX_IMPORT_ITEMS.
 export const MAX_IMPORT_DATA_LENGTH = 1_048_576;
 // Client-side raw-import-file ceiling. Import parsing + encryption happen in the
 // browser, and the encrypted payload is split into batches each kept under
@@ -641,21 +655,24 @@ export const MAX_IN_FLIGHT_PART_UPLOADS_PER_USER = 3;
 // /vault/items/bulk-reencrypt. The slot is taken before that body is read and held
 // until the handler has finished with it, so this is the number of whole large
 // operations resident at once. Like MAX_IN_FLIGHT_PART_UPLOADS it is a MEMORY
-// budget before it is a throughput knob, and the two figures it is sized against
-// are recorded in docker-compose.yml beside the app's `mem_limit: 1g`:
+// budget before it is a throughput knob. What it is sized against:
 //
-//   * the V8 HEAP ceiling Node picks under that limit is 560 MB, and parsing a
-//     full 25 MiB restore payload measures 57 MB of heap, on top of the ~30 MB body
-//     string it was parsed from: roughly 90-110 MB of heap per operation;
-//   * the whole-process RSS growth of one 26 MB restore measures 111-143 MB and a
-//     10,000-item rotation 67-126 MB (scripts/ci/lib/resource-budgets.mjs), and
-//     RSS is what counts against the 1 GB cgroup limit.
+//   * under the app's `mem_limit: 1g` Node picks a V8 HEAP ceiling of 560 MB
+//     (docker-compose.yml, beside that limit);
+//   * what ONE body costs does not follow from its length. An ordinary 26 MB restore
+//     grows the process by 111-143 MB and a 10,000-item rotation by 67-126 MB
+//     (scripts/ci/lib/resource-budgets.mjs), but many small values in the same length
+//     cost far more, so the structure guard (server/src/utils/jsonStructure.ts)
+//     bounds their number BEFORE the parse;
+//   * measured when those bounds were chosen: two bodies at them (a 29 MB rotation
+//     and a 26 MB restore) beside 300 small and 20 account-sized requests at theirs,
+//     all at once, were answered by one process with 560 MB of heap, which peaked at
+//     718 MB resident. The `smoke` gate sends a mix of this kind
+//     (scripts/ci/lib/hostile-bodies.mjs).
 //
-// Two is therefore ~220 MB of heap against 560 and ~290 MB of RSS against 1 GB,
-// leaving room for the process's own baseline, the HIBP range cache, the parts
-// above and ordinary traffic. Three would put ~330 MB of heap in these alone.
-// Two is also the floor, not only the ceiling: with the per-user share below at
-// one, a budget of one would let a single account hold all of it.
+// So raise it only with that measurement repeated. Two is also the floor, not only
+// the ceiling: with the per-user share below at one, a budget of one would let a
+// single account hold all of it.
 export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS = 2;
 // ONE IDENTITY's share of the budget above: a second concurrent large-body request
 // from an account that already has one in flight is REFUSED, not queued. Without
@@ -673,6 +690,39 @@ export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS = 2;
 // share must.
 export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER = 1;
 
+// The largest JSON body the server parses, on the two routes above, in bytes. The
+// browser reads it too: a rotation's request holds every entry of the vault, so the
+// page measures it and refuses one the server would, before anything is sent.
+//
+// NOT MAX_RESTORE_DATA_LENGTH (25 MiB) rounded up. A restore posts
+// `{ conflictStrategy, data: JSON.stringify(backupData) }`, so the backup document
+// travels as a JSON STRING value and every `"` inside it is escaped to `\"` on the
+// wire. A quote-dense backup (thousands of small items, each carrying a full password
+// history) is ~6-7% quotes, which inflates a body whose inner `data` is still within
+// the 25 MiB schema cap to well over 26 MB: a 413 from the parser before Zod ever sees
+// it, i.e. a backup the app produced but could not restore. 30 MB keeps ~20% headroom
+// over the inner cap and still sits below nginx's `client_max_body_size 32m`, so a
+// genuinely oversized payload is refused by the app with a structured JSON error rather
+// than by the proxy with an opaque one. A full key rotation re-encrypts every item and
+// folder in one request and is comparable in size to a full backup, so it shares the
+// number. Raising it reopens the memory product above, and the rotation it would admit
+// also has to fit in the database's cache as one transaction (docker-compose.yml,
+// `hvault-db`).
+export const LARGE_JSON_BODY_LIMIT_BYTES = 30 * 1024 * 1024;
+
+// Requests carrying between 64 KB and 2 MB, PER WORKER PROCESS, across all users: an
+// import batch, a large entry created or updated, a purge of unreadable entries. The
+// slot is taken after sign-in, before the body is read, and only by a request whose
+// body is over 64 KB (or declares no length), so an ordinary save never needs one.
+// A MEMORY budget like the ones above, and it was proven WITH them: twelve of the
+// densest bodies those routes parse, beside two of the densest 30 MB ones, fit in one
+// process under the 560 MB heap (`scripts/ci/lib/hostile-bodies.mjs`).
+export const MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS = 12;
+// ONE account's share: a request past it is refused with 409, not queued. Three, so
+// two tabs saving a large note beside a running import are all served. It must stay
+// strictly BELOW the budget, for the same reason the other shares must.
+export const MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER = 3;
+
 // Heavy RESPONSES the server builds concurrently, PER WORKER PROCESS, across all
 // users: a backup download, a backup mailed on demand, a vault export, and the
 // scheduled backup job (which takes the same slots). Each reads a whole vault of
@@ -680,12 +730,24 @@ export const MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER = 1;
 // against the app's `mem_limit: 1g`. Two is the floor for the same reason the
 // large-body budget's is: with the per-user share below at one, a budget of one
 // would let one account hold all of it. A request past the budget WAITS (its body,
-// if any, is at most the 2 MB global cap and already read); a request past the
+// if any, is at most the 64 KB default cap and already read); a request past the
 // share is refused with 409.
 export const MAX_IN_FLIGHT_HEAVY_RESPONSES = 2;
 // One account's share of the budget above. Strictly below it, so one account can
 // never hold every slot.
 export const MAX_IN_FLIGHT_HEAVY_RESPONSES_PER_USER = 1;
+
+// List pages (`GET /vault/items`, `/vault/items/trash`, `/documents`,
+// `/documents/trash`) the server sends concurrently, PER WORKER PROCESS, across all
+// users. A page is sent a few rows at a time, so what one unfinished page holds is
+// those rows, about 3.6 MB of the largest the app writes: forty of them are about 144 MB. A budget of
+// their own, never the heavy responses' one above: two slow readers would hold that
+// one, and with it every other account's vault. A request past this budget waits a
+// few seconds and is then answered 503, as one past the share below is at once.
+export const MAX_IN_FLIGHT_LIST_READS = 40;
+// One account's share of the budget above: twice the four list walks (items, trash,
+// documents, document trash) one tab can have running at once.
+export const MAX_IN_FLIGHT_LIST_READS_PER_USER = 8;
 
 // The slowest sustained uplink this deployment stands behind, in bytes per second
 // (128 KiB/s is about 1 Mbit/s). It is not a throttle and nothing measures against
@@ -1036,12 +1098,13 @@ export const MAX_PREVIEW_TABLE_COLUMNS = 1_000;
 // The total number of cells a previewed delimited file may render.
 //
 // The column cap alone still permits 50,000 x 1,000, so the product needs its
-// own ceiling. This one is what today's ordinary worst case already costs: a
-// five-column file at the row cap. Past it, ROWS are dropped rather than
-// columns, because a table missing its right-hand columns is unreadable while
-// one missing its later rows is simply shorter — and the reader is told which
-// of the two happened.
-export const MAX_PREVIEW_TABLE_CELLS = 250_000;
+// own ceiling, and it is set by what the page waits for: laying out 250,000 cells
+// alone took 1.3 s in Chromium and Firefox and 2.4 s in WebKit, while a file of
+// 100,000 is read, built and drawn in 0.8 to 1.7 s. Past it, ROWS are dropped
+// rather than columns, because a table missing its right-hand columns is
+// unreadable while one missing its later rows is simply shorter — and the reader
+// is told which of the two happened.
+export const MAX_PREVIEW_TABLE_CELLS = 100_000;
 
 // Extension to render mode. The lookup key is what `documentExtension` returns:
 // the LOWERCASED segment after the LAST dot of the decrypted name. A name with
@@ -1461,6 +1524,16 @@ export const MAX_STRANGER_AUDIT_ROWS_PER_USER = 5_000;
  * the log, never a sign-in, a password change or a 2FA event.
  */
 export const MAX_ACTIVITY_AUDIT_ROWS_PER_USER = 100_000;
+
+/**
+ * The most one audit row's `metadata` may take, in stored (BSON) bytes. The two
+ * caps above bound how many rows an account can add; this bounds how large each
+ * one's details can be, whatever a request or a file supplied. Larger metadata is
+ * replaced by the item or folder it names and `truncated: true` (`auditService.ts`). The
+ * largest row the application writes on purpose is a full list of backup recipients
+ * at the longest address accepted, all of them reinstated: under 5.5 KB.
+ */
+export const AUDIT_METADATA_MAX_BYTES = 8_192;
 
 /**
  * How recent an account's newest audit row must be for an identical

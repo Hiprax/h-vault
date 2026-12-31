@@ -21,6 +21,7 @@ import axios, {
 import {
   DOCUMENT_PLAINTEXT_CHUNK_BYTES,
   DOCUMENT_TAG_BYTES,
+  DOCUMENT_TRANSFER_BUDGET_MESSAGE,
   MAX_DOCUMENTS_PER_USER,
   type DocumentMeta,
   type DocumentResponse,
@@ -1142,10 +1143,208 @@ describe('refusals, decided by where they came from', () => {
   });
 
   it('stops when the list cannot be read past its ladders', async () => {
-    for (let i = 0; i < 7; i += 1) refusals.list.push({ status: 503 });
-    const { report } = await restore();
-    expect(report.stopped?.stop).toBe('server-unavailable');
-    expect(report.notAttempted).toBe(2);
+    // Each of the ladder's seven attempts asks for the page twice, a second apart.
+    for (let i = 0; i < 14; i += 1) refusals.list.push({ status: 503 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { report } = await settleWithBackoff(restore());
+      expect(report.stopped?.stop).toBe('server-unavailable');
+      expect(report.notAttempted).toBe(2);
+      expect(refusals.list).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('a document whose upload has sent all the server will take', () => {
+  const SPENT: Refusal = { status: 409, message: DOCUMENT_TRANSFER_BUDGET_MESSAGE };
+  const NOT_RESTORED = {
+    name: 'notes.txt',
+    reason:
+      'Its upload had to be sent too many times to be finished. Run the same restore again with Skip to add it.',
+  };
+
+  it('is uploaded again under a new id, which the page is told, and restored', async () => {
+    refusals.part.push(SPENT);
+    const announced: (string | undefined)[] = [];
+    const { report } = await restore({
+      backup: await backupOf([backupA]),
+      onProgress: (progress) => announced.push(progress.uploadId),
+    });
+
+    expect(report).toMatchObject({ uploaded: 1, notRestored: [], notAttempted: 0 });
+    expect(report.stopped).toBeUndefined();
+    expect(announced.filter((id) => id !== undefined)).toEqual([MINTED[0], MINTED[1]]);
+    expect(droppedUploads()).toEqual([MINTED[0]]);
+    const stored = await openStored(MINTED[1]!);
+    expect(stored.bytes).toEqual([...ramp(20)]);
+    expect(stored.meta.restoredFrom).toBe(ID_A);
+    expect(stored.row.folderId).toBe(LIVE_FOLDER);
+    // The favorite is set on the document that exists, not on the id that was dropped.
+    expect(stored.row.favorite).toBe(true);
+    expectAccounted(report);
+  });
+
+  it('starts again when the second start finds another upload being opened', async () => {
+    // The first id is dead by then, so there is nothing to resume.
+    refusals.part.push(SPENT);
+    onRequest = (method) => {
+      if (method !== 'DELETE') return;
+      onRequest = null;
+      refusals.init.push({
+        status: 409,
+        message:
+          'Another transfer is already being opened for this account. Please wait a moment and retry.',
+      });
+    };
+    const { report, waits } = await restore({ backup: await backupOf([backupB]) });
+
+    expect(report).toMatchObject({ uploaded: 1, notRestored: [] });
+    expect(report.stopped).toBeUndefined();
+    expect(waits).toEqual([2_000]);
+    expect(uploadsStarted()).toBe(3);
+    expect(requests.some((r) => isResumeRead(r.method, r.url))).toBe(false);
+  });
+
+  it('starts again outside any folder when the folder has gone by the second start', async () => {
+    refusals.part.push(SPENT);
+    onRequest = (method) => {
+      if (method !== 'DELETE') return;
+      onRequest = null;
+      refusals.init.push({ status: 404, message: 'Target folder not found' });
+    };
+    const { report } = await restore({ backup: await backupOf([backupA]) });
+
+    expect(report).toMatchObject({ uploaded: 1, notRestored: [] });
+    expect(report.stopped).toBeUndefined();
+    expect(report.notes).toEqual([
+      'passport.pdf: its folder no longer exists, so it was restored outside any folder.',
+    ]);
+    expect(rows.get(MINTED[1]!)?.folderId).toBeUndefined();
+    expect(requests.some((r) => isResumeRead(r.method, r.url))).toBe(false);
+  });
+
+  it('is recorded, with the run going on, when the second upload is refused too', async () => {
+    refusals.part.push(SPENT, SPENT);
+    const { report } = await restore({ backup: await backupOf([backupB, backupA]) });
+
+    expect(report.stopped).toBeUndefined();
+    expect(report.notRestored).toEqual([NOT_RESTORED]);
+    expect(report).toMatchObject({ uploaded: 1, notAttempted: 0 });
+    expect((await openStored(MINTED[2]!)).meta.name).toBe('passport.pdf');
+    expectAccounted(report);
+    await vi.waitFor(() => {
+      expect(staging.size).toBe(0);
+    });
+  });
+
+  it('is recorded, with the run going on, when the first upload could not be cancelled', async () => {
+    refusals.part.push(SPENT);
+    let refused = false;
+    api.defaults.adapter = (config) => {
+      if (config.method?.toUpperCase() !== 'DELETE' || refused) return adapter(config);
+      refused = true;
+      return refuse({ status: 503 }, config);
+    };
+    const { report } = await restore({ backup: await backupOf([backupB, backupA]) });
+
+    expect(report.stopped).toBeUndefined();
+    expect(report.notRestored).toEqual([NOT_RESTORED]);
+    expect(report).toMatchObject({ uploaded: 1, notAttempted: 0 });
+    // One start for each document: the first was never started a second time.
+    expect(uploadsStarted()).toBe(2);
+    expectAccounted(report);
+  });
+
+  it('resumes the NEW upload, not the old one, after a rate limit', async () => {
+    refusals.part.push(SPENT, { status: 429, headers: { 'retry-after': '1' } });
+    const { report } = await restore({ backup: await backupOf([backupB]) });
+
+    expect(report).toMatchObject({ uploaded: 1, notRestored: [] });
+    expect(uploadsStarted()).toBe(2);
+    expect(requests.filter((r) => isResumeRead(r.method, r.url)).map((r) => r.url)).toEqual([
+      `/documents/uploads/${MINTED[1]!}`,
+    ]);
+  });
+
+  it('is cancelled under its new id by a Stop that lands after the restart', async () => {
+    refusals.part.push(SPENT);
+    const controller = new AbortController();
+    const part = holdRequest((_method, url) => url.includes(`${MINTED[1]!}/parts/`));
+    const running = restore({ signal: controller.signal });
+    try {
+      await part.reached;
+      controller.abort('stopped');
+
+      expect(part.aborted()).toBe(true);
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+      expect(report).toMatchObject({ uploaded: 0, notRestored: [], notAttempted: 2 });
+      expectAccounted(report);
+      await vi.waitFor(() => {
+        expect(droppedUploads()).toEqual([MINTED[0], MINTED[1]]);
+      });
+      expect(rows.size).toBe(0);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+    } finally {
+      part.release();
+      await running;
+    }
+  });
+
+  it('stores nothing when a Stop lands while the old upload is being cancelled', async () => {
+    // Between the two uploads there is none to cancel, so the Stop has to be met by
+    // the new one the moment it is registered.
+    refusals.part.push(SPENT);
+    const controller = new AbortController();
+    const cancel = holdRequest((method) => method === 'DELETE');
+    const running = restore({ signal: controller.signal });
+    try {
+      await cancel.reached;
+      controller.abort('stopped');
+      cancel.release();
+
+      const { report } = await running;
+      expect(report.stopped).toEqual({ stop: 'stopped', message: 'You stopped it.' });
+      expect(report).toMatchObject({ uploaded: 0, notRestored: [], notAttempted: 2 });
+      expectAccounted(report);
+      await vi.waitFor(() => {
+        expect(staging.size).toBe(0);
+      });
+      expect(rows.size).toBe(0);
+      // The refused part of the first upload is the only one ever sent.
+      expect(storingRequests()).toEqual([`/documents/uploads/${MINTED[0]!}/parts/1`]);
+      expect(useDocumentsStore.getState().uploads).toEqual({});
+    } finally {
+      cancel.release();
+      await running;
+    }
+  });
+
+  it('counts the new upload’s progress from zero, so the vault does not lock under it', async () => {
+    // The old one had got further than the first bytes of the new one: measured
+    // against it, those would be no progress at all.
+    let parts = 0;
+    let notedByNew = 0;
+    api.defaults.adapter = (config) => {
+      if (!/\/parts\/\d+$/.test(config.url ?? '')) return adapter(config);
+      parts += 1;
+      const total = (config.data as ArrayBuffer).byteLength;
+      if (parts === 1) {
+        config.onUploadProgress?.({ loaded: total, total } as never);
+        return refuse(SPENT, config);
+      }
+      const before = progressNotes.count;
+      config.onUploadProgress?.({ loaded: Math.floor(total / 2), total } as never);
+      notedByNew = progressNotes.count - before;
+      return adapter(config);
+    };
+    const { report } = await restore({ backup: await backupOf([backupA]) });
+
+    expect(report.uploaded).toBe(1);
+    expect(parts).toBe(2);
+    expect(notedByNew).toBe(1);
   });
 });
 

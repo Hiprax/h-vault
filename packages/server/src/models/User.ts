@@ -19,6 +19,7 @@ import type {
   BackupStatus,
   BackupRecipientState,
   SecurityNotificationPreferenceEvent,
+  StoredVaultKeyBinding,
 } from '@hvault/shared';
 
 // ----- Sub-interfaces -----
@@ -140,6 +141,12 @@ export interface IUser {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  /**
+   * What the live wrapper is bound to, with the IV of the wrapper it belongs to. It counts
+   * only while that IV is `vaultKeyIv`, so read it through `utils/vaultKeyWrapper.ts`,
+   * which also writes it: never directly.
+   */
+  vaultKeyBinding?: StoredVaultKeyBinding | undefined;
   kdfIterations: number;
   kdfAlgorithm: string;
   encryptionVersion: number;
@@ -187,8 +194,9 @@ export interface IUser {
    * pinned sparse `lockoutUntil` index, read as "no lockout" to an N-1 rollback
    * and invalidate every unlock link in flight (its token is bound to
    * `lockoutEpisodeId`). This sub-document is the same four facts for the second
-   * factor: written ONLY by a wrong TOTP or backup code (through the one verifier
-   * in `utils/secondFactor.ts`), read ONLY by the second-factor step, and cleared
+   * factor: written ONLY by an attempt at a TOTP or backup code (through the one
+   * verifier in `utils/secondFactor.ts`: counted before the code is checked, taken
+   * back when it was right), decided on ONLY by the second-factor step, and cleared
    * only by that factor's own discharges. A wrong password never touches it and a
    * wrong code never touches the password's fields: one shared counter let ten
    * wrong codes refuse the correct password with a distinct answer, which told a
@@ -205,6 +213,8 @@ export interface IUser {
   pendingEncryptedVaultKey?: string | undefined;
   pendingVaultKeyIv?: string | undefined;
   pendingVaultKeyTag?: string | undefined;
+  /** The pending wrapper's {@link vaultKeyBinding}. */
+  pendingVaultKeyBinding?: StoredVaultKeyBinding | undefined;
   lastTotpTimestamp?: number | undefined;
   /**
    * How many times this account's vault key has been rotated.
@@ -467,6 +477,19 @@ const secondFactorLockoutSchema = new Schema<ISecondFactorLockout>(
   { _id: false },
 );
 
+/**
+ * A sub-schema and not a plain nested object, which would read as a truthy `{}` on every
+ * hydrated account that has no binding.
+ */
+const vaultKeyBindingSchema = new Schema<StoredVaultKeyBinding>(
+  {
+    epochId: { type: String, maxlength: 22 },
+    generation: { type: Number, min: 0 },
+    iv: { type: String, maxlength: 24 },
+  },
+  { _id: false },
+);
+
 // ----- Main Schema -----
 
 const userSchema = new Schema<IUser>(
@@ -484,6 +507,9 @@ const userSchema = new Schema<IUser>(
     encryptedVaultKey: { type: String, required: true, maxlength: 200 },
     vaultKeyIv: { type: String, required: true, maxlength: 24 },
     vaultKeyTag: { type: String, required: true, maxlength: 32 },
+    // No default and no `select: false`, like the wrapper itself: whoever reads the one
+    // has to see the other.
+    vaultKeyBinding: { type: vaultKeyBindingSchema, default: undefined },
     kdfIterations: { type: Number, required: true, default: KDF_ITERATIONS },
     kdfAlgorithm: { type: String, required: true, default: KDF_ALGORITHM },
     encryptionVersion: { type: Number, required: true, default: ENCRYPTION_VERSION },
@@ -495,10 +521,10 @@ const userSchema = new Schema<IUser>(
     failedLoginAttempts: { type: Number, default: 0 },
     lockoutUntil: { type: Date },
     // Both default to `undefined` rather than to a value, because their ABSENCE is
-    // the state "no lock episode is running" that the start-or-extend write in
-    // `authController` relies on: its `$ifNull` mints an identity only when the
+    // the state "no lock episode is running" that the reservation in
+    // `utils/lockout.ts` relies on: its `$ifNull` mints an identity only when the
     // field is missing or null, which is what makes exactly one of N concurrent
-    // failed attempts the one that starts the episode.
+    // attempts the one that starts the episode.
     //
     // `select: false` on both, unlike `lockoutUntil` beside them, because
     // `getProfile` answers with a `.lean()` spread of the whole document minus two
@@ -508,7 +534,7 @@ const userSchema = new Schema<IUser>(
     // read them, but they are internal bookkeeping with no client that wants them,
     // and an opt-out projection is the wrong place to decide that. The two readers
     // that DO want `lockoutEpisodeId` ask for it by name, and both are covered by
-    // tests that go red the moment one stops: `registerFailedAuthAttempt`'s
+    // tests that go red the moment one stops: `announceLock`'s
     // read-back would mail no link at all, and `unlockAccount` would reject every
     // link there is.
     lockoutEpisodeId: { type: String, select: false, default: undefined },
@@ -523,6 +549,7 @@ const userSchema = new Schema<IUser>(
     pendingEncryptedVaultKey: { type: String, maxlength: 200, default: undefined },
     pendingVaultKeyIv: { type: String, maxlength: 24, default: undefined },
     pendingVaultKeyTag: { type: String, maxlength: 32, default: undefined },
+    pendingVaultKeyBinding: { type: vaultKeyBindingSchema, default: undefined },
     lastTotpTimestamp: { type: Number, default: undefined },
     // `default: 0` rather than `default: undefined`, so a freshly created account
     // starts at a definite version and the very first upload has something to

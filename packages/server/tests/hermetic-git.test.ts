@@ -5,15 +5,17 @@
  * The suites that USE it assert the isolation against whatever this machine's git
  * configuration happens to be, which proves nothing on a machine that has none.
  * These cases build a hostile configuration of their own, in a temp `HOME` and
- * `XDG_CONFIG_HOME`, plus the two ways a parent process leaks into a child (a
- * `git -c` carried in `GIT_CONFIG_PARAMETERS`, a hook's `GIT_DIR`), so each one
- * fails on any machine the moment the helper stops hiding one of them.
+ * `XDG_CONFIG_HOME`, plus the three ways a parent process leaks into a child (a
+ * `git -c` carried in `GIT_CONFIG_PARAMETERS`, a hook's `GIT_DIR`, the ref in
+ * `HVAULT_DIFF_BASE`), so each one fails on any machine the moment the helper stops
+ * hiding one of them.
  */
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { resolveDiffBase } from '../../../scripts/ci/lib/diff-base.mjs';
 import { gitConfigScopes, hermeticGitEnv } from '../../../scripts/ci/lib/hermetic-git.mjs';
 
 const dirs: string[] = [];
@@ -111,6 +113,32 @@ describe('hermeticGitEnv', () => {
     });
     expect(existsSync(path.join(world.repo, '.git'))).toBe(true);
     expect(existsSync(world.elsewhere)).toBe(false);
+  });
+
+  it('drops the ref a parent run compares with, which names a commit of the real repository', () => {
+    const { repo, base } = hostileWorld();
+    base['HVAULT_DIFF_BASE'] = 'f'.repeat(40);
+    const env = hermeticGitEnv(base);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env });
+    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.test'];
+    execFileSync('git', [...identity, 'commit', '-q', '--allow-empty', '-m', 'base'], {
+      cwd: repo,
+      env,
+    });
+    const run = (args: string[]): string | null => {
+      const result = git(repo, env, ...args);
+      return result.status === 0 ? result.stdout.trim() : null;
+    };
+
+    // The premise: with the parent's ref, a per-change gate cannot run here at all.
+    expect(() => resolveDiffBase({ git: run, requested: base['HVAULT_DIFF_BASE'] })).toThrow(
+      /none of f{40} resolves to a commit/,
+    );
+    // Hermetic: the fixture's own trunk is what the gate compares with.
+    expect(env).not.toHaveProperty('HVAULT_DIFF_BASE');
+    expect(resolveDiffBase({ git: run, requested: env['HVAULT_DIFF_BASE'] }).ref).toBe('main');
+    // Negative: the caller's environment still holds it (a copy is returned).
+    expect(base['HVAULT_DIFF_BASE']).toBe('f'.repeat(40));
   });
 
   it('keeps every other variable, adds only its two overrides, and leaves the base untouched', () => {

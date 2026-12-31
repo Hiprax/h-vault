@@ -107,6 +107,17 @@ async function eraseUserObjects(userId: string): Promise<void> {
   }
 }
 
+/**
+ * The actions of the system row that records an erasure: the owner's own request,
+ * the zombie loop finishing an interrupted one, and the reaper erasing an account
+ * that was never verified (F-21).
+ */
+const ACCOUNT_ERASURE_ACTIONS = [
+  'account_delete',
+  'deletion_cleanup',
+  'unverified_account_reaped',
+] as const;
+
 interface CascadeDeleteOptions {
   userId: mongoose.Types.ObjectId | string;
   userEmail: string;
@@ -114,12 +125,8 @@ interface CascadeDeleteOptions {
   ip: string;
   /** User agent for audit log */
   userAgent: string;
-  /**
-   * The action of the system row recording the erasure: the owner's own request,
-   * the zombie loop finishing an interrupted one, or the reaper erasing an account
-   * that was never verified (F-21).
-   */
-  auditAction: 'account_delete' | 'deletion_cleanup' | 'unverified_account_reaped';
+  /** The action of the system row recording the erasure. */
+  auditAction: (typeof ACCOUNT_ERASURE_ACTIONS)[number];
 }
 
 /** Rows per batch when erasing the bulky collections. */
@@ -138,7 +145,7 @@ const CASCADE_BATCH_SIZE = 1_000;
  * those five minutes).
  *
  * Nothing here is implicit: a collection that is neither here nor in
- * {@link sweepRemainingRows} is never erased, whatever else the application does
+ * {@link deleteRowsOwnedBy} is never erased, whatever else the application does
  * with it, so a phase that adds a per-account collection adds it to BOTH.
  */
 const BATCHED_TENANT_MODELS = [
@@ -213,8 +220,39 @@ async function eraseInBatches(userId: string): Promise<void> {
   }
 }
 
+/** One account, or some of them. */
+type Owners = string | { $in: string[] };
+
 /**
- * The final step's erasure: one `deleteMany` per collection, for the rows written
+ * One `deleteMany` per collection holding rows by `userId`: EVERY such collection,
+ * the batched ones included. Answers how many rows went.
+ */
+async function deleteRowsOwnedBy(
+  userId: Owners,
+  session?: mongoose.ClientSession,
+): Promise<number> {
+  const options = session ? { session } : {};
+  let deleted = 0;
+  deleted += (await AuditLog.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await VaultItem.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await Folder.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await Document.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await DocumentUpload.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await DocumentUploadAbort.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await RefreshToken.deleteMany({ userId }, options)).deletedCount;
+  deleted += (await BackupLog.deleteMany({ userId }, options)).deletedCount;
+  // The invitations the account minted (`userId` is the inviter). One it did not
+  // spend dies with it: an erased account vouches for nobody.
+  deleted += (await Invitation.deleteMany({ userId }, options)).deletedCount;
+  // A challenge minted by a sign-in that proved the password while the batches ran.
+  deleted += (await Challenge.deleteMany({ userId }, options)).deletedCount;
+  deleted += await revokeDeviceProofs(userId, options);
+  deleted += await revokeTrustedDevices(userId, session);
+  return deleted;
+}
+
+/**
+ * The final step's erasure ({@link deleteRowsOwnedBy}), for the rows written
  * while the batches ran (a request authenticated before `deletionPending` was set
  * can still be in flight), plus the trusted devices, which are capped at a handful
  * and so never needed batching. Normally every one of these removes nothing.
@@ -229,23 +267,11 @@ async function sweepRemainingRows(
   userEmail: string,
   session?: mongoose.ClientSession,
 ): Promise<void> {
-  const options = session ? { session } : {};
-  await AuditLog.deleteMany({ userId }, options);
-  await VaultItem.deleteMany({ userId }, options);
-  await Folder.deleteMany({ userId }, options);
-  await Document.deleteMany({ userId }, options);
-  await DocumentUpload.deleteMany({ userId }, options);
-  await DocumentUploadAbort.deleteMany({ userId }, options);
-  await RefreshToken.deleteMany({ userId }, options);
-  await BackupLog.deleteMany({ userId }, options);
-  // The invitations this account minted (`userId` is the inviter). One it did not
-  // spend dies with it: an erased account vouches for nobody.
-  await Invitation.deleteMany({ userId }, options);
-  await Invitation.deleteMany({ email: userEmail.trim().toLowerCase() }, options);
-  // A challenge minted by a sign-in that proved the password while the batches ran.
-  await Challenge.deleteMany({ userId }, options);
-  await revokeDeviceProofs(userId, options);
-  await revokeTrustedDevices(userId, session);
+  await deleteRowsOwnedBy(userId, session);
+  await Invitation.deleteMany(
+    { email: userEmail.trim().toLowerCase() },
+    session ? { session } : {},
+  );
 }
 
 /**
@@ -258,6 +284,131 @@ async function sweepRemainingRows(
  */
 function deletionRecord(userId: string, userEmail: string): Record<string, unknown> {
   return { deletedUserId: userId, maskedEmail: maskEmail(userEmail) };
+}
+
+/** Which of some accounts are erased, and which are being erased right now. */
+export interface AccountErasures {
+  /** No `users` row, and a {@link deletionRecord} that says why. */
+  finished: ReadonlySet<string>;
+  /** A `users` row carrying `deletionPending`: its rows, then its files, are going. */
+  running: ReadonlySet<string>;
+}
+
+/**
+ * Sorts out, for the orphan sweep, the accounts whose missing `documents` rows are
+ * explained by an erasure. An account that has neither a row nor a record is in
+ * NEITHER set: an older database also lacks the accounts created after it.
+ *
+ * The order of the two reads is load-bearing. The user row goes together with the
+ * record, or just before it, so an erasure that finishes between them is found by
+ * the second read; the other way round it would be found by neither. (Without
+ * transactions there is an instant between row and record in which it is found by
+ * neither here too; it then counts as missing, which at worst stops the sweep.) Both read the
+ * primary: a lagging secondary can still hold the row or not yet the record.
+ */
+export async function findAccountErasures(userIds: string[]): Promise<AccountErasures> {
+  const rows = await User.find({ _id: { $in: userIds } })
+    .select('deletionPending')
+    .read('primary')
+    .lean();
+  const present = new Set(rows.map((row) => String(row._id)));
+  const missing = userIds.filter((userId) => !present.has(userId));
+  const records = await AuditLog.find({
+    userId: null,
+    action: { $in: ACCOUNT_ERASURE_ACTIONS },
+    'metadata.deletedUserId': { $in: missing },
+  })
+    .select('metadata.deletedUserId')
+    .read('primary')
+    .lean();
+  return {
+    finished: new Set(records.map((record) => String(record.metadata?.deletedUserId))),
+    running: new Set(
+      rows.filter((row) => row.deletionPending === true).map((row) => String(row._id)),
+    ),
+  };
+}
+
+/** How far back {@link sweepErasedAccounts} reads the erasure records. */
+const ERASURE_SWEEP_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Erasure records per page of that sweep. */
+const ERASURE_SWEEP_PAGE_SIZE = 100;
+/** How long one run of it may take, checked between pages. */
+const ERASURE_SWEEP_BUDGET_MS = 60 * 1000;
+
+/**
+ * The maintenance step: deletes the rows of accounts erased in the last day that were
+ * written AFTER the erasure had swept.
+ *
+ * A request is authenticated once, at its start, so one already running when its account
+ * is erased can still store a row afterwards: an audit entry, a backup's log, a session.
+ * Some of those writes check the account again and take themselves back; this is for the
+ * rest, so that no writer has to be known here. The day is far longer than any request.
+ *
+ * ## What makes it safe to delete by a list of ids
+ *
+ * An id comes only from a record the SERVER wrote ({@link deletionRecord}: a system row,
+ * one of three actions), and only as a string of 24 hex digits. That second check is not
+ * tidiness: `null` in the list would match every system row and every invitation minted
+ * from the command line. An account that still has its `users` row is passed over whatever
+ * a record says, `deletionPending` included (that erasure is running, and is its own), and
+ * the row is looked for on the PRIMARY, for each page right before that page's deletes.
+ *
+ * Newest first: every run begins with what no run has seen yet. A record left out when the
+ * budget ends has normally had its turn in an earlier hour.
+ */
+export async function sweepErasedAccounts(
+  budgetMs: number = ERASURE_SWEEP_BUDGET_MS,
+): Promise<void> {
+  const startedAt = Date.now();
+  const records = AuditLog.find({
+    userId: null,
+    action: { $in: ACCOUNT_ERASURE_ACTIONS },
+    timestamp: { $gte: new Date(startedAt - ERASURE_SWEEP_WINDOW_MS) },
+  })
+    .select('metadata.deletedUserId')
+    .sort({ timestamp: -1, _id: -1 })
+    .read('primary')
+    .batchSize(ERASURE_SWEEP_PAGE_SIZE)
+    .lean()
+    .cursor();
+  let deleted = 0;
+  try {
+    const page = new Set<string>();
+    let read = 0;
+    for await (const record of records) {
+      const erasedId = record.metadata?.deletedUserId;
+      if (typeof erasedId === 'string' && mongoose.isObjectIdOrHexString(erasedId)) {
+        page.add(erasedId.toLowerCase());
+      }
+      read += 1;
+      if (read % ERASURE_SWEEP_PAGE_SIZE !== 0) continue;
+      deleted += await deleteRowsOfMissing([...page]);
+      page.clear();
+      if (Date.now() - startedAt >= budgetMs) {
+        logger.warn('The sweep of erased accounts stopped at its time budget', { records: read });
+        break;
+      }
+    }
+    deleted += await deleteRowsOfMissing([...page]);
+  } finally {
+    await records.close();
+  }
+  if (deleted > 0) {
+    logger.info(`Removed ${String(deleted)} row(s) written after their account was erased`);
+  }
+}
+
+/** Deletes every row of those of `userIds` that have no `users` row. */
+async function deleteRowsOfMissing(userIds: string[]): Promise<number> {
+  if (userIds.length === 0) return 0;
+  const existing = await User.find({ _id: { $in: userIds } })
+    .select('_id')
+    .read('primary')
+    .lean();
+  const present = new Set(existing.map((row) => String(row._id)));
+  const missing = userIds.filter((userId) => !present.has(userId));
+  return missing.length > 0 ? deleteRowsOwnedBy({ $in: missing }) : 0;
 }
 
 /**
@@ -314,7 +465,9 @@ export async function cascadeDeleteUser(opts: CascadeDeleteOptions): Promise<boo
   //     already have erased some `documents` rows (the batches are forward-only),
   //     but their objects stay until a run completes: an object is never deleted
   //     while a row that names it can still exist, and one whose row is gone is
-  //     reclaimed by the re-run's sweep or by the collector's orphan sweep.
+  //     reclaimed by the re-run's sweep. The collector's orphan sweep leaves the
+  //     objects of an account that is still being erased alone, and takes over
+  //     only once the erasure is recorded.
   //   * it runs on BOTH paths from one call site, so a third path (or a caller that
   //     stops going through the transactional branch) cannot quietly lose it.
   if (erased) {

@@ -62,6 +62,7 @@ import {
   vaultImportLockName,
   vaultRotationLockName,
 } from '../src/utils/controllerHelpers.js';
+import { WRAPPER_BINDING_FIELDS } from '../src/utils/vaultKeyWrapper.js';
 import {
   createTestUser,
   authHeader,
@@ -790,7 +791,7 @@ describe('POST /vault/items/bulk-reencrypt in re-seal mode refuses a key rotated
       const query = realFindById(...args);
       const realSelect = query.select.bind(query);
       query.select = ((projection: unknown) =>
-        projection === 'encryptedVaultKey vaultKeyIv vaultKeyTag'
+        projection === `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`
           ? { lean: () => Promise.resolve(null) }
           : realSelect(projection as never)) as never;
       return query;
@@ -1263,7 +1264,7 @@ describe('the two backup writes that also seal the vault key', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     expect(res.body.data).toEqual({ vaultKeyVersion: 1 });
     // The diagnosis that supplies that number reads from the primary.
-    expectReadFromPrimary(reads, 'User', 'vaultKeyVersion');
+    expectReadFromPrimary(reads, 'User', 'authHash deletionPending vaultKeyVersion');
     expect(res.body.message).toMatch(/rotated elsewhere/i);
     vi.restoreAllMocks();
     expect(await storedWrapper()).toBe('wrapper-the-rotation-wrote');

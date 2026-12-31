@@ -1,5 +1,10 @@
 import type { z } from 'zod';
 import type {
+  sentVaultKeyBindingSchema,
+  vaultKeyBindingSchema,
+  verifyUnlockResultSchema,
+} from '../schemas/common.js';
+import type {
   registerSchema,
   createInvitationSchema,
   loginSchema,
@@ -10,7 +15,6 @@ import type {
   changePasswordSchema,
   unlockAccountSchema,
   verifyUnlockSchema,
-  verifyUnlockResultSchema,
   resendVerificationSchema,
 } from '../schemas/auth.js';
 import type {
@@ -20,14 +24,13 @@ import type {
   listTrashSchema,
   bulkDeleteSchema,
   bulkMoveSchema,
-  bulkReEncryptSchema,
-  purgeUnreadableSchema,
   loginDataSchema,
   secretDataSchema,
   noteDataSchema,
   cardDataSchema,
   identityDataSchema,
 } from '../schemas/vault.js';
+import type { bulkReEncryptSchema, purgeUnreadableSchema } from '../schemas/vaultBulk.js';
 import type {
   createFolderSchema,
   updateFolderSchema,
@@ -213,11 +216,24 @@ export interface TwoFactorRequiredLoginResponse {
   tempToken: string;
 }
 
+/**
+ * What a bound vault-key wrapper was sealed with, as every answer and backup file names
+ * it (`vaultKeyBindingSchema`). Absent beside an unbound wrapper.
+ */
+export type VaultKeyBinding = z.infer<typeof vaultKeyBindingSchema>;
+
+/**
+ * The binding as a request carries it and the server stores it: with the IV of the
+ * wrapper it belongs to. A stored one counts only while that IV is the stored IV.
+ */
+export type StoredVaultKeyBinding = z.infer<typeof sentVaultKeyBindingSchema>;
+
 export interface SuccessfulLoginResponse {
   accessToken: string;
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: VaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   /**
@@ -325,6 +341,7 @@ export interface IUserProfile {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: VaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   encryptionVersion: number;
@@ -364,6 +381,7 @@ export interface IUserProfile {
   pendingEncryptedVaultKey?: string;
   pendingVaultKeyIv?: string;
   pendingVaultKeyTag?: string;
+  pendingVaultKeyBinding?: VaultKeyBinding;
   /**
    * Whether this account may mint invitations to register: the server's
    * `REGISTRATION_MODE` is `invite` and the account is listed in
@@ -494,6 +512,11 @@ export interface IAuditLogEntry {
 
 // Backup restore response
 export interface IItemSkipReason {
+  /**
+   * The item's `_id` in the backup file. Without a valid one it is `unknown` for
+   * `invalid_item_type` and `missing_encryption_fields`, and an id the server made up
+   * for every other reason.
+   */
   itemId: string;
   /**
    * Why the item was not stored as-requested:
@@ -506,7 +529,8 @@ export interface IItemSkipReason {
    * - `invalid_item_data` — the item passed the structural checks but a
    *   persistence-layer validator rejected it (e.g. an over-length encrypted
    *   field, or an un-castable field such as a malformed passwordHistory
-   *   `changedAt` in a tampered/legacy backup). The item is skipped instead of
+   *   `changedAt` in a tampered/legacy backup), or a list in it is longer than
+   *   its limit or a single value is a list or an object. The item is skipped instead of
    *   aborting the whole restore. Note: `_id` duplicate-key collisions no longer
    *   occur here — non-owned items are inserted with a fresh server-minted `_id`,
    *   so a backup's foreign/duplicate `_id` can never collide.
@@ -532,7 +556,8 @@ export interface IFolderSkipReason {
    * - `conflict_skipped` — already exists, conflictStrategy was `skip`.
    * - `invalid_folder_data` — the folder passed the structural checks but a
    *   persistence-layer validator rejected it (e.g. a missing/over-length
-   *   required field or an un-castable field). The folder is skipped instead of
+   *   required field or an un-castable field), or a single value in it is a list or
+   *   an object. The folder is skipped instead of
    *   aborting the whole restore, mirroring the item loop's `invalid_item_data`.
    *   Note: non-owned folders are inserted with a fresh server-minted `_id`, so a
    *   backup's foreign/duplicate `_id` never collides, and folders have no other
@@ -573,6 +598,7 @@ export interface IBackupFile {
   encryptedVaultKey?: string;
   vaultKeyIv?: string;
   vaultKeyTag?: string;
+  vaultKeyBinding?: VaultKeyBinding;
   backupEncryption?: {
     encryptedBWK?: string;
     bwkIv?: string;
@@ -649,6 +675,7 @@ export interface IUser {
   encryptedVaultKey: string;
   vaultKeyIv: string;
   vaultKeyTag: string;
+  vaultKeyBinding?: StoredVaultKeyBinding;
   kdfIterations: number;
   kdfAlgorithm: 'PBKDF2-SHA256';
   encryptionVersion: number;
@@ -665,6 +692,7 @@ export interface IUser {
   pendingEncryptedVaultKey?: string;
   pendingVaultKeyIv?: string;
   pendingVaultKeyTag?: string;
+  pendingVaultKeyBinding?: StoredVaultKeyBinding;
   lastTotpTimestamp?: number;
   deletionPending?: boolean;
   passwordChangedAt?: string;

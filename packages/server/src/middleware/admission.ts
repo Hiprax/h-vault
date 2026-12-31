@@ -4,9 +4,12 @@ import type { KeyedQuota, Semaphore } from '../utils/partSemaphore.js';
 
 /**
  * The mechanics of holding a slot in a process-wide memory budget from BEFORE a
- * body is read, shared by the two middlewares that do it: the part-upload slot
- * holder (`middleware/documentPartBody.ts`) and the large-body slot holder
- * (`middleware/largeBodyAdmission.ts`).
+ * body is read (or, for the heavy responses and the list pages, before the rows
+ * are), shared by every middleware that does it: the part-upload slot holder
+ * (`middleware/documentPartBody.ts`), the 30 MB one (`middleware/largeBodyAdmission.ts`),
+ * the 2 MB one (`middleware/accountBodyAdmission.ts`), the heavy responses'
+ * (`middleware/heavyResponseAdmission.ts`) and the list reads'
+ * (`middleware/listReadAdmission.ts`).
  *
  * They differ in what happens AROUND the slot, which is what the hooks carry: how a
  * request past its share is answered, what arms when a slot is granted, and when a
@@ -21,13 +24,19 @@ import type { KeyedQuota, Semaphore } from '../utils/partSemaphore.js';
  *      is charged or taken for it, and the chain stops: there is nobody to answer.
  *   2. The identity's SHARE is charged before the slot is even requested, so it
  *      bounds QUEUED requests as well as granted ones. A request past it is refused
- *      at once, holding nothing.
+ *      at once, holding nothing. (A request that gives up while queued hands its share
+ *      back at once; its place in the queue goes when the next grant reaches it.)
  *   3. The `close` listener is registered BEFORE `acquire`. A queued request whose
  *      client disconnects would otherwise have no listener when `close` fires, and
  *      the slot it is later granted would never come back.
  *   4. A slot granted to a request that closed while it waited is handed straight
  *      back, and the chain does not continue.
- *   5. `next()` runs SYNCHRONOUSLY inside the grant, after the `granted` hook, so
+ *   5. A request that may wait only so long (`maxWaitMs`) is treated, when that runs
+ *      out, as one that closed: it is refused, and a slot granted to it later is
+ *      handed straight back. The semaphore cannot drop a waiter, so without that
+ *      mark the slot would run the handler on a request already answered. The timer
+ *      is armed BEFORE `acquire`, which may grant synchronously.
+ *   6. `next()` runs SYNCHRONOUSLY inside the grant, after the `granted` hook, so
  *      whatever the hook arms is armed before the parser starts reading.
  *
  * The quota and the semaphore are read through `admission` at CALL time rather than
@@ -42,8 +51,14 @@ export interface SlotAdmission {
   readonly quota: KeyedQuota;
   /** Who the share is charged to. */
   readonly identity: string;
-  /** Answers a request whose identity already holds its share. Nothing is held by then. */
-  readonly refuse: (res: Response, next: NextFunction) => void;
+  /** The longest a request may wait for a slot. Absent, it waits as long as its client does. */
+  readonly maxWaitMs?: number;
+  /**
+   * Answers a request that gets no slot, and says which bound refused it: `share`,
+   * its identity already holds its share (nothing is held by then), or `wait`,
+   * `maxWaitMs` ran out (its share is held until the response closes).
+   */
+  readonly refuse: (res: Response, next: NextFunction, bound: 'share' | 'wait') => void;
   /** Runs once a LIVE request holds its slot, immediately before `next()`. */
   readonly granted: () => void;
   /**
@@ -63,15 +78,25 @@ export function admitWithinBudget(
 
   const releaseShare = admission.quota.charge(admission.identity);
   if (releaseShare === null) {
-    admission.refuse(res, next);
+    admission.refuse(res, next, 'share');
     return;
   }
 
   let releaseSlot: (() => void) | undefined;
-  let closed = false;
+  /** Nobody is waiting for the slot any more: the response closed, or was refused. */
+  let abandoned = false;
+  const waitTimer =
+    admission.maxWaitMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          abandoned = true;
+          admission.refuse(res, next, 'wait');
+        }, admission.maxWaitMs);
+  waitTimer?.unref();
 
   res.once('close', () => {
-    closed = true;
+    abandoned = true;
+    clearTimeout(waitTimer);
     admission.closed(() => {
       releaseShare();
       releaseSlot?.();
@@ -80,9 +105,10 @@ export function admitWithinBudget(
 
   admission.semaphore.acquire((grantedRelease) => {
     releaseSlot = grantedRelease;
-    if (closed) {
-      // The response ended while this request was queued. The share was already
-      // handed back by the `close` listener above; hand the slot back too.
+    clearTimeout(waitTimer);
+    if (abandoned) {
+      // The response ended, or was refused, while this request was queued. The share
+      // is the `close` listener's to hand back; the slot goes back here.
       grantedRelease();
       return;
     }
@@ -184,6 +210,11 @@ export interface SlotHolderSpec {
   readonly handlerName: string;
   /** The 500 a handler reached without a slot answers with. */
   readonly unadmittedMessage: string;
+  /**
+   * Whether a request needs no slot at all. Asked TWICE, by the holder and by the
+   * wrapper, so it must be a function of what cannot change in between: the headers.
+   */
+  readonly exempt?: (req: Request) => boolean;
 }
 
 /** A slot holder and the wrapper its route's handler must be mounted through, last. */
@@ -194,8 +225,8 @@ export interface SlotHolder {
 
 /**
  * Builds the holder/wrapper pair for a budget that answers a request past its share
- * with 409 and arms nothing when a slot is granted: the large-body routes and the
- * heavy responses. ONE copy of that pair, because two would be two places for the
+ * with 409 and arms nothing when a slot is granted: the routes with a JSON parser of
+ * their own and the heavy responses. ONE copy of that pair, because two would be two places for the
  * release rule to drift. The part-upload holder is not one of these: it answers 503
  * with `Retry-After` and arms a body deadline.
  *
@@ -206,6 +237,10 @@ export function createSlotHolder(spec: SlotHolderSpec): SlotHolder {
   const settled = createHandlerSettledRelease();
   return {
     hold(req, res, next) {
+      if (spec.exempt?.(req) === true) {
+        next();
+        return;
+      }
       admitWithinBudget(res, next, {
         semaphore: spec.semaphore,
         quota: spec.quota,
@@ -224,6 +259,10 @@ export function createSlotHolder(spec: SlotHolderSpec): SlotHolder {
     },
     holding(handler) {
       const wrapped: RequestHandler = async (req, res, next): Promise<void> => {
+        if (spec.exempt?.(req) === true) {
+          await handler(req, res, next);
+          return;
+        }
         await settled.run(handler, req, res, next, spec.unadmittedMessage);
       };
       Object.defineProperty(wrapped, 'name', { value: spec.handlerName });

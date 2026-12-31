@@ -44,8 +44,10 @@ const logger = createModuleLogger('vault-quota');
  * documents the database returned, with `BSON.serialize`, which is byte-for-byte
  * what the driver stores (`calculateObjectSize` is not: it sizes `-0` as an int32).
  *
- * A write that cannot grow the vault is never refused, however far over the quota
- * the account is: deletes, purges, shrinking updates, rotations and re-seals.
+ * A write that adds no row and makes none larger is never refused, however far over
+ * the quota the account is: deletes, purges, shrinking updates. A rotation or a
+ * re-seal is never refused either, although it CAN grow the vault: its growth is
+ * counted, never compared with the quota.
  *
  * THE ROW CAPS (F-15) ride the same machinery. `User.counters.items` and
  * `User.counters.folders` count the account's item and folder rows, trashed rows
@@ -982,7 +984,7 @@ const QUOTA_RECOUNT_USERS_PER_RUN = 200;
 export const QUOTA_RECOUNT_QUIESCENCE_MS = 10 * 60 * 1000;
 /**
  * How long one recount run may walk. The maintenance lock is 15 minutes and never
- * renewed; the steps before this one budget 13 of them and the one after it one.
+ * renewed; the steps before this one budget 12 of them and the two after it one each.
  */
 const QUOTA_RECOUNT_BUDGET_MS = 45 * 1000;
 /** Consecutive failing accounts that stop the walk (a database that is refusing). */

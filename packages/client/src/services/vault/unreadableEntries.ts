@@ -13,9 +13,12 @@
  * judged, and the server deletes it only while they are unchanged.
  */
 import type { IUserProfile, ItemType, PurgeUnreadableInput } from '@hvault/shared';
+import { useAuthStore } from '../../stores/authStore';
 import { getProfileApi } from '../api/userApi';
 import { readDocumentsConfigFresh } from '../api/configApi';
-import { holdsAccountVaultKey, type WrappedVaultKey } from '../crypto/accountVaultKey';
+import { loadVaultKeyFloor } from '../../lib/lazyVaultKeyFloor';
+import { isVaultKeyRefusal } from '../auth/unlockFailures';
+import { liveWrapperOf, type WrappedVaultKey } from '../crypto/accountVaultKey';
 import { zeroDek } from '../crypto/documentCryptoService';
 import {
   classifyFolder,
@@ -82,29 +85,34 @@ export async function scanUnreadableEntries(
   mek: CryptoKey,
   onProfile: (profile: IUserProfile) => void,
 ): Promise<UnreadableScanOutcome> {
-  const body = (await getProfileApi()).data;
-  if (!body.success) throw new Error('Failed to read the account');
-  const profile = body.data;
-  onProfile(profile);
-  const wrapper: WrappedVaultKey = {
-    encrypted: profile.encryptedVaultKey,
-    iv: profile.vaultKeyIv,
-    tag: profile.vaultKeyTag,
-  };
-
-  let current: boolean;
-  try {
-    current = await holdsAccountVaultKey(vaultKey, wrapper, mek);
-  } catch {
-    // The master key this session holds no longer opens the account's wrapper.
-    current = false;
-  }
+  // Whose memory of keys to ask: this session's account, not the one the answer names.
+  const email = useAuthStore.getState().user?.email ?? '';
+  const floor = await loadVaultKeyFloor();
+  const { account: profile, verdict: current } = await floor.lookTwice(
+    async () => {
+      const body = (await getProfileApi()).data;
+      if (!body.success) throw new Error('Failed to read the account');
+      onProfile(body.data);
+      return body.data;
+    },
+    async (account) => {
+      try {
+        return await floor.holdsCurrentVaultKey(vaultKey, liveWrapperOf(account), mek, email);
+      } catch (error) {
+        if (isVaultKeyRefusal(error)) throw error;
+        // The master key this session holds no longer opens the account's wrapper.
+        return false;
+      }
+    },
+  );
   if (!current) return { kind: 'key-not-current' };
+  const wrapper = liveWrapperOf(profile);
   // Rows an interrupted rotation re-sealed open under ITS key, which Finish
   // Rotation uses; judging them under the live key alone would call them lost.
   if (profile.interruptedRotation === true) return { kind: 'interrupted-rotation' };
 
   const keys = [vaultKey];
+  const stillOwned = (): boolean => useAuthStore.getState().vaultKey === vaultKey;
   const scan: UnreadableScan = {
     wrapper,
     items: [],
@@ -113,7 +121,7 @@ export async function scanUnreadableEntries(
     documents: 0,
   };
 
-  for (const item of await enumerateItemRows()) {
+  for (const item of await enumerateItemRows(stillOwned)) {
     const verdict = await classifyItem(item, keys);
     if (verdict === 'unreadable') {
       scan.items.push({
@@ -143,7 +151,7 @@ export async function scanUnreadableEntries(
   const documentsConfig = await readDocumentsConfigFresh();
   if (documentsConfig === null) throw new Error('Could not confirm whether documents are stored');
   if (documentsConfig.enabled) {
-    for (const row of await enumerateAllDocumentRows()) {
+    for (const row of await enumerateAllDocumentRows(stillOwned)) {
       const opened = await unwrapDekUnderAnyKey(row, keys);
       if (opened === null) {
         scan.documents += 1;

@@ -41,10 +41,13 @@ import {
   updateBackupRecipientsApi,
 } from '../services/api/backupApi';
 import { Pagination } from '../components/ui/Pagination';
+import { liveWrapperOf, openRawVaultKey } from '../services/crypto/accountVaultKey';
 import { cryptoService } from '../services/crypto/cryptoService';
 import { useAuthStore } from '../stores/authStore';
 import { noteStaleVaultKey } from '../stores/uiStore';
+import { loadVaultKeyFloor } from '../lib/lazyVaultKeyFloor';
 import { judgeHeldKey } from '../lib/masterPasswordProof';
+import { isVaultKeyRefusal } from '../services/auth/unlockFailures';
 import { resolveBackupSignature, type BackupSignatureVerdict } from '../lib/backupSignature';
 import { SessionOwnershipError, isSessionOwnershipError } from '../lib/sessionOwnership';
 import {
@@ -55,7 +58,12 @@ import {
   type BwkWrapper,
 } from '../services/crypto/backupKeyCopy';
 import { MAX_BACKUP_EMAILS } from '@hvault/shared';
-import type { IBackupLogEntry, IBackupRecipient, IRestoreBackupResponse } from '@hvault/shared';
+import type {
+  IBackupLogEntry,
+  IBackupRecipient,
+  IRestoreBackupResponse,
+  VaultKeyBinding,
+} from '@hvault/shared';
 import { BackupOptionsGuide } from '../components/backup/BackupOptionsGuide';
 import { BackupPasswordPrompt } from '../components/backup/BackupPasswordPrompt';
 import {
@@ -74,6 +82,11 @@ import {
 } from '../services/backup/backupFileKeys';
 import { isFullBackupFile } from '../services/backup/fullBackupMagic';
 import { loadFullBackupJob } from '../services/backup/loadFullBackupJob';
+import {
+  buildRestorePayload,
+  isVaultBackup,
+  type VaultBackupContents,
+} from '../services/backup/vaultRestorePayload';
 import {
   openRestoreFolders,
   openRestoreItems,
@@ -107,17 +120,23 @@ const KEY_FROM_BEFORE_RESET_MESSAGE =
 async function sealHeldKeyForBackup(
   bwk: ArrayBuffer,
   mek: CryptoKey,
+  email: string,
 ): Promise<{
   copy: { encrypted: string; iv: string; tag: string };
   vaultKeyVersion: number;
 }> {
   const { vaultKey, vaultKeyVersion } = useAuthStore.getState();
   if (!vaultKey) throw new Error('Vault is locked');
-  const { data: account } = await getProfileApi();
-  if (!account.success) throw new Error('The account could not be read');
-  if ((await judgeHeldKey(vaultKey, vaultKeyVersion, account.data, mek)) === 'replaced') {
-    throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
-  }
+  const floor = await loadVaultKeyFloor();
+  const { verdict } = await floor.lookTwice(
+    async () => {
+      const { data: account } = await getProfileApi();
+      if (!account.success) throw new Error('The account could not be read');
+      return account.data;
+    },
+    (account) => judgeHeldKey(vaultKey, vaultKeyVersion, account, mek, email),
+  );
+  if (verdict === 'replaced') throw new Error(KEY_FROM_BEFORE_RESET_MESSAGE);
   return { copy: await cryptoService.encryptVaultKeyWithBWK(vaultKey, bwk), vaultKeyVersion };
 }
 
@@ -239,6 +258,7 @@ async function restorableRows<Fields>(
 /** The session a restore or a download was started from: who it is for, and its keys. */
 interface OwnerSession {
   userId: string | undefined;
+  email: string | undefined;
   vaultKey: CryptoKey | null;
   mek: CryptoKey | null;
   vaultKeyVersion: number;
@@ -253,6 +273,7 @@ function captureOwnerSession(): OwnerSession {
   const { user, vaultKey, mek, vaultKeyVersion } = useAuthStore.getState();
   return {
     userId: user?.userId,
+    email: user?.email,
     vaultKey,
     mek,
     vaultKeyVersion,
@@ -578,7 +599,7 @@ export default function BackupSettingsPage() {
       // Encrypt BWK with BEK
       const encryptedBWK = await cryptoService.encryptBWK(bwk, bek);
 
-      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek);
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(bwk, typedMek, user.email);
 
       await api.post('/backup/setup', {
         authHash,
@@ -840,7 +861,7 @@ export default function BackupSettingsPage() {
       const status = isAxiosError(err) ? err.response?.status : undefined;
       notify({
         title: 'Failed to download backup',
-        ...(status !== undefined && status >= 400 && status < 500
+        ...(isVaultKeyRefusal(err) || (status !== undefined && status >= 400 && status < 500)
           ? { description: getApiErrorMessage(err) }
           : {}),
         type: 'error',
@@ -884,7 +905,7 @@ export default function BackupSettingsPage() {
       const documentsController = full ? new AbortController() : null;
       documentRestoreControllerRef.current = documentsController;
 
-      // Client-side file size validation (25MB max, matching server BACKUP_MAX_SIZE_MB default)
+      // Client-side file size validation (25 MB, the most a restore accepts)
       const MAX_RESTORE_FILE_SIZE = 25 * 1024 * 1024;
       if (!full && restoreFile.size > MAX_RESTORE_FILE_SIZE) {
         notify({
@@ -904,15 +925,22 @@ export default function BackupSettingsPage() {
         ? await job.openFullBackupFile(restoreFile)
         : null;
 
-      // Parse the backup file first to check for embedded encryption metadata
-      const backupData = (
-        opened ? opened.manifest.vault : JSON.parse(await restoreFile.text())
-      ) as {
-        items?: Record<string, unknown>[];
-        folders?: Record<string, unknown>[];
+      // Parse the backup file first: whether it is one at all is settled before the
+      // account is read, a key is derived or anything is sent. Any other file stays here.
+      const parsed: unknown = opened ? opened.manifest.vault : JSON.parse(await restoreFile.text());
+      if (!isVaultBackup(parsed)) {
+        notify({
+          title: 'This file is not an H-Vault backup',
+          description: 'A backup holds a list of items, of folders, or both. Nothing was restored.',
+          type: 'error',
+        });
+        return;
+      }
+      const backupData = parsed as VaultBackupContents & {
         encryptedVaultKey?: string;
         vaultKeyIv?: string;
         vaultKeyTag?: string;
+        vaultKeyBinding?: VaultKeyBinding;
         backupEncryption?: {
           encryptedBWK?: string;
           bwkIv?: string;
@@ -923,7 +951,6 @@ export default function BackupSettingsPage() {
           bwkVaultKeyTag?: string;
         };
         documentSummary?: { count?: number; totalBytes?: number };
-        [key: string]: unknown;
       };
 
       // The two places a backup wrapping key can come from, and BOTH are unwrapped
@@ -1104,14 +1131,17 @@ export default function BackupSettingsPage() {
         // The same account under the same master password: its master key opens the
         // wrapper. Not so for another account's backup, or one from before a password
         // change or a reset.
-        const { encryptedVaultKey, vaultKeyIv, vaultKeyTag } = backupData;
+        const { encryptedVaultKey, vaultKeyIv, vaultKeyTag, vaultKeyBinding } = backupData;
         const wrapped = Boolean(mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag);
         const masterKey =
           mek && encryptedVaultKey && vaultKeyIv && vaultKeyTag
             ? await backupKeyCandidate(
                 'master-wrapper',
                 () =>
-                  cryptoService.decryptVaultKey(encryptedVaultKey, vaultKeyIv, vaultKeyTag, mek),
+                  openRawVaultKey(
+                    liveWrapperOf({ encryptedVaultKey, vaultKeyIv, vaultKeyTag, vaultKeyBinding }),
+                    mek,
+                  ),
                 liveKey,
               )
             : null;
@@ -1144,12 +1174,6 @@ export default function BackupSettingsPage() {
           });
         }
 
-        // Key material is never part of the restore request, whatever could be opened.
-        delete backupData.encryptedVaultKey;
-        delete backupData.vaultKeyIv;
-        delete backupData.vaultKeyTag;
-        delete backupData.backupEncryption;
-
         // The wrapping keys have no job left: the signature is judged and the
         // backup's vault key recovered. Zeroed now rather than in the `finally`,
         // because a full backup's documents can take a long time to restore.
@@ -1162,35 +1186,42 @@ export default function BackupSettingsPage() {
         // stored. Rows no key opens are dropped, so a partial or foreign backup restores
         // what it can rather than failing wholesale.
         const candidates = restoreCandidates(masterKey, copyKey, liveKey);
+        const rows: Parameters<typeof buildRestorePayload>[1] = {
+          items: undefined,
+          folders: undefined,
+        };
         let filteredCount = 0;
-        if (Array.isArray(backupData.items)) {
+        if (backupData.items) {
           const items = await restorableRows(
             openRestoreItems(backupData.items, candidates),
             (item, fields) => resealRestoredItem(item, fields, liveKey),
           );
-          backupData.items = items.kept;
+          rows.items = items.kept;
           filteredCount = items.dropped;
         }
         let filteredFolderCount = 0;
-        if (Array.isArray(backupData.folders)) {
+        if (backupData.folders) {
           const folders = await restorableRows(
             openRestoreFolders(backupData.folders, candidates),
             (folder, name) => resealRestoredFolder(folder, name, liveKey),
           );
-          backupData.folders = folders.kept;
+          rows.folders = folders.kept;
           filteredFolderCount = folders.dropped;
         }
 
         // Abort if everything was filtered out
-        const hasValidItems = Array.isArray(backupData.items) && backupData.items.length > 0;
-        const hasValidFolders = Array.isArray(backupData.folders) && backupData.folders.length > 0;
-        if (!hasValidItems && !hasValidFolders && filteredCount + filteredFolderCount > 0) {
+        const keptCount = (rows.items ?? []).length + (rows.folders ?? []).length;
+        if (keptCount === 0 && filteredCount + filteredFolderCount > 0) {
           notify({
             title: `All items and folders failed decryption. The backup may use a different encryption key.`,
             type: 'error',
           });
           return;
         }
+
+        // The rows, field by field, with the file's version and date. Neither the keys the
+        // file carries nor anything else it holds is part of the request.
+        const data = buildRestorePayload(backupData, rows);
 
         // The account's vault key is never replaced (the backup rows were
         // re-encrypted to the current key above), so no vault-key adoption and no
@@ -1219,7 +1250,7 @@ export default function BackupSettingsPage() {
             >;
         }>('/backup/restore', {
           conflictStrategy: restoreConflictStrategy,
-          data: JSON.stringify(backupData),
+          data,
           // Every row above is sealed under the live key, captured when
           // the restore started. The server checks this immediately before
           // its first write, so a rotation that commits while a large backup is
@@ -1426,7 +1457,7 @@ export default function BackupSettingsPage() {
       // Encrypt new BWK with new BEK
       const encryptedBWK = await cryptoService.encryptBWK(newBwk, newBek);
 
-      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek);
+      const { copy, vaultKeyVersion } = await sealHeldKeyForBackup(newBwk, typedMek, user.email);
 
       await api.put('/backup/change-password', {
         password: authHash,

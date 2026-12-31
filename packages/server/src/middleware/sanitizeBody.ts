@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { httpErrors } from '@hiprax/errors';
+import { MAX_JSON_DEPTH } from '../utils/jsonStructure.js';
 
 /**
  * MongoDB operator injection and prototype-pollution prevention for request bodies
@@ -10,19 +11,19 @@ import { httpErrors } from '@hiprax/errors';
  * filter judges the keys it is shown and nothing produced later. That is two kinds
  * of mount, and both are required:
  *
- *   1. once at app level, after the global parsers AND after `hppx` (`app.ts`);
- *   2. on every route that brings its OWN parser, straight after it. The global
- *      parser skips those paths (`CUSTOM_BODY_LIMIT_PATHS` in `app.ts`), so the
- *      app-level mount sees an unparsed body there and filters only the query.
+ *   1. once at app level, after the default parsers AND after `hppx` (`app.ts`);
+ *   2. on every route that brings its OWN JSON parser, straight after it. The default
+ *      one skips those paths (`parsesItsOwnJson` in `app.ts`), so the app-level mount
+ *      sees an unparsed body there and filters only the query.
  *
  * Why after `hppx`: it is not only a duplicate-collapser. It EXPANDS dotted and
  * bracketed keys into nested objects, in the query (Express 5's own "simple"
- * parser leaves `folderId[$ne]` as one literal key) and in a urlencoded body (whose
- * parser leaves `email.$ne` as one literal key). Up to hppx 0.4 that expansion
+ * parser leaves `folderId[$ne]` as one literal key) and in a urlencoded body (read
+ * flat as well: `email.$ne` is one literal key). Up to hppx 0.4 that expansion
  * created operators: a filter that ran first passed the flat keys, and `hppx` then
  * turned them into `{ folderId: { $ne: … } }` and `{ email: { $ne: … } }`. Since
  * 0.5 it drops any key whose expanded path has a `$` segment, but operators still
- * reach this point another way (qs-nested urlencoded bodies, JSON, a flat
+ * reach this point another way (JSON, a flat
  * `$where`), so the order stays: this filter runs last.
  *
  * The second kind of mount was missing once too: both 30 MB routes reached their
@@ -53,18 +54,15 @@ import { httpErrors } from '@hiprax/errors';
 
 /**
  * The deepest body (or query), in object and array levels, the filter will walk.
- * A request past it is refused with 400. A query never gets near it in practice:
- * `hppx` refuses one past 20 levels first (`middleware/parameterLimits.ts`).
- *
- * The walk is recursive, and an unbounded one overflowed the stack at 10,000 levels
- * — a 20 KB body, well inside every parser limit — which surfaced as a 500. The
- * deepest body any request schema accepts today is six levels (an import:
- * body → operations → inserts[] → item → passwordHistory[] → entry), so 32 leaves
- * wide room for schemas to grow while keeping the recursion trivially shallow.
+ * A request past it is refused with 400. A JSON body past it is refused earlier, with
+ * the same sentence, before it is parsed (`middleware/jsonStructureGuard.ts`); a query
+ * or a form never gets near it, because `hppx` refuses one past 20 levels first
+ * (`middleware/parameterLimits.ts`). The bound stays for the walk itself: it is
+ * recursive, and an unbounded one overflowed the stack at 10,000 levels, a 20 KB body.
  */
-export const MAX_REQUEST_BODY_DEPTH = 32;
+export const MAX_REQUEST_BODY_DEPTH = MAX_JSON_DEPTH;
 
-const TOO_DEEP_MESSAGE = 'Request body is nested too deeply';
+export const TOO_DEEP_MESSAGE = 'Request body is nested too deeply';
 const QUERY_TOO_DEEP_MESSAGE = 'Request query is nested too deeply';
 
 /** Returned up the walk in place of a value once the bound is passed. */

@@ -55,8 +55,8 @@ import { applyMongoKernelCompat } from './mongoKernelCompat.js';
 
 /**
  * SERVER-121912 — every mongod this file spawns has to have the rseq tunable in its
- * inherited environment or it aborts at startup on a Linux 6.19+ kernel (Ubuntu 26.04
- * and newer). See `scripts/ci/lib/mongo-rseq.mjs` for why, and why it is a merge.
+ * inherited environment or it aborts at startup on Linux kernels 6.19.0 to 7.0.13.
+ * See `scripts/ci/lib/mongo-rseq.mjs` for why, and why it is a merge.
  *
  * It is applied HERE, at module scope, as well as in `tests/setup.ts`, and this is not
  * a live fix: every specialised vitest config in this package (`storage`, `resource`,
@@ -308,13 +308,16 @@ export async function createStandaloneMongo(): Promise<MongoMemoryServer> {
  * by hand. The `withEgressAllowed` wrapper covers the case where THIS is the first
  * mongod of the run (a lazier `setup.ts`, or a file that only uses the helper), so
  * the binary can still be provisioned on a machine that has not cached it.
+ *
+ * `args` are extra mongod arguments, for a block that needs a server parameter only
+ * settable at start (`enableTestCommands`, without which there are no failpoints).
  */
-async function createReplicaSet(): Promise<MongoMemoryReplSet> {
+async function createReplicaSet(args: readonly string[] = []): Promise<MongoMemoryReplSet> {
   return withEgressAllowed(() =>
     withPortRetry((port) =>
       MongoMemoryReplSet.create({
         replSet: { count: 1, storageEngine: 'wiredTiger' },
-        instanceOpts: [{ port, args: [...TEST_JOURNAL_ARGS] }],
+        instanceOpts: [{ port, args: [...TEST_JOURNAL_ARGS, ...args] }],
       }),
     ),
   );
@@ -424,8 +427,18 @@ export async function buildModelIndexes(): Promise<void> {
  * when this block is the last in its file. Making the restore conditional on
  * "is anything left to run" is not possible from inside a hook, and a restore
  * that only happens sometimes is the defect this function exists to remove.
+ *
+ * `connectOptions` reach the borrowed connection only (`monitorCommands`, say, for a
+ * suite that listens to the driver); the restored one is always the plain default.
+ * `args` are extra arguments for the borrowed mongod.
  */
-export function useReplicaSetConnection(options: { timeoutMs?: number } = {}): void {
+export function useReplicaSetConnection(
+  options: {
+    timeoutMs?: number;
+    connectOptions?: mongoose.ConnectOptions;
+    args?: readonly string[];
+  } = {},
+): void {
   // Each call site passes the budget it carried before this helper existed
   // (120 s / 90 s / 60 s), so no block silently got a looser one. The default is
   // the largest of them because a single hook can now contain up to
@@ -440,9 +453,9 @@ export function useReplicaSetConnection(options: { timeoutMs?: number } = {}): v
     if (mongoose.connection.readyState !== 0) {
       await mongoose.disconnect();
     }
-    replSet = await createReplicaSet();
+    replSet = await createReplicaSet(options.args);
     const uri = replSet.getUri();
-    await mongoose.connect(uri);
+    await mongoose.connect(uri, options.connectOptions);
     activeUri = uri;
     await buildModelIndexes();
   }, timeoutMs);

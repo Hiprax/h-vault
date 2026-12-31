@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { findPackageJSON } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 import {
   JSONREPAIR_VERSION,
@@ -40,8 +39,6 @@ import { DOCUMENT_PLAINTEXT_CHUNK_BYTES, documentMetaSchema } from '@hvault/shar
  * The iframe, the port and the deadlines belong to `document-transform.test.ts`;
  * the panel belongs to `components/documents-upload.test.tsx`.
  */
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 /** Ask for both transforms, which is the combination the panel offers first. */
 function request(
@@ -94,13 +91,14 @@ describe('the transform vocabulary', () => {
   it('records tool versions that match the packages actually installed', () => {
     // The provenance is sealed into the encrypted metadata and is the only
     // record of what rewrote a user's bytes. A dependency bump that forgets these
-    // constants makes that record describe software that never ran.
-    const read = (pkg: string): string =>
-      (
-        JSON.parse(
-          readFileSync(path.join(repoRoot, 'node_modules', pkg, 'package.json'), 'utf8'),
-        ) as { version: string }
-      ).version;
+    // constants makes that record describe software that never ran. Found the way an
+    // import finds it, not by a path: a mutation sandbox can lie below the directory
+    // that holds `node_modules`.
+    const read = (pkg: string): string => {
+      const manifest = findPackageJSON(pkg, import.meta.url);
+      if (manifest === undefined) throw new Error(`${pkg} is not installed`);
+      return (JSON.parse(readFileSync(manifest, 'utf8')) as { version: string }).version;
+    };
     expect(JSONREPAIR_VERSION).toBe(read('jsonrepair'));
     expect(PRETTIER_VERSION).toBe(read('prettier'));
   });

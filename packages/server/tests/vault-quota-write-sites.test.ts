@@ -112,9 +112,9 @@ const ACCOUNTED_SITES: Record<string, { count: number; reason: string }> = {
     count: 3,
     reason: 'restore: remaps and clears `parentId` (placement)',
   },
-  'controllers/backupController.ts#restoreUnderRotationLock#Folder.updateOne': {
+  'controllers/backupController.ts#restoreUnderRotationLock#Folder.bulkWrite': {
     count: 1,
-    reason: 'restore: breaks a cycle by unsetting one `parentId` (placement)',
+    reason: 'restore: breaks every folder cycle, unsetting one `parentId` in each (placement)',
   },
   "utils/migrations.ts#removeSearchHash#acquire mongoose.connection.collection('vault_items')": {
     count: 1,
@@ -125,6 +125,11 @@ const ACCOUNTED_SITES: Record<string, { count: number; reason: string }> = {
     count: 1,
     reason: 'migration v5 (F-12), as for vault_items',
   },
+  "utils/migrations.ts#buildListPageIndexes#acquire mongoose.connection.collection('vault_items')":
+    {
+      count: 1,
+      reason: 'migration v8 (SEC-34): builds the list index; it writes no row',
+    },
   "utils/migrations.ts#backfillVaultRowCounters#acquire mongoose.connection.collection('vault_items')":
     {
       count: 1,
@@ -150,11 +155,17 @@ const ACCOUNTED_SITES: Record<string, { count: number; reason: string }> = {
       reason:
         "the rate-limit store's own counter collection, named by a constant (RATE_LIMIT_COLLECTION), never a vault collection",
     },
-  'utils/cascadeDelete.ts#sweepRemainingRows#VaultItem.deleteMany': {
+  'controllers/toolsController.ts#withdrawErasedImport#VaultItem.deleteMany': {
     count: 1,
-    reason: 'account erasure: the counter goes with the user row',
+    reason:
+      'import whose account was erased meanwhile: takes its own rows back; the counter went, or goes, with the user row',
   },
-  'utils/cascadeDelete.ts#sweepRemainingRows#Folder.deleteMany': {
+  'utils/cascadeDelete.ts#deleteRowsOwnedBy#VaultItem.deleteMany': {
+    count: 1,
+    reason:
+      'account erasure, and the hourly sweep of accounts already erased: the counter goes with the user row',
+  },
+  'utils/cascadeDelete.ts#deleteRowsOwnedBy#Folder.deleteMany': {
     count: 1,
     reason: 'account erasure (as above)',
   },

@@ -410,8 +410,13 @@ export function openVersionedDatabase(
   });
 }
 
-function openDatabase(): Promise<IDBDatabase> {
-  return openVersionedDatabase(currentDbName, DB_VERSION, (db) => {
+/** The database that holds one account's copy. */
+async function accountDbName(userId: string): Promise<string> {
+  return `${DB_NAME_PREFIX}-${await deriveUserHash(userId)}`;
+}
+
+function openDatabase(name: string): Promise<IDBDatabase> {
+  return openVersionedDatabase(name, DB_VERSION, (db) => {
     if (!db.objectStoreNames.contains(ITEMS_STORE)) {
       db.createObjectStore(ITEMS_STORE, { keyPath: '_id' });
     }
@@ -433,10 +438,13 @@ function openDatabase(): Promise<IDBDatabase> {
  * the connection however it ends. `db` is still unset when the open itself was
  * refused, and `classifyError` reads that as "no connection to blame".
  */
-async function withDatabase<T>(work: (db: IDBDatabase) => Promise<T>): Promise<T> {
+async function withDatabase<T>(
+  work: (db: IDBDatabase) => Promise<T>,
+  name = currentDbName,
+): Promise<T> {
   let db: IDBDatabase | undefined;
   try {
-    db = await openDatabase();
+    db = await openDatabase(name);
     return await work(db);
   } catch (error) {
     throw classifyError(error, db);
@@ -487,6 +495,17 @@ async function replaceStoreContents(
   await transactionSettled(metaTx);
 }
 
+/** Empties the database called `name`. */
+function clearDatabase(name: string): Promise<void> {
+  return withDatabase((db) => {
+    const tx = db.transaction([ITEMS_STORE, FOLDERS_STORE, META_STORE], 'readwrite');
+    tx.objectStore(ITEMS_STORE).clear();
+    tx.objectStore(FOLDERS_STORE).clear();
+    tx.objectStore(META_STORE).clear();
+    return transactionSettled(tx);
+  }, name);
+}
+
 /** Every row of `storeName`. */
 function readAllRows<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
   const store = db.transaction(storeName).objectStore(storeName);
@@ -499,17 +518,13 @@ function readAllRows<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
 
 export const offlineCache = {
   /**
-   * Set the current user for database scoping. Must be called after login
-   * (before any cache reads/writes) to ensure data isolation between users.
+   * Set the current user for database scoping. Must be called at a sign-in AND at an
+   * unlock (a page reload keeps the session and forgets this), before any cache
+   * reads/writes, to ensure data isolation between users.
    * When userId is null (logged out), resets to the default unscoped DB name.
    */
   async setUser(userId: string | null): Promise<void> {
-    if (userId) {
-      const hash = await deriveUserHash(userId);
-      currentDbName = `${DB_NAME_PREFIX}-${hash}`;
-    } else {
-      currentDbName = DB_NAME_PREFIX;
-    }
+    currentDbName = userId ? await accountDbName(userId) : DB_NAME_PREFIX;
   },
 
   /** Cache all vault items (replaces existing cache) */
@@ -550,14 +565,17 @@ export const offlineCache = {
     });
   },
 
-  /** Clear all cached data */
-  clear(): Promise<void> {
-    return withDatabase((db) => {
-      const tx = db.transaction([ITEMS_STORE, FOLDERS_STORE, META_STORE], 'readwrite');
-      tx.objectStore(ITEMS_STORE).clear();
-      tx.objectStore(FOLDERS_STORE).clear();
-      tx.objectStore(META_STORE).clear();
-      return transactionSettled(tx);
-    });
+  /**
+   * Clear all cached data: of the account `userId` whatever the current scope is, since a
+   * sign-out from the lock screen of a reloaded page never set one, else of the scope.
+   * The unnamed database goes with it: versions up to 0.23.2 wrote there after a reload.
+   * A refusal of one does not stop the other, and is still reported.
+   */
+  async clear(userId?: string | null): Promise<void> {
+    const name = userId ? await accountDbName(userId) : currentDbName;
+    const cleared = await Promise.allSettled(
+      [...new Set([name, DB_NAME_PREFIX])].map(clearDatabase),
+    );
+    for (const result of cleared) if (result.status === 'rejected') throw result.reason;
   },
 };

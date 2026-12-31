@@ -55,6 +55,7 @@ vi.mock('../src/services/health/healthResultsDb', () => ({ clearHealthResults: v
 import { LoginPage } from '../src/components/auth/LoginPage';
 import { UnlockScreen } from '../src/components/auth/UnlockScreen';
 import { ProtectedRoute } from '../src/components/layout/ProtectedRoute';
+import { loadVaultKeyFloor } from '../src/lib/lazyVaultKeyFloor';
 import { advanceSessionEpoch, sessionEpoch } from '../src/lib/sessionEpoch';
 import { SessionOwnershipError } from '../src/lib/sessionOwnership';
 import { getApiErrorMessage } from '../src/lib/utils';
@@ -84,6 +85,7 @@ import {
 } from '../src/services/api/refreshLock';
 import { accessTokenFor, accessTokenWith } from './support/accessTokens';
 import { FakeLocks } from './support/fakeLocks';
+import { loadBeforeTests } from './support/loadBeforeTests';
 import { held, type Held } from './support/restoringSession';
 
 const LOGOUT_EVENT_KEY = '__hv_logout_event';
@@ -183,7 +185,7 @@ function unlockedAs(user: typeof ALICE, accessToken: string | null = accessToken
     isLocked: false,
     vaultKey: ALICE_VAULT_KEY,
     mek: ALICE_MEK,
-    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't' },
+    encryptedVaultKeyData: { encrypted: 'e', iv: 'i', tag: 't', binding: undefined },
   });
 }
 
@@ -283,6 +285,8 @@ async function logoutEventOf(user: typeof ALICE): Promise<string> {
   sent = [];
   return value;
 }
+
+loadBeforeTests(loadVaultKeyFloor);
 
 beforeEach(() => {
   sent = [];
@@ -2248,7 +2252,7 @@ describe('sign-in, sign-out and refresh take turns', () => {
     await refresh.reached;
     if (taken) {
       // The next in line gets it the moment the renewal gives it back, and keeps it.
-      void locks.manager.request('any', {}, () => new Promise(() => {}));
+      void locks.manager.request('hv-token-refresh', {}, () => new Promise(() => {}));
     }
     await vi.advanceTimersByTimeAsync(3_500);
     refresh.answer(token(accessTokenFor(ALICE.userId, 2)));

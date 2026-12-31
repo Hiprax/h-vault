@@ -39,6 +39,7 @@ import {
   mongoshExecArgs,
   parseComposePs,
   parseProvisionLog,
+  pickScratchSubnets,
   portExposureVerdict,
   publishedPorts,
   renderEnvFile,
@@ -104,8 +105,8 @@ const healthyStack = (): Record<string, unknown>[] => [
     Service: 'hvault-nginx',
     Publishers: [
       { URL: '127.0.0.1', PublishedPort: 18080, TargetPort: 8080, Protocol: 'tcp' },
-      // A container-side port with no host binding: Compose lists it, but
-      // nothing on the host can reach it, so it must not count as published.
+      // A container-side port with no host binding: Compose lists it, but no
+      // address of the host answers for it, so it must not count as published.
       { URL: '', PublishedPort: 0, TargetPort: 8080, Protocol: 'tcp' },
     ],
   }),
@@ -289,7 +290,16 @@ describe('the port-exposure differential', () => {
   const label = 'MongoDB';
 
   it('passes when the port refuses a connection after the stack is up', () => {
-    expect(portExposureVerdict({ port, label, before: 'refused', after: 'refused' }).ok).toBe(true);
+    // The detail says what was probed, the loopback address, and no more: a host
+    // running Docker as root still reaches a container on its own address.
+    expect(portExposureVerdict({ port, label, before: 'refused', after: 'refused' })).toEqual({
+      port,
+      label,
+      ok: true,
+      before: 'refused',
+      after: 'refused',
+      detail: 'nothing answers on 127.0.0.1:27017 (refused)',
+    });
   });
 
   it('fails when a port that was free before `up` answers afterwards', () => {
@@ -307,8 +317,10 @@ describe('the port-exposure differential', () => {
     expect(verdict.detail).toContain('host process already held this port');
   });
 
-  it('treats a filtered port as not reachable', () => {
-    expect(portExposureVerdict({ port, label, before: 'refused', after: 'timeout' }).ok).toBe(true);
+  it('passes a port that gives no answer at all, and says that this is what it saw', () => {
+    const verdict = portExposureVerdict({ port, label, before: 'refused', after: 'timeout' });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.detail).toBe('nothing answers on 127.0.0.1:27017 (timeout)');
   });
 });
 
@@ -463,9 +475,20 @@ describe('the scratch stack environment (the drill and the release smoke test)',
     expect(() => scratchStackEnvironment({ ...options, httpPort: 18090.5 })).toThrow(
       /unprivileged port/,
     );
-    expect(() => scratchStackEnvironment({ ...options, edgeSubnet: '10.0.0.0/24' })).toThrow(
-      /172\.31\.x\.0\/24/,
-    );
+    for (const subnet of [
+      '10.0.0.0/24',
+      '172.32.244.0/24',
+      '172.31.256.0/24',
+      '172.31.244.0/16',
+      '172.31.244.1/24',
+    ]) {
+      expect(() => scratchStackEnvironment({ ...options, edgeSubnet: subnet })).toThrow(
+        /172\.31\.x\.0\/24/,
+      );
+      expect(() => scratchStackEnvironment({ ...options, dataSubnet: subnet })).toThrow(
+        /172\.31\.x\.0\/24/,
+      );
+    }
     expect(() => scratchStackEnvironment({ ...options, dataSubnet: options.edgeSubnet })).toThrow(
       /must differ/,
     );
@@ -475,6 +498,79 @@ describe('the scratch stack environment (the drill and the release smoke test)',
     expect(() => scratchStackEnvironment({ ...options, imageTag: '' })).toThrow(
       /not a valid image tag/,
     );
+  });
+
+  /**
+   * Docker refuses to create a network that overlaps an existing one, so a
+   * drill with two fixed ranges is red on any host where another project's
+   * network happens to cover them, and says nothing about this stack.
+   */
+  describe('the two ranges of a scratch stack', () => {
+    const usual = { edgeSubnet: '172.31.244.0/24', dataSubnet: '172.31.245.0/24' };
+
+    it('are the usual pair on a host where nothing holds them', () => {
+      expect(pickScratchSubnets([])).toEqual(usual);
+      // Its neighbours, a real deployment's pair, an IPv6 network, a network
+      // without a range: none of them overlaps.
+      expect(
+        pickScratchSubnets([
+          '172.31.243.0/24',
+          '172.31.246.0/24',
+          '172.31.240.0/24',
+          '172.31.241.0/24',
+          '172.30.0.0/16',
+          'fd00:beef::/64',
+          '',
+        ]),
+      ).toEqual(usual);
+    });
+
+    it('step aside, one at a time, for whatever overlaps them', () => {
+      const next = { edgeSubnet: '172.31.245.0/24', dataSubnet: '172.31.248.0/24' };
+      // The same range, a smaller one inside it, and an interface's own address.
+      expect(pickScratchSubnets(['172.31.244.0/24'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.244.128/25'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.244.7/32'])).toEqual(next);
+      expect(pickScratchSubnets(['172.31.245.1/24'])).toEqual({
+        edgeSubnet: '172.31.244.0/24',
+        dataSubnet: '172.31.248.0/24',
+      });
+    });
+
+    it('leave 172.31 altogether when another network covers all of it', () => {
+      const elsewhere = { edgeSubnet: '10.231.244.0/24', dataSubnet: '10.231.245.0/24' };
+      expect(pickScratchSubnets(['172.31.0.0/16'])).toEqual(elsewhere);
+      // The same network as its bridge interface reports it.
+      expect(pickScratchSubnets(['172.31.0.1/16'])).toEqual(elsewhere);
+      expect(pickScratchSubnets(['172.16.0.0/12', '10.0.0.0/8'])).toEqual({
+        edgeSubnet: '192.168.244.0/24',
+        dataSubnet: '192.168.245.0/24',
+      });
+    });
+
+    it('are always a pair the stack accepts, never the release smoke test’s or a default one', () => {
+      const taken: string[] = [];
+      const reserved = ['240', '241', '246', '247'].map((third) => `172.31.${third}.0/24`);
+      let picks = 0;
+      const pickAll = () => {
+        for (;;) {
+          const pair = pickScratchSubnets(taken);
+          expect(scratchStackEnvironment({ ...options, ...pair })).toMatchObject({
+            HVAULT_EDGE_SUBNET: pair.edgeSubnet,
+            HVAULT_DATA_SUBNET: pair.dataSubnet,
+          });
+          for (const subnet of [pair.edgeSubnet, pair.dataSubnet]) {
+            expect([...taken, ...reserved]).not.toContain(subnet);
+            taken.push(subnet);
+          }
+          picks += 1;
+        }
+      };
+      // It ends only by saying that nothing is left, never by reusing a range.
+      expect(pickAll).toThrow(/no two free ranges/);
+      // Eight ranges in each of the three blocks, two for every stack.
+      expect(picks).toBe(12);
+    });
   });
 });
 
@@ -987,19 +1083,16 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
   });
 
   it('refuses a probe that was answered by anything other than the asset itself', () => {
-    // The half of the asset check that can pass on nothing, and it can pass on
-    // nothing in two different shapes — one per gate, both of them reachable.
+    // The half of the asset check that can pass on nothing, in two shapes.
     //
-    // Under Express (`test:smoke`) a path with no file behind it does NOT 404:
-    // `express.static` falls through and `app.ts`'s SPA catch-all answers 200
-    // with index.html, carrying the application's own CORS origin and helmet's
-    // same-origin CORP — which is EXACTLY what `appAssetProblems` is asked to
-    // expect for `/assets/`. So the header check alone reports a clean pass over
-    // a response that is not the bundle.
+    // A path with no file behind it is a 404 from Express, for both gates, and that
+    // answer carries the application's own CORS origin and helmet's same-origin CORP,
+    // which is EXACTLY what the smoke gate asks `appAssetProblems` to expect for
+    // `/assets/`. So there the header check alone reports a clean pass over a response
+    // that is not the bundle.
     //
-    // Under Nginx (`test:deploy`) `/assets/` is served from disk, so the same
-    // request can be a real 404 — and a 404 carries neither header, which is a
-    // clean pass for the very same negative.
+    // Without `refuseMissingAsset` the same request falls through to `app.ts`'s SPA
+    // catch-all: 200 with index.html and the same two headers.
     //
     // Status and content type together are the only thing that tells either from
     // the asset, which is why both live in one helper rather than one in each
@@ -1018,7 +1111,7 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
       assetResponseProblems('/sandbox-assets/sandbox-abc.css', respond(200, 'text/css')),
     ).toEqual([]);
 
-    // The SPA shell, 200 and all. This is the Express shape.
+    // The SPA shell, 200 and all: the shape a missing refusal has.
     const shell = assetResponseProblems(
       '/assets/main-abc.js',
       respond(200, 'text/html; charset=UTF-8'),
@@ -1026,7 +1119,7 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
     expect(shell).toHaveLength(1);
     expect(shell[0]).toContain('HTML document');
 
-    // The Nginx shape, reported as the status alone: "it answered 404" already
+    // The 404, reported as the status alone: "it answered 404" already
     // says everything there is to say about the body, so a second complaint about
     // its content type would be noise in a failure report.
     expect(assetResponseProblems('/assets/main-abc.js', respond(404, 'text/html'))).toEqual([
@@ -1034,8 +1127,8 @@ describe('the gate-side restatement of the sandbox serving contract', () => {
     ]);
 
     // AND THE LIMIT OF THE CHECK, pinned so it reads as a decision. Only an HTML
-    // answer is refused, because that is the one shape a path with no file behind
-    // it actually takes; a 200 with no content type at all is accepted. Refusing
+    // answer is refused, because that is the one successful answer a path with no
+    // file behind it could get; a 200 with no content type at all is accepted. Refusing
     // that too would be a rule with no measured failure behind it, and the cost
     // of getting it wrong is a release gate that fails on a proxy rather than on
     // this application.

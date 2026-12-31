@@ -24,6 +24,18 @@ export const TRUSTED_DEVICE_COOKIE_NAME = 'trustedDevice';
 export const DEVICE_PROOF_COOKIE_NAME = '__hv_device';
 
 /**
+ * The largest body the default parsers accept, JSON and urlencoded alike.
+ *
+ * They run on every request, before sign-in and before any rate limiter, so this is
+ * what a stranger can make the process hold at a time. The largest legal body on any
+ * route that relies on them is a stored document's metadata, about 50 KB
+ * (`tests/default-body-limit.test.ts` computes it from the schemas). A route that
+ * needs more brings its own parser, behind sign-in and a counted slot
+ * (`middleware/accountBodyAdmission.ts`, `middleware/largeBodyAdmission.ts`).
+ */
+export const DEFAULT_BODY_LIMIT_BYTES = 64 * 1024;
+
+/**
  * Hard ceiling, in bytes, on the body of a single HIBP Pwned Passwords range
  * response (`utils/hibp.ts`). Applied as BOTH `maxContentLength` and
  * `maxBodyLength` on the outbound `axios` call. It is one of the two outbound
@@ -138,3 +150,13 @@ export const MAX_UPDATE_NOTIFY_EMAILS = 10;
  * one to the client.
  */
 export const SESSION_INVALID_MESSAGE = 'Invalid or expired token';
+
+/**
+ * What a change is told when a reset or another change replaced the credential it
+ * had proved: a master-password change, and the two writes that store the backup key.
+ * NOT the wrong-proof sentence: the proof was right when it was checked, and the
+ * client treats that sentence as a typo.
+ */
+export const CREDENTIAL_MOVED_MESSAGE =
+  'Your master password was changed or reset elsewhere while this change was being saved, so ' +
+  'this change was not applied. Sign in with the newer password.';

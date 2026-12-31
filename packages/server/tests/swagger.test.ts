@@ -6,6 +6,7 @@ import request from 'supertest';
 import { z } from 'zod';
 import * as sharedSchemas from '@hvault/shared';
 import {
+  LARGE_JSON_BODY_LIMIT_BYTES,
   bulkReEncryptSchema,
   APP_VERSION,
   backupChangePasswordSchema,
@@ -19,12 +20,16 @@ import {
   MAX_VAULT_KEY_IV_LENGTH,
   MAX_VAULT_KEY_TAG_LENGTH,
   MAX_WRAPPED_VAULT_KEY_LENGTH,
+  registerSchema,
+  resetPasswordSchema,
   restoreBackupSchema,
   updateFolderSchema,
   updateVaultItemSchema,
 } from '@hvault/shared';
 import app from '../src/app.js';
 import { swaggerSpec } from '../src/config/swagger.js';
+import { MAX_JSON_DEPTH } from '../src/utils/jsonStructure.js';
+import { ACCOUNT_JSON_BODY_LIMIT_BYTES } from '../src/middleware/accountBodyAdmission.js';
 import { warnIfSwaggerEnabledInProduction } from '../src/utils/swaggerWarning.js';
 import { rowLimitMessage } from '../src/utils/vaultQuota.js';
 import { User } from '../src/models/User.js';
@@ -233,6 +238,16 @@ describe('API Documentation', () => {
       const description = paths['/user/sessions']?.['get']?.description ?? '';
       expect(description).toContain('newest first');
       expect(description).toContain('expired is not listed');
+    });
+
+    it('the register operation promises one answer, and says which later step tells a new address', () => {
+      const paths = swaggerSpec.paths as Record<string, Record<string, { description?: string }>>;
+      const description = paths['/auth/register']?.['post']?.description ?? '';
+      expect(description).toContain(
+        'this answer does not tell a registered address from a new one (a later sign-in with the chosen password can: only a new address is asked to verify it)',
+      );
+      // Neither may it promise more than that.
+      expect(description).not.toMatch(/prevents? .*enumeration/i);
     });
 
     it('the account deletion says what goes, what it needs, and whose cookie it leaves alone', () => {
@@ -900,7 +915,7 @@ describe('API Documentation', () => {
   });
 });
 
-describe('the documented rate limits', () => {
+describe('what the documentation says of every route', () => {
   const paths = swaggerSpec.paths as Record<
     string,
     Record<string, { responses?: Record<string, unknown> } | undefined>
@@ -934,6 +949,84 @@ describe('the documented rate limits', () => {
     expect(missing429).toEqual([]);
     // Vacuity guard: the route table really does carry limited routes.
     expect(limited.length).toBeGreaterThan(40);
+  });
+
+  it.each([
+    ['parseAccountJsonBody', ACCOUNT_JSON_BODY_LIMIT_BYTES, 4],
+    ['parseLargeJsonBody', LARGE_JSON_BODY_LIMIT_BYTES, 2],
+  ])(
+    'names the size limit (413) and the encodings refused (415) on every route behind %s',
+    (parser, limitBytes, routes) => {
+      // Both refusals come before any schema, so nothing else in the document hints at
+      // them. The limit is read from the parser: a route given the other group's text
+      // would tell its clients a limit fifteen times off.
+      const readers = ROUTE_TABLE.filter((row) => row.chain?.includes(parser));
+      const limit = `larger than ${String(limitBytes / (1024 * 1024))} MB`;
+      const wrong = readers
+        .filter((row) => {
+          const responses = (paths[specPathOf(row.path)]?.[row.method]?.responses ?? {}) as Record<
+            string,
+            { description?: string } | undefined
+          >;
+          return (
+            responses['413']?.description?.includes(limit) !== true ||
+            responses['415']?.description?.includes('not UTF-8') !== true
+          );
+        })
+        .map((row) => `${row.method.toUpperCase()} ${specPathOf(row.path)}`);
+
+      expect(wrong).toEqual([]);
+      expect(readers).toHaveLength(routes);
+    },
+  );
+
+  it('names, in the shared 400, every refusal the body scan makes before validation', () => {
+    const { ValidationError } = (
+      swaggerSpec.components as { responses: Record<string, { description: string }> }
+    ).responses;
+    expect(ValidationError?.description).toContain(
+      `nested more than ${String(MAX_JSON_DEPTH)} levels deep`,
+    );
+    expect(ValidationError?.description).toContain('too many objects, arrays or values');
+    expect(ValidationError?.description).toContain('named by a number');
+  });
+
+  it('declares the sign-out flag of the 2FA set-up as sent only when it is false', () => {
+    // A client that read `true` here would wait for a field that success never carries.
+    const answer = paths['/user/2fa/verify']?.['post']?.responses?.['200'] as {
+      content: {
+        'application/json': {
+          schema: { properties: { data: { properties: Record<string, unknown> } } };
+        };
+      };
+    };
+    const { data } = answer.content['application/json'].schema.properties;
+    expect(data.properties['otherSessionsEnded']).toMatchObject({ type: 'boolean', enum: [false] });
+  });
+
+  it('sends a reader only to operations that exist', () => {
+    // A sentence such as "send it through PUT /backup/change-password" is an
+    // instruction; with the wrong method it leads to a 404.
+    const texts: string[] = [];
+    JSON.stringify(swaggerSpec, (_key, value: unknown) => {
+      if (typeof value === 'string') texts.push(value);
+      return value;
+    });
+    const mentioned = texts
+      .flatMap((text) => [
+        ...text.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)`? `?(\/[\w/{}:-]*[\w}])/g),
+      ])
+      .map(([, method, path]) => ({
+        method: method!.toLowerCase(),
+        path: path!.replace(/^\/api\/v1/, '').replace(/:(\w+)/g, '{$1}'),
+      }));
+    const unknown = mentioned
+      .filter(({ method, path }) => paths[path]?.[method] === undefined)
+      .map(({ method, path }) => `${method.toUpperCase()} ${path}`);
+
+    expect(unknown).toEqual([]);
+    // Vacuity guard: the document really does send its readers from route to route.
+    expect(mentioned.length).toBeGreaterThan(10);
   });
 });
 
@@ -1138,6 +1231,79 @@ describe('the answers the documentation names beyond the happy path', () => {
     expect(properties['data']?.type).toBe('string');
   });
 
+  /**
+   * A wrapped vault key is sent with its IV in the plain field, or, when it is bound,
+   * with its IV inside the binding: neither field alone can be called required, and the
+   * ciphertext and tag always are. The lists are held to what the schemas refuse, so a
+   * field that stops being sent in one of the forms cannot stay required on paper.
+   */
+  const CREDENTIALS = { currentAuthHash: 'h', newAuthHash: 'n' };
+  const NEW_KEY = { newEncryptedVaultKey: 'k', newVaultKeyTag: 't' };
+  it.each([
+    [
+      'RegisterRequest',
+      registerSchema,
+      'vaultKey',
+      {
+        email: 'a@example.com',
+        authHash: 'h',
+        encryptedVaultKey: 'k',
+        vaultKeyTag: 't',
+        kdfIterations: 600_000,
+        kdfAlgorithm: 'PBKDF2-SHA256',
+      },
+      [],
+    ],
+    [
+      'ResetPasswordRequest',
+      resetPasswordSchema,
+      'newVaultKey',
+      { token: 'token', email: 'a@example.com', newAuthHash: 'n', ...NEW_KEY },
+      // Its own description says that it is required, and why the list does not.
+      ['email'],
+    ],
+    [
+      'ChangePasswordRequest',
+      changePasswordSchema,
+      'newVaultKey',
+      { ...CREDENTIALS, ...NEW_KEY },
+      [],
+    ],
+    [
+      'BulkReEncryptRequest',
+      bulkReEncryptSchema,
+      'newVaultKey',
+      { authHash: 'h', items: [], ...NEW_KEY },
+      [],
+    ],
+  ] as const)(
+    '%s requires on paper what the server requires of a wrapped key in both of its forms',
+    (component, schema, key, common, describedInstead) => {
+      const refusedWithout = (wrapperIv: Record<string, unknown>): string[] => {
+        const body: Record<string, unknown> = { ...common, ...wrapperIv };
+        expect(schema.safeParse(body).success).toBe(true);
+        return Object.keys(body).filter((field) => {
+          const { [field]: _omitted, ...rest } = body;
+          return !schema.safeParse(rest).success;
+        });
+      };
+      const plain = refusedWithout({ [`${key}Iv`]: 'iv' });
+      const bound = refusedWithout({
+        [`${key}Binding`]: { epochId: 'e'.repeat(22), generation: 1, iv: 'iv' },
+      });
+      // Each form needs its own place for the IV, so neither place is in the list.
+      expect(plain).toContain(`${key}Iv`);
+      expect(bound).toContain(`${key}Binding`);
+
+      const documented = (
+        swaggerSpec.components as { schemas: Record<string, { required?: string[] }> }
+      ).schemas[component]?.required;
+      expect([...(documented ?? []), ...describedInstead].sort()).toEqual(
+        plain.filter((field) => bound.includes(field)).sort(),
+      );
+    },
+  );
+
   it('documents the live wrapped vault key verify-unlock answers with, and keeps its other answers', () => {
     // The unlock derives the vault key from this `data`, so a client author must
     // be told it is there and what it holds. The openapi gate's snapshot predates
@@ -1191,13 +1357,20 @@ describe('the answers the documentation names beyond the happy path', () => {
       minLength: 1,
       maxLength: MAX_VAULT_KEY_TAG_LENGTH,
     });
+    // A bound wrapper opens only with its binding, so the answer has to name it; an
+    // unbound one has none, which is why it is not `required` above.
+    expect(result?.properties?.['vaultKeyBinding']).toMatchObject({
+      type: 'object',
+      required: ['epochId', 'generation'],
+    });
     expect(result?.properties?.['vaultKeyVersion']).toMatchObject({ type: 'integer', minimum: 0 });
     expect(result?.properties?.['vaultKeyVersion']?.['description']).toMatch(/generation/);
     expect(result?.description).toMatch(/current wrapped vault key/);
 
     // Every other answer the handler can give is still documented: the 404 is a
-    // deleted account, which this route still throws.
-    expect(Object.keys(responses).sort()).toEqual(['200', '400', '401', '404', '429']);
+    // deleted account, which this route still throws, and the 409 a client too old to open
+    // a bound wrapper.
+    expect(Object.keys(responses).sort()).toEqual(['200', '400', '401', '404', '409', '429']);
     // And the account deletion, which shares the reauthentication answers, still
     // only acknowledges.
     expect(paths['/user']?.['delete']?.responses?.['200']).toEqual({

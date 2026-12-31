@@ -65,8 +65,8 @@ const BASELINE = path.join(repoRoot, 'scripts', 'ci', 'trivy-baseline.json');
 //
 //   * `hvault-db` IS built here (docker/mongo.Dockerfile adds a key-file
 //     entrypoint to mongo:8.0), so it is built — but `scan: false`, because the
-//     findings would be mongo:8.0's and there is nothing this repository can do
-//     about them.
+//     findings would be mongo:8.0's, and the remedy this repository uses for them
+//     is to move that pin (CONTRIBUTING, "The four base images").
 //   * `hvault-s3` (the object storage engine) is absent altogether, and
 //     deliberately: it is pulled by digest and never built, and it ships as a
 //     single static binary in a scratch-style image with no OS package inventory

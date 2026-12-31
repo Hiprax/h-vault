@@ -443,7 +443,12 @@ export async function sendPasswordResetEmail(email: string, token: string): Prom
 }
 
 /**
- * Sends a notification to an existing user that someone attempted to register with their email.
+ * Tells an address that already has an account that someone tried to register it again.
+ *
+ * The account may never have been verified, so it may be one a stranger created here
+ * with a password only they know. The text therefore calls nothing secure and speaks to
+ * both readers: the owner, who must not be sent into a reset (it costs the vault key),
+ * and somebody who never signed in to it, for whom a reset is the way to take it over.
  *
  * @param email  The recipient address.
  */
@@ -457,8 +462,14 @@ export async function sendRegistrationAttemptEmail(email: string): Promise<Email
     <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
       <h2 style="color: #1a1a1a;">Registration attempt detected</h2>
       <p style="color: #4a4a4a; line-height: 1.6;">
-        Someone attempted to create a new H-Vault account using your email address.
-        If this was you, you already have an account. You can log in using the button below.
+        Someone tried to create a new H-Vault account with your email address. This address
+        already has an account, and the attempt changed nothing about it.
+      </p>
+      <p style="color: #4a4a4a; line-height: 1.6;">
+        <strong>If you use this account,</strong> you have nothing to do. Do not reset your password
+        because of this email: a reset gives the account a new vault key, and what you saved before
+        it no longer opens. If you set up encrypted backups before, your backup password may let you
+        recover it afterwards in Settings.
       </p>
       <div style="text-align: center; margin: 32px 0;">
         <a href="${loginUrl}"
@@ -467,10 +478,9 @@ export async function sendRegistrationAttemptEmail(email: string): Promise<Email
         </a>
       </div>
       <p style="color: #6b6b6b; font-size: 14px; line-height: 1.6;">
-        If you did not attempt to register, you can safely ignore this email. Your account is secure.
-      </p>
-      <p style="color: #6b6b6b; font-size: 14px; line-height: 1.6;">
-        If you have forgotten your password, you can reset it from the login page.
+        <strong>If you have never signed in to this account,</strong> even if you just tried to
+        register, somebody else may have used your address and chosen the password. Choose "Forgot
+        password?" on the sign-in page to set one that only you know.
       </p>
       <hr style="border: none; border-top: 1px solid #e5e5e5; margin: 24px 0;">
       <p style="color: #9a9a9a; font-size: 12px;">H-Vault &mdash; Your passwords, secured.</p>

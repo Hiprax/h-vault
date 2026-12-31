@@ -215,32 +215,32 @@ export const RESOURCE_BUDGETS = {
   },
   documentsListVolume: {
     /**
-     * Observed 650-683 ms over five runs for twenty-five pages of two hundred
-     * rows. An order-of-magnitude ceiling: the regression this scenario exists to
-     * catch costs 1,875 ms, which is only 2.7x the observed maximum, so duration
-     * cannot be the thing that catches it. `deliveredFraction` is.
+     * Observed 651-845 ms over five runs for twenty-five pages of two hundred
+     * rows. An order-of-magnitude ceiling: the regressions this scenario exists to
+     * catch take 334-1,350 ms, inside or near the good band, so duration cannot be
+     * the thing that catches them. `deliveredFraction` is.
      */
     durationMs: 6_000,
     /**
-     * Observed 24.2-31.2 MB. A SANITY ceiling, and honestly labelled as one: the
-     * measured regression grows RSS by 39.4 MB, which is 1.26x the observed
-     * maximum and inside the band's own spread, so this number cannot see it
-     * either. A page is a page whether it was sliced in mongod or in the handler,
-     * and the account is only five megabytes on disk. What this catches is a
-     * handler that started holding the whole account across the walk.
+     * Observed 14.4-16.6 MB. A SANITY ceiling, and honestly labelled as one: a page
+     * sorted from whole rows grows RSS by 19.4-29.1 MB, which this number cannot see.
+     * It does see a handler that builds the whole account per page (169.5-206.3 MB).
      */
     rssGrowthMb: 90,
     /**
-     * THE ONE WITH TEETH, and deterministic. `metrics.document.returned` divided
-     * by the account's row count. Measured at 1.01 in FIVE out of five runs — 5,050
-     * documents for a 5,000-row account, which is two hundred rows plus the count's
-     * single aggregation row plus the authenticating user lookup, times twenty-five
-     * pages — against 25.01 in three out of three with `sendDocumentPage`'s
-     * `.skip().limit()` replaced by a full read and a JavaScript slice. The ceiling
-     * is 2.0 rather than 1.1 because the exact figure depends on the driver's batch
-     * behaviour and on how many round trips authentication costs, neither of which
-     * is this application's contract; what IS the contract is that a page costs one
-     * page, not one account.
+     * THE ONE WITH TEETH, and deterministic. The documents mongod READ
+     * (`metrics.queryExecutor.scannedObjects`; the key's name dates from when this
+     * counted the ones it returned) divided by the account's row count. Measured at
+     * 1.005 in FIVE out of five runs: 5,025 documents for a 5,000-row account, which
+     * is every row once plus the authenticating user lookup of each of the twenty-five
+     * pages. The regressions it stands against, three out of three runs each: 25.005
+     * for the code before the page was read in two steps (no index carried its order, so
+     * every page read the whole list; it RETURNED only the page, and so was invisible to
+     * a count of documents returned), the same for a full read sliced in JavaScript, and
+     * 13.005 for one query over whole rows even with the list's index. The ceiling is 2.0
+     * rather than 1.1 because how many round trips authentication costs is not this
+     * application's contract; what IS the contract is that a page costs one page, not
+     * one account.
      */
     deliveredFraction: 2.0,
   },
@@ -258,14 +258,17 @@ export const RESOURCE_BUDGETS = {
     rssGrowthMb: 150,
   },
   vaultListVolume: {
-    /** Observed 3,893-4,058 ms over three runs (the old path took the same). Catches a hang. */
+    /** Observed 1,110-1,803 ms over twenty runs (3,893-4,058 before 2026-12-29). Catches a hang. */
     durationMs: 40_000,
     /**
      * Both bands measured (2026-09-29), each page ~90 MB. The code before F-25 (a page
      * built as a lean array, a string and a buffer) grew the process by 241.1-258.3 MB
      * over two runs; the page serialized from the cursor, 16 rows per driver batch,
-     * by 70.9-92.1 MB over three. 170 MB sits 1.85x above the highest good run and
-     * 0.7x below the lowest bad one.
+     * by 70.9-92.1 MB over three. Read four rows per query (2026-12-29) the walk takes
+     * a third of the time and grows by 33.4-158.5 MB over twenty runs, median 109.5:
+     * the same garbage in a third of the time, with the peak where it was (401-455 MB,
+     * against 373-503 MB for the 16-row cursor on the same machine that day). 170 MB
+     * sits 1.07x above the highest good run and 0.7x below the lowest bad one.
      */
     rssGrowthMb: 170,
   },
@@ -304,8 +307,10 @@ export const NOISE_BAND = {
     // recorded for its extreme does not re-centre a sample.
     'documents-part-upload.durationMs': { min: 790, median: 803, max: 809, spreadPct: 2.4 },
     'documents-part-upload.rssGrowthMb': { min: 82.28, median: 85.32, max: 86.39, spreadPct: 4.8 },
-    'documents-list-volume.durationMs': { min: 650, median: 657, max: 683, spreadPct: 5.0 },
-    'documents-list-volume.rssGrowthMb': { min: 24.19, median: 28.2, max: 31.2, spreadPct: 24.9 },
+    // Re-measured 2026-12-29 with the page read in two steps (48 cores, 755 GB, the
+    // file alone): five runs.
+    'documents-list-volume.durationMs': { min: 651, median: 674, max: 845, spreadPct: 28.8 },
+    'documents-list-volume.rssGrowthMb': { min: 14.39, median: 15.07, max: 16.6, spreadPct: 14.7 },
     // The two F-25 scenarios, measured 2026-09-29 on the same host, three runs each of
     // the scenario files alone (one per forked worker, nothing else running).
     'backup-download-concurrency.durationMs': {
@@ -320,8 +325,9 @@ export const NOISE_BAND = {
       max: 51.72,
       spreadPct: 772.0,
     },
-    'vault-list-volume.durationMs': { min: 3893, median: 3975, max: 4058, spreadPct: 4.2 },
-    'vault-list-volume.rssGrowthMb': { min: 70.88, median: 81.34, max: 92.14, spreadPct: 26.1 },
+    // `vault-list-volume` re-measured 2026-12-29 as above, over twenty runs.
+    'vault-list-volume.durationMs': { min: 1110, median: 1185, max: 1803, spreadPct: 58.5 },
+    'vault-list-volume.rssGrowthMb': { min: 33.38, median: 109.47, max: 158.5, spreadPct: 114.3 },
   },
   /**
    * The one measurement with NO spread, over eleven runs, and the reason the
@@ -329,7 +335,7 @@ export const NOISE_BAND = {
    */
   deterministic: {
     'backup-streaming.documentsDelivered': { runs: 11, value: 3320, of: 10000 },
-    'documents-list-volume.documentsDelivered': { runs: 5, value: 5050, of: 5000 },
+    'documents-list-volume.documentsExamined': { runs: 5, value: 5025, of: 5000 },
   },
   /**
    * The same two metrics under the regression the streaming scenario exists to
@@ -341,9 +347,9 @@ export const NOISE_BAND = {
     'backup-streaming.rssGrowthMb': { runs: 3, min: 118.54, max: 156.41 },
     // The storage double made to RETAIN each part rather than hash and drop it.
     'documents-part-upload.rssGrowthMb': { runs: 5, min: 148.6, max: 167.43 },
-    // `sendDocumentPage`'s `.skip().limit()` replaced by a full read and a slice.
-    'documents-list-volume.documentsDelivered': { runs: 3, value: 125050 },
-    'documents-list-volume.deliveredFraction': { runs: 3, value: 25.01 },
+    // The page's two-step read replaced by a full read and a slice.
+    'documents-list-volume.documentsExamined': { runs: 3, value: 125025 },
+    'documents-list-volume.deliveredFraction': { runs: 3, value: 25.005 },
     // The code before F-25: every download buffered whole and unadmitted; every list
     // page built three times over.
     'backup-download-concurrency.rssGrowthMb': { runs: 1, min: 334.08, max: 334.08 },

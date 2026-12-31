@@ -26,28 +26,31 @@
 # decides what the published images contain. docker/mongo.Dockerfile names the
 # same digest (docker-hardening.test.ts holds the two equal).
 
-# Base tag is pinned to the Alpine 3.23 variant, NOT the floating `node:24-alpine`.
-# The floating tag rolled onto Alpine 3.24, whose musl/userspace SIGSEGVs `npm` at
-# process launch under the WSL2 kernel used for local builds (exit 139 on `npm ci`,
-# so the image cannot be built there at all). The 3.23 variant carries the identical
-# Node (v24.22.3) and is unaffected; `node:24-alpine3.22`/`3.21` are older Node lines.
-# This is the same Node runtime, still musl/Alpine — every apk/undici/Trivy note below
-# holds. Revisit when the Alpine 3.24+ musl regression is resolved upstream.
+# Base tag is pinned to the Alpine 3.25 variant, NOT the floating `node:24-alpine`,
+# which moves onto the next Alpine release whenever its publisher decides so.
+# It carries Node v24.24.0 (the security release of 2026-12-09) and npm 11.21.3, both
+# read from inside the image. The 3.23 variant used before is no longer published: its
+# last build holds v24.23.0, so refreshing that pin can never bring the fixes in.
+# 3.23 had been chosen because `npm` crashed at launch (SIGSEGV, exit 139) on Alpine
+# 3.24 under a WSL2 kernel. Building FROM SOURCE under WSL2 is UNTESTED on this base;
+# the published images are not affected, because installing them compiles nothing.
 #
 # Pinned by DIGEST as well as by tag: a tag is a mutable pointer the publisher can
 # move onto different bytes, and the digest is what Docker enforces. It is the
-# multi-platform index digest, read from the registry on 2026-11-23 (both
+# multi-platform index digest, read from the registry on 2026-12-25 (both
 # `docker buildx imagetools inspect` and the registry's Docker-Content-Digest
-# header agreed); move it deliberately, by reading the new one the same way.
+# header agreed); move it deliberately, by reading the new one the same way, and check
+# the Node version INSIDE the image too (CONTRIBUTING, "Refreshing the release
+# workflow's pins"): a dropped tag reports the same digest for ever.
 # `apk upgrade` below still pulls current Alpine fixes into every build.
-FROM node:24-alpine3.23@sha256:3946fb783fdce8a2812136ea694bc95c698c4f4096f3fd18568dc27a8ac389dc AS base
+FROM node:24-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS base
 WORKDIR /app
 # Patch the base image's OS packages before anything is built on top of them, for
 # the same reason and by the same means as the `web` stage below.
 #
 # node:24-alpine is rebuilt when NODE releases, not when Alpine publishes a
-# security release, so it lags its own branch: it shipped openssl 3.5.7-r0 while
-# Alpine v3.23/main carried 3.5.8-r0, and Trivy flagged libcrypto3/libssl3 as a
+# security release, so it lags its own branch: the 3.23 variant once shipped openssl
+# 3.5.7-r0 while Alpine v3.23/main carried 3.5.8-r0, and Trivy flagged libcrypto3/libssl3 as a
 # fixable HIGH (CVE-2026-14456, an unbounded pending-connection queue in the QUIC
 # listener) in BOTH `app` and `bootstrap`. Nothing here is a QUIC server, and
 # Node's prebuilt musl binary bundles its own OpenSSL — these two packages are
@@ -56,8 +59,8 @@ WORKDIR /app
 #
 # It lives in `base` so every derived image inherits it from ONE instruction. It
 # cannot cross Alpine releases: /etc/apk/repositories in this base points at the
-# v3.23 branch, so the upgrade stays inside 3.23 and the 3.24 musl that SIGSEGVs
-# npm under WSL2 (see the tag pin above) is never pulled. Deliberately NOT
+# v3.25 branch, so the upgrade stays inside 3.25 (see the tag pin above).
+# Deliberately NOT
 # `apk add --upgrade <pkg>=<version>`: hadolint DL3018 would demand the pinned
 # revision, and a pinned apk revision breaks every build on the day Alpine
 # publishes the next one — a red gate for a reason that has nothing to do with
@@ -281,7 +284,7 @@ RUN mkdir -p /app/packages/server/logs && chown -R node:node /app/packages/serve
 # `1000:1000`, not `node`. It is the SAME account — the base image's
 # /etc/passwd carries `node:x:1000:1000`, and a numeric USER is still resolved
 # through it, so $HOME is /home/node either way (measured on
-# node:24-alpine3.23). Written numerically because that is the form the OTHER
+# node:24-alpine3.25). Written numerically because that is the form the OTHER
 # half of this contract is written in: docker-compose.yml pins every tmpfs this
 # container mounts to `uid=1000,gid=1000`, and a tmpfs whose owner disagrees with
 # the process is the failure the app service's tmpfs comment in docker-compose.yml
@@ -405,11 +408,11 @@ RUN rm -f /app/packages/client/dist/index.html /app/packages/client/dist/sandbox
 # neither root nor NET_BIND_SERVICE. The routing config is BAKED IN rather than
 # bind-mounted, which keeps the image self-contained and portable across host OSes
 # (no Windows/WSL bind-mount permission or line-ending surprises).
-FROM nginx/nginx-unprivileged:1.30.7-alpine3.24@sha256:0c53a1f2890c3526bfd201440f0fd3970e5b78f80630f58284aad0d34b5ec7bd AS web
+FROM nginx/nginx-unprivileged:1.30.9-alpine3.24@sha256:b21a4fb0c5ab736b3f6f6f268d1b99880a1e5b3d45bab58791280ec317aaa25d AS web
 # Digest-pinned: the tag alone is re-published in place, so two builds of one tag are two images.
-# The multi-platform index digest, read from the registry on 2026-11-22 (`docker buildx imagetools
-# inspect` and Docker Hub's tag record agreed). 1.30.7 is nginx's security release of 2026-11-18
-# (CVE-2026-113425, -118899, -121810, -123007, -123633, -123634 among others). The image is
+# The multi-platform index digest, read from the registry on 2026-12-25 (`docker buildx imagetools
+# inspect` and the registry's Docker-Content-Digest header agreed). 1.30.9 is nginx's security
+# release of 2026-12-09 (CVE-2026-137663, -141128, -141132, -141133, -141135, -141138). The image is
 # published as nginx/nginx-unprivileged since 2026-10-20 (upstream PR #428): nginxinc/nginx-unprivileged
 # stopped at 1.30.6 and gets no further fixes.
 # The OS packages are still upgraded (Trivy gates fixable HIGH/CRITICAL in `audit:image`), as root,

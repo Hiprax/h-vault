@@ -1,6 +1,6 @@
 import { ErrorHandler, httpErrors } from '@hiprax/errors';
 import { config } from '../../config/index.js';
-import { createS3Provider, type S3StorageOptions } from './s3Provider.js';
+import { createS3Provider, describeError, type S3StorageOptions } from './s3Provider.js';
 import type { StorageProvider } from './types.js';
 
 /**
@@ -117,4 +117,33 @@ export function getStorage(): StorageProvider {
  */
 export function isStorageNotFound(error: unknown): boolean {
   return error instanceof ErrorHandler && error.statusCode === 404;
+}
+
+/** System error codes that mean the request never reached an engine at all. */
+const NEVER_SENT_CODES = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'] as const;
+
+/**
+ * Whether a failed write certainly left nothing in the engine, so the bytes charged
+ * for it may be given back.
+ *
+ * Yes when the engine ANSWERED with a status that is not a success, or when no
+ * connection was ever made. No for everything else, a `TimeoutError` first of all:
+ * the SDK gives that one name to a connection reset, a broken pipe and an idle or
+ * connect timeout, and after any of them the engine may hold every byte. "No" is the
+ * safe answer, because what stays charged only brings the end of the upload's
+ * allowance nearer, while a wrong refund is storage nobody is counted for.
+ *
+ * It reads the `cause` that `mapStorageError` keeps. An `ErrorHandler` WITHOUT one is
+ * the provider reporting an incomplete success (a stored part whose receipt was
+ * missing), which is not a failure to store.
+ *
+ * One limit: the SDK makes up to three attempts and reports only the last, so a reset
+ * followed by a refused connection, or by an error status, reads as definite.
+ */
+export function isDefiniteStorageFailure(error: unknown): boolean {
+  if (!(error instanceof ErrorHandler)) return false;
+  const { tokens, status } = describeError(error.cause);
+  if (tokens.has('TimeoutError')) return false;
+  if (status !== undefined) return status >= 300;
+  return NEVER_SENT_CODES.some((code) => tokens.has(code));
 }

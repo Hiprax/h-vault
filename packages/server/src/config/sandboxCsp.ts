@@ -46,13 +46,17 @@ import { SANDBOX_PERMISSIONS_POLICY } from './permissionsPolicy.js';
  *     `Access-Control-Allow-Origin` header — which is why `sandbox-assets/` is
  *     served with one and `assets/` is not.
  *
- *  2. `connect-src 'none'` is the containment, and it is worth stating its
- *     exact reach rather than the slogan. It blocks `fetch`, `XMLHttpRequest`,
- *     WebSockets, `EventSource` and `sendBeacon`, so a renderer can never READ
- *     a response; and no directive below names an external host, so nothing it
- *     emits reaches a third party. Images and fonts name NO same-origin source
+ *  2. `connect-src 'none'` is worth stating with its exact reach rather than
+ *     the slogan. It blocks `fetch`, `XMLHttpRequest`, WebSockets, `EventSource`
+ *     and `sendBeacon`, so a renderer can read no answer to any of these; and no
+ *     directive below names an external host, so nothing a DOCUMENT makes the
+ *     frame load comes from one. It does NOT cover WebRTC, and no browser
+ *     implements the `webrtc` directive proposed for it, so a script already
+ *     running in the frame could send the one file it holds to any host. That
+ *     takes the sanitizer AND `script-src` failing, or a compromised library
+ *     (SECURITY.md, residual risk 1). Images and fonts name NO same-origin source
  *     either: `img-src` is `blob:` and `data:` (the frame mints the former from
- *     bytes it was handed, and a document carries the latter inline) and
+ *     bytes it was handed, and a page carries the latter in a `srcset`) and
  *     `font-src` is `data:` (`sandbox.css` names no `url()` and uses the system
  *     fonts), because by (1) `'self'` would name THIS server, and an
  *     `<img src="/api/v1/…">` in a rendered document was a request the API
@@ -62,9 +66,10 @@ import { SANDBOX_PERMISSIONS_POLICY } from './permissionsPolicy.js';
  *     `Sec-Fetch-Site: cross-site` (an opaque origin is same-site with
  *     nothing), and the API refuses every such request before any handler runs
  *     (`middleware/fetchMetadata.ts`), which is the class control. Do not write
- *     "opens no socket of any kind" — false. The bound is NO HOST BUT THIS ONE,
- *     NO READABLE ANSWER, AND NO API HANDLER, and self-navigation away keeps
- *     SECURITY.md's residual risk 1. All of it is only affordable because there
+ *     "opens no socket of any kind" or "nothing leaves this server" — both
+ *     false. The bound, for what a document can make the frame LOAD, is NO HOST
+ *     BUT THIS ONE, NO READABLE ANSWER, AND NO API HANDLER; self-navigation and
+ *     WebRTC are residual risk 1. All of it is only affordable because there
  *     is no PDF renderer — pdf.js needs a worker and a WebAssembly decoder
  *     fetched by URL, and carrying it would have forced `connect-src` and
  *     `worker-src` open for every other format.
@@ -95,7 +100,8 @@ export const SANDBOX_CSP_DIRECTIVES = Object.freeze({
   'script-src': ["'self'"],
   'style-src': ["'self'"],
   // `blob:` for images the sandbox mints itself from bytes it was handed;
-  // `data:` for inline images in a rendered markdown or HTML document. There is
+  // `data:` for the raster images a rendered page carries inline in a `srcset`
+  // (the sanitizer removes one in `src`). There is
   // deliberately NO http/https source and NO `'self'`: that is what stops a
   // document reaching out for a remote `<img>` or one on this server, which is
   // shown to the reader as a withheld-images notice rather than repaired by

@@ -95,9 +95,8 @@ describe('backupPayloadSchema bounds the row arrays', () => {
   });
 
   it('judges the LENGTH before the elements: an oversized array of junk is one issue', () => {
-    // A plain `z.array(row).max(n)` parses every element first and checks the
-    // length afterwards: n + 2 issues, one per null plus the length, and the cost
-    // of a 25 MiB array of them is millions of issue objects.
+    // Read first and measured afterwards, this would be n + 2 issues, one per null
+    // plus the length, and a 25 MiB array of them millions of issue objects.
     const issues = issuesOf({ items: rows(MAX_ITEMS_PER_USER + 1, null) });
 
     expect(issues).toHaveLength(1);

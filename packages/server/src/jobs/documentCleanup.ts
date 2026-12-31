@@ -4,11 +4,17 @@ import { createModuleLogger } from '../utils/logger.js';
 import { config, storageConfigured } from '../config/index.js';
 import { Document } from '../models/Document.js';
 import { DocumentUpload } from '../models/DocumentUpload.js';
+import {
+  DOCUMENT_SWEEP_REFUSAL_ID,
+  DocumentSweepRefusal,
+  type IDocumentSweepRefusal,
+} from '../models/DocumentSweepRefusal.js';
 import { acquireJobLock, releaseJobLock } from '../utils/jobLock.js';
 import { trackJob } from '../utils/jobTracker.js';
 import { recordJobAuditEntries } from '../services/auditService.js';
 import { getStorage, isStorageNotFound } from '../services/storage/index.js';
 import { parseObjectKey } from '../utils/documentObjects.js';
+import { findAccountErasures } from '../utils/cascadeDelete.js';
 import { createStorageBreaker, type StorageBreaker } from '../utils/storageBreaker.js';
 import type { StorageProvider } from '../services/storage/types.js';
 
@@ -53,6 +59,11 @@ const logger = createModuleLogger('jobs/documentCleanup');
  * an extra hour costs storage; a live object deleted by mistake costs the user
  * their file, permanently.
  *
+ * "No row names it" is only evidence while the database is the right one. After an
+ * older dump was restored it is true of every file the dump does not know, so sweep
+ * 3 first asks whether the database looks restored and, if so, deletes nothing until
+ * a person has decided (see {@link judgeCandidates}, SEC-09).
+ *
  * ## Two bounds worth knowing before reading a sweep
  *
  * `listMultipartUploads` returns ONE page in the engine's own order, and the port
@@ -84,7 +95,8 @@ const logger = createModuleLogger('jobs/documentCleanup');
  * because the account is already erased, and its stated justification is that this
  * job finishes the job. Those objects have neither a `documents` row nor a
  * `document_uploads` row (both are deleted by userId first), so they satisfy every
- * condition below as soon as they are a day old.
+ * condition below as soon as they are a day old, and the erasure's own record is what
+ * keeps them from looking like a restored database.
  *
  * ## Why it does not run at all without storage
  *
@@ -149,6 +161,14 @@ const ORPHAN_SWEEP_PAGE_SIZE = 250;
  * a second budget, and a run that reaches it has already been told something odd.
  */
 const ORPHAN_SWEEP_MAX_PAGES_PER_RUN = 32;
+
+/**
+ * How many objects without a row it takes before a MAJORITY of them stops the
+ * sweep. Below it, two abandoned uploads in a small bucket would. It is not higher,
+ * because ten did not protect a small installation. An empty `documents` collection
+ * needs no minimum.
+ */
+const ORPHAN_SWEEP_REFUSAL_MIN_UNNAMED = 3;
 
 /** How many `purgePending` rows one run will finish, and the page it reads them in. */
 const PURGE_PENDING_MAX_PER_RUN = 1_000;
@@ -345,6 +365,195 @@ async function finishPendingPurges(storage: StorageProvider, totals: CleanupTota
   }
 }
 
+/** A listed object whose key and age are known. */
+interface SweepCandidate {
+  key: string;
+  userId: string;
+  documentId: string;
+  /** Old enough to be deleted if nothing names it. A younger one is only ever counted. */
+  deletable: boolean;
+}
+
+/** What one run listed, and where the next one resumes (`undefined`: the beginning). */
+interface CandidateListing {
+  candidates: SweepCandidate[];
+  resumeAfter: string | undefined;
+  reachedEnd: boolean;
+}
+
+/**
+ * Lists one run's share of the bucket and settles conditions (1), (2) and (5) of
+ * {@link sweepOrphanedObjects}, which need no database.
+ */
+async function listCandidates(
+  storage: StorageProvider,
+  now: Date,
+  resumeAfter: string | undefined,
+  totals: CleanupTotals,
+): Promise<CandidateListing> {
+  const orphanedBefore = now.getTime() - ORPHAN_MIN_AGE_MS;
+  // The instant past which NO completion for a transfer started then can still
+  // succeed. See condition (5) in the sweep's note.
+  const completableBefore =
+    now.getTime() - config.DOCUMENT_UPLOAD_TTL_HOURS * 60 * 60 * 1000 - ABANDONED_UPLOAD_GRACE_MS;
+  const candidates: SweepCandidate[] = [];
+  let cursor = resumeAfter;
+  /**
+   * Set only after a page came back empty while reporting that more follows. There
+   * is no key to resume after in that case, so this run falls back to the engine's
+   * own token, which is exactly what a continuation token is for INSIDE one
+   * listing. It is never carried across runs — that is the durable `cursor`'s job,
+   * and a token is not durable.
+   */
+  let withinRunToken: string | undefined;
+  let pagesRead = 0;
+
+  while (
+    totals.keysExamined < ORPHAN_SWEEP_MAX_KEYS_PER_RUN &&
+    pagesRead < ORPHAN_SWEEP_MAX_PAGES_PER_RUN
+  ) {
+    pagesRead += 1;
+    const remaining = ORPHAN_SWEEP_MAX_KEYS_PER_RUN - totals.keysExamined;
+    const page = await storage.listObjects(OBJECT_KEY_ROOT_PREFIX, {
+      maxKeys: Math.min(ORPHAN_SWEEP_PAGE_SIZE, remaining),
+      ...(withinRunToken !== undefined
+        ? { continuationToken: withinRunToken }
+        : cursor === undefined
+          ? {}
+          : { startAfter: cursor }),
+    });
+    withinRunToken = undefined;
+
+    for (const object of page.objects) {
+      totals.keysExamined += 1;
+      cursor = object.key;
+      const parsed = parseObjectKey(object.key);
+      // A key this codebase did not write names no document, so nothing here can
+      // prove it is an orphan.
+      if (parsed === null) continue;
+      // An object whose age the engine did not report is one this sweep must not
+      // touch. The field is optional in the port for exactly this case.
+      if (object.lastModified === undefined) continue;
+      const deletable =
+        object.lastModified.getTime() < orphanedBefore &&
+        new Types.ObjectId(parsed.documentId).getTimestamp().getTime() < completableBefore;
+      candidates.push({ key: object.key, ...parsed, deletable });
+    }
+
+    // The end of the listing, so the next run starts the bucket over. Deliberately
+    // NOT a wrap inside this run: continuing here would spend a second budget on
+    // keys this run already walked past.
+    if (page.nextContinuationToken === undefined) {
+      return { candidates, resumeAfter: undefined, reachedEnd: true };
+    }
+    if (page.objects.length === 0) {
+      // More to come, but nothing here to resume after. See `withinRunToken`.
+      withinRunToken = page.nextContinuationToken;
+    }
+  }
+
+  return { candidates, resumeAfter: cursor, reachedEnd: false };
+}
+
+/** Either the objects a run may delete, or the reason it may delete none. */
+type SweepVerdict =
+  | { orphans: SweepCandidate[]; refusal?: undefined }
+  | { orphans?: undefined; refusal: Pick<IDocumentSweepRefusal, 'unnamed' | 'counted'> };
+
+/**
+ * Decides what a run may delete: conditions (3) and (4) of
+ * {@link sweepOrphanedObjects} for each object, and then whether the run as a whole
+ * looks like a restored database, in which case it may delete nothing.
+ *
+ * It looks restored when at least one object it would delete counts AND either there
+ * is no document at all, or at least {@link ORPHAN_SWEEP_REFUSAL_MIN_UNNAMED} objects
+ * without a row count and they are more than half of all that count. What counts is
+ * every deletable object whose missing row is not already explained, and:
+ *
+ *   * an object too YOUNG to delete counts too, but only when nothing names it. After
+ *     last night's dump was restored the files uploaded since are all young and come of
+ *     age one or two an hour, so no single run would ever find many of them. One that a
+ *     row does name is left out: new uploads would hide what is missing. A live
+ *     transfer is named by its staging row.
+ *   * an ERASED account's objects do not count and are deleted as before, with no
+ *     document at all too: this sweep is the only thing that finds them;
+ *   * the objects of an account whose erasure is still RUNNING do not count and are
+ *     left alone. Its rows go first and its objects last, and a failed erasure waits
+ *     hours for its next attempt, so counting them could stop the sweep for good
+ *     although nothing was restored. The erasure deletes them itself.
+ *   * a merely MISSING account's objects do count, because an older database lacks
+ *     the newer accounts as well.
+ *
+ * Every read goes to the primary, since a lagging secondary is an older database
+ * too. The staging rows are read before the documents, the order in which a completion
+ * replaces one by the other, and both before the accounts: an erasure that starts between the
+ * two is then seen as running rather than as rows that are missing without a reason.
+ *
+ * A dump that lacks only a file or two, or no more than half of a run's window, is
+ * NOT recognised. Loosening the rule for the last, short window of a bucket is no
+ * answer to its false alarms: that is where the newest accounts are.
+ */
+async function judgeCandidates(
+  candidates: SweepCandidate[],
+  forced: boolean,
+): Promise<SweepVerdict> {
+  const ids = candidates.map((candidate) => candidate.documentId);
+  // No `deletedAt` and no `purgePending` filter on either read. See (3) in the
+  // sweep's note.
+  const uploads = await DocumentUpload.find({ _id: { $in: ids } })
+    .select('_id')
+    .read('primary')
+    .lean();
+  const documents = await Document.find({ _id: { $in: ids } })
+    .select('_id')
+    .read('primary')
+    .lean();
+  const named = new Set([...documents, ...uploads].map((row) => String(row._id)));
+  const isUnnamed = (candidate: SweepCandidate): boolean => !named.has(candidate.documentId);
+  const isOrphan = (candidate: SweepCandidate): boolean =>
+    candidate.deletable && isUnnamed(candidate);
+  if (!candidates.some(isOrphan)) return { orphans: [] };
+
+  const erasures = await findAccountErasures([
+    ...new Set(candidates.map((candidate) => candidate.userId)),
+  ]);
+  const judged = candidates.filter((candidate) => !erasures.running.has(candidate.userId));
+  const orphans = judged.filter(isOrphan);
+  if (forced) return { orphans };
+
+  const counting = judged.filter(
+    (candidate) =>
+      !erasures.finished.has(candidate.userId) && (candidate.deletable || isUnnamed(candidate)),
+  );
+  if (!counting.some(isOrphan)) return { orphans };
+  const counted = counting.length;
+  const unnamed = counting.filter(isUnnamed).length;
+  if (
+    (unnamed >= ORPHAN_SWEEP_REFUSAL_MIN_UNNAMED && unnamed * 2 > counted) ||
+    (await Document.exists({}).read('primary')) === null
+  ) {
+    return { refusal: { unnamed, counted } };
+  }
+  return { orphans };
+}
+
+/**
+ * The one line an operator has to act on, repeated by every run while a refusal is
+ * set. It names both causes, because only a person can tell them apart, and the
+ * ORDER of the way out: the override deletes without checking.
+ */
+function logSweepRefusal(refusal: Omit<IDocumentSweepRefusal, '_id'>): void {
+  logger.error(
+    `Document cleanup refused to delete stored files that no database entry names, and deletes ` +
+      `none of them until this is settled: on ${refusal.refusedAt.toISOString()}, ` +
+      `${String(refusal.unnamed)} of the ${String(refusal.counted)} stored files it counted had ` +
+      `no entry. Either an older or incomplete database was restored, or these are abandoned ` +
+      `uploads. If a restore is the cause, load the complete dump FIRST and check that the ` +
+      `documents of every user are back, because a deleted file cannot be recovered. Only then set ` +
+      `DOCUMENT_ORPHAN_SWEEP_FORCE=true, the way "Restore" in README.md says.`,
+  );
+}
+
 /**
  * Sweep 3 — delete objects that no row can name, and nothing else.
  *
@@ -391,6 +600,19 @@ async function finishPendingPurges(storage: StorageProvider, totals: CleanupTota
  * `start + TTL + 1h` no completion for that key can ever succeed again, and the
  * two reads above are racing nothing at all.
  *
+ * ## The three steps of a run, and the refusal that stops them
+ *
+ * A run first LISTS all its candidates, then judges them ({@link judgeCandidates}),
+ * and only then deletes: judged page by page, a restored database would lose the
+ * files of the pages before the one that gave it away. A refusal is stored
+ * (`models/DocumentSweepRefusal.ts`) BEFORE it is logged, and while it is there this
+ * sweep, without the override, lists and deletes nothing, in this process or the next. It is never judged
+ * again by itself, because the missing files soon become a minority of their window.
+ * `DOCUMENT_ORPHAN_SWEEP_FORCE` ends it, and starts over from the beginning of the
+ * bucket without the check. A state that cannot be read or written throws, so the
+ * run ends with nothing deleted. A run whose breaker is already open neither stores
+ * nor ends a refusal: it is not going to look at anything.
+ *
  * ## Where it resumes, and why it is a key rather than a token
  *
  * A run examines at most {@link ORPHAN_SWEEP_MAX_KEYS_PER_RUN} keys, so on a bucket
@@ -425,96 +647,66 @@ async function sweepOrphanedObjects(
   resumeAfter: string | undefined,
   totals: CleanupTotals,
 ): Promise<string | undefined> {
-  const orphanedBefore = now.getTime() - ORPHAN_MIN_AGE_MS;
-  // The instant past which NO completion for a transfer started then can still
-  // succeed. See condition (4) in this function's note.
-  const completableBefore =
-    now.getTime() - config.DOCUMENT_UPLOAD_TTL_HOURS * 60 * 60 * 1000 - ABANDONED_UPLOAD_GRACE_MS;
-  let cursor = resumeAfter;
-  /**
-   * Set only after a page came back empty while reporting that more follows. There
-   * is no key to resume after in that case, so this run falls back to the engine's
-   * own token, which is exactly what a continuation token is for INSIDE one
-   * listing. It is never carried across runs — that is the durable `cursor`'s job,
-   * and a token is not durable.
-   */
-  let withinRunToken: string | undefined;
-  let pagesRead = 0;
+  const forced = config.DOCUMENT_ORPHAN_SWEEP_FORCE;
+  const standing = await DocumentSweepRefusal.findById(DOCUMENT_SWEEP_REFUSAL_ID)
+    .read('primary')
+    .lean();
+  if (standing !== null && !forced) {
+    logSweepRefusal(standing);
+    return resumeAfter;
+  }
+  if (totals.breaker.isRefusing()) return resumeAfter;
 
-  while (
-    totals.keysExamined < ORPHAN_SWEEP_MAX_KEYS_PER_RUN &&
-    pagesRead < ORPHAN_SWEEP_MAX_PAGES_PER_RUN &&
-    !totals.breaker.isRefusing()
-  ) {
-    pagesRead += 1;
-    const remaining = ORPHAN_SWEEP_MAX_KEYS_PER_RUN - totals.keysExamined;
-    const page = await storage.listObjects(OBJECT_KEY_ROOT_PREFIX, {
-      maxKeys: Math.min(ORPHAN_SWEEP_PAGE_SIZE, remaining),
-      ...(withinRunToken !== undefined
-        ? { continuationToken: withinRunToken }
-        : cursor === undefined
-          ? {}
-          : { startAfter: cursor }),
-    });
-    withinRunToken = undefined;
+  // Whoever refused, and wherever this process was, the override starts over.
+  const startAfter = standing === null ? resumeAfter : undefined;
+  const listing = await listCandidates(storage, now, startAfter, totals);
+  const verdict = await judgeCandidates(listing.candidates, forced);
+  if (verdict.refusal !== undefined) {
+    const refusal = { refusedAt: now, ...verdict.refusal };
+    // Stored first: a refusal that was only logged would be forgotten by the next
+    // run. An upsert that never overwrites, so the first refusal stands.
+    await DocumentSweepRefusal.updateOne(
+      { _id: DOCUMENT_SWEEP_REFUSAL_ID },
+      { $setOnInsert: refusal },
+      { upsert: true },
+    );
+    logSweepRefusal(refusal);
+    return resumeAfter;
+  }
 
-    const candidates: { key: string; documentId: string }[] = [];
-    for (const object of page.objects) {
-      totals.keysExamined += 1;
-      cursor = object.key;
-      const parsed = parseObjectKey(object.key);
-      // A key this codebase did not write names no document, so nothing here can
-      // prove it is an orphan.
-      if (parsed === null) continue;
-      // An object whose age the engine did not report is one this sweep must not
-      // touch. The field is optional in the port for exactly this case.
-      if (object.lastModified === undefined) continue;
-      if (object.lastModified.getTime() >= orphanedBefore) continue;
-      if (new Types.ObjectId(parsed.documentId).getTimestamp().getTime() >= completableBefore)
-        continue;
-      candidates.push({ key: object.key, documentId: parsed.documentId });
-    }
+  // Not before the listing and the lookups have succeeded: a run that fails there
+  // leaves the refusal, and with it the start from the beginning, to the next one.
+  if (standing !== null) {
+    await DocumentSweepRefusal.deleteOne({ _id: DOCUMENT_SWEEP_REFUSAL_ID });
+    logger.info(
+      'Document cleanup: DOCUMENT_ORPHAN_SWEEP_FORCE ended the stored refusal; the sweep starts ' +
+        'over from the beginning of the bucket, without the check',
+    );
+  }
 
-    if (candidates.length > 0) {
-      const ids = candidates.map((candidate) => candidate.documentId);
-      // No `deletedAt` and no `purgePending` filter on either read. See (3) above.
-      const [documents, uploads] = await Promise.all([
-        Document.find({ _id: { $in: ids } })
-          .select('_id')
-          .lean(),
-        DocumentUpload.find({ _id: { $in: ids } })
-          .select('_id')
-          .lean(),
-      ]);
-      const named = new Set([...documents, ...uploads].map((row) => String(row._id)));
-
-      for (const candidate of candidates) {
-        if (named.has(candidate.documentId)) continue;
-        if (totals.breaker.isRefusing()) break;
-        try {
-          await storage.deleteObject(candidate.key);
-          totals.orphansDeleted += 1;
-          totals.breaker.recordSuccess();
-        } catch (error: unknown) {
-          totals.breaker.recordFailure();
-          logger.error(
-            `Document cleanup could not delete orphaned object ${candidate.key}: ${describe(error)}`,
-          );
-        }
-      }
-    }
-
-    // The end of the listing, so the next run starts the bucket over. Deliberately
-    // NOT a wrap inside this run: continuing here would spend a second budget on
-    // keys this run already walked past.
-    if (page.nextContinuationToken === undefined) return undefined;
-    if (page.objects.length === 0) {
-      // More to come, but nothing here to resume after. See `withinRunToken`.
-      withinRunToken = page.nextContinuationToken;
+  for (const { key } of verdict.orphans) {
+    // The engine is not answering. The next run goes on after this window, as after
+    // any other failure: restarting it would pin the sweep to the same few keys.
+    if (totals.breaker.isRefusing()) return listing.resumeAfter;
+    try {
+      await storage.deleteObject(key);
+      totals.orphansDeleted += 1;
+      totals.breaker.recordSuccess();
+    } catch (error: unknown) {
+      totals.breaker.recordFailure();
+      logger.error(`Document cleanup could not delete orphaned object ${key}: ${describe(error)}`);
     }
   }
 
-  return cursor;
+  if (listing.reachedEnd && !totals.breaker.isRefusing()) {
+    logger.info(
+      'Document cleanup: the orphan sweep reached the end of the bucket' +
+        (forced
+          ? '. Remove DOCUMENT_ORPHAN_SWEEP_FORCE now, the way "Restore" in README.md says'
+          : ''),
+    );
+  }
+  return listing.resumeAfter;
 }
 
 /**
@@ -620,5 +812,13 @@ export function startDocumentCleanupJob(): ScheduledTask | null {
   );
 
   logger.info('Document cleanup job scheduled (hourly at :30 UTC)');
+  if (config.DOCUMENT_ORPHAN_SWEEP_FORCE) {
+    logger.warn(
+      'DOCUMENT_ORPHAN_SWEEP_FORCE=true is set: the hourly clean-up deletes every stored file ' +
+        'that no database entry names, without checking whether an older database was restored. ' +
+        'Remove it once the log says that the sweep reached the end of the bucket; see "Restore" ' +
+        'in README.md.',
+    );
+  }
   return task;
 }

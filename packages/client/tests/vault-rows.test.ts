@@ -322,23 +322,26 @@ describe('opening a whole row under the first candidate that opens it', () => {
 });
 
 describe('reading every row', () => {
+  /** The session that asked is still the one held (`list-page-retry.test.ts` has the other case). */
+  const owned = (): boolean => true;
+
   it('walks every page in order', async () => {
     const request = vi
       .fn()
       .mockResolvedValueOnce(page(['a'], 3))
       .mockResolvedValueOnce(page(['b'], 3))
       .mockResolvedValueOnce(page(['c'], 3));
-    expect(await enumerateRows(request, 'boom')).toEqual(['a', 'b', 'c']);
+    expect(await enumerateRows(request, 'boom', owned)).toEqual(['a', 'b', 'c']);
     expect(request.mock.calls).toEqual([[1], [2], [3]]);
   });
 
   it('fails on a page count that is not a number, instead of stopping early', async () => {
     const request = vi.fn().mockResolvedValue(page(['a'], Number.NaN));
-    await expect(enumerateRows(request, 'Failed to fetch the list')).rejects.toThrow(
+    await expect(enumerateRows(request, 'Failed to fetch the list', owned)).rejects.toThrow(
       'Failed to fetch the list',
     );
     const infinite = vi.fn().mockResolvedValue(page(['a'], Number.POSITIVE_INFINITY));
-    await expect(enumerateRows(infinite, 'Failed to fetch the list')).rejects.toThrow(
+    await expect(enumerateRows(infinite, 'Failed to fetch the list', owned)).rejects.toThrow(
       'Failed to fetch the list',
     );
     expect(infinite).toHaveBeenCalledTimes(1);
@@ -349,19 +352,19 @@ describe('reading every row', () => {
       .fn()
       .mockResolvedValueOnce(page(['a'], 2))
       .mockResolvedValueOnce({ data: { success: false, error: { code: 'X', message: 'no' } } });
-    await expect(enumerateRows(request, 'Failed')).rejects.toThrow('Failed');
+    await expect(enumerateRows(request, 'Failed', owned)).rejects.toThrow('Failed');
   });
 
   it('clamps an inflated page count to the ceiling it is given', async () => {
     const request = vi.fn().mockResolvedValue(page(['a'], 50));
-    expect(await enumerateRows(request, 'boom', 2)).toEqual(['a', 'a']);
+    expect(await enumerateRows(request, 'boom', owned, 2)).toEqual(['a', 'a']);
     expect(request).toHaveBeenCalledTimes(2);
   });
 
   it('reads active items, then the trash, at the largest page size', async () => {
     mockListItems.mockResolvedValueOnce(page(['i1'], 1));
     mockListTrash.mockResolvedValueOnce(page(['t1'], 1));
-    expect(await enumerateItemRows()).toEqual(['i1', 't1']);
+    expect(await enumerateItemRows(owned)).toEqual(['i1', 't1']);
     expect(mockListItems).toHaveBeenCalledWith({ page: 1, limit: 200 });
     expect(mockListTrash).toHaveBeenCalledWith({ page: 1, limit: 200 });
   });
@@ -369,7 +372,7 @@ describe('reading every row', () => {
   it('names which list failed', async () => {
     mockListItems.mockResolvedValueOnce(page(['i1'], 1));
     mockListTrash.mockResolvedValueOnce({ data: { success: false } });
-    await expect(enumerateItemRows()).rejects.toThrow('Failed to fetch trash items');
+    await expect(enumerateItemRows(owned)).rejects.toThrow('Failed to fetch trash items');
     mockListFolders.mockResolvedValueOnce({ data: { success: false } });
     await expect(listAllFolderRows()).rejects.toThrow('Failed to fetch folders');
   });
@@ -382,7 +385,7 @@ describe('reading every row', () => {
   it('reads active then trashed documents, clamped to the account ceiling', async () => {
     mockListDocuments.mockResolvedValue(page(['d'], MAX_DOCUMENT_PAGES + 5));
     mockListDocumentTrash.mockResolvedValue(page(['x'], 1));
-    const rows = await enumerateAllDocumentRows();
+    const rows = await enumerateAllDocumentRows(owned);
     expect(rows).toHaveLength(MAX_DOCUMENT_PAGES + 1);
     expect(rows.at(-1)).toBe('x');
     expect(mockListDocuments).toHaveBeenCalledTimes(MAX_DOCUMENT_PAGES);

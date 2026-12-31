@@ -13,11 +13,12 @@ import {
   captureBackupKeyState,
   type BackupKeyRefusal,
 } from '../src/utils/backupKeyState.js';
+import { WRAPPER_BINDING_FIELDS } from '../src/utils/vaultKeyWrapper.js';
 import { createCryptoAccount } from './support/backupCoherence.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
 
 const FIELDS =
-  'encryptedVaultKey vaultKeyIv vaultKeyTag vaultKeyVersion rotationInProgress ' +
+  `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS} vaultKeyVersion rotationInProgress ` +
   'pendingEncryptedVaultKey deletionPending settings.backup.isConfigured ' +
   'settings.backup.encryptedBWK settings.backup.bwkIv settings.backup.bwkTag ' +
   'settings.backup.bwkSalt settings.backup.bwkEncryptedVaultKey ' +

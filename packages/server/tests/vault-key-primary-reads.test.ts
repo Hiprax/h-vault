@@ -15,6 +15,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import mongoose from 'mongoose';
 import request from 'supertest';
 import app from '../src/app.js';
+import { WRAPPER_BINDING_FIELDS } from '../src/utils/vaultKeyWrapper.js';
 import { createTestUser, getCsrf, sampleVaultItem } from './helpers.js';
 import { apiCall, createQuotaItem } from './support/vaultQuotaApi.js';
 import { expectReadFromPrimary, recordReads } from './support/primaryReads.js';
@@ -102,9 +103,13 @@ describe('a rotation reads the account and its snapshots from the primary', () =
     expect(res.status).toBe(200);
     expectReadFromPrimary(reads, 'User', '+authHash');
     expectReadFromPrimary(reads, 'User', 'lastRotationKey');
-    expectReadFromPrimary(reads, 'User', 'encryptedVaultKey vaultKeyIv vaultKeyTag');
+    expectReadFromPrimary(reads, 'User', `encryptedVaultKey vaultKeyTag ${WRAPPER_BINDING_FIELDS}`);
     expectReadFromPrimary(reads, 'User', 'vaultKeyVersion deletionPending');
-    expectReadFromPrimary(reads, 'User', 'pendingEncryptedVaultKey');
+    expectReadFromPrimary(
+      reads,
+      'User',
+      `pendingEncryptedVaultKey pendingVaultKeyTag ${WRAPPER_BINDING_FIELDS}`,
+    );
     expectReadFromPrimary(reads, 'Document', '_id encryptedDek dekIv dekTag');
   });
 
@@ -165,7 +170,7 @@ describe('a master-password change reads the account from the primary', () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expectReadFromPrimary(reads, 'User', '+authHash');
-    expectReadFromPrimary(reads, 'User', 'pendingEncryptedVaultKey');
+    expectReadFromPrimary(reads, 'User', `pendingEncryptedVaultKey ${WRAPPER_BINDING_FIELDS}`);
   });
 });
 

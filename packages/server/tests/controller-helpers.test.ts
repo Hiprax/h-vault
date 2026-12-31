@@ -111,6 +111,11 @@ describe('controllerHelpers', () => {
       expect(getRequestContext(req).userAgent).toBe('unknown');
     });
 
+    it("falls back to 'unknown' for an EMPTY user-agent header, which no row could hold", () => {
+      const req = makeRequest('192.0.2.1', '');
+      expect(getRequestContext(req).userAgent).toBe('unknown');
+    });
+
     it('truncates user-agent to MAX_USER_AGENT_LENGTH', () => {
       const longUa = 'A'.repeat(MAX_USER_AGENT_LENGTH + 100);
       const req = makeRequest('192.0.2.1', longUa);

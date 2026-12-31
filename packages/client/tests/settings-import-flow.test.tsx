@@ -1287,6 +1287,88 @@ describe('SettingsPage import flow', () => {
     expect(mockImportVaultApi).not.toHaveBeenCalled();
   });
 
+  describe('a CSV past the import limits', () => {
+    /** Pastes `csv` as the generic format, whose columns the person maps by hand. */
+    async function pasteGenericCsv(csv: string) {
+      await renderSettings();
+      fireEvent.click(screen.getByText('Import Vault'));
+      fireEvent.change(screen.getByDisplayValue('H-Vault (.enc / JSON)'), {
+        target: { value: 'csv' },
+      });
+      pasteCsv(csv);
+    }
+    function pasteCsv(csv: string) {
+      fireEvent.change(screen.getByPlaceholderText('Paste exported data here...'), {
+        target: { value: csv },
+      });
+    }
+    const headers = (count: number) =>
+      ['name', ...Array.from({ length: count - 1 }, (_, i) => `c${String(i)}`)].join(',');
+    /** The selects of the column mapping: the ones offering a "Skip" choice. */
+    const mappingSelects = () =>
+      [...document.querySelectorAll('select')].filter((select) =>
+        [...select.options].some((option) => option.value === 'backupCodes'),
+      );
+
+    it.each([
+      ['1,001 columns', `${headers(1_001)}\nv\n`, /1,000 columns/],
+      ['10,001 rows', `name,username\n${'v,v\n'.repeat(10_001)}`, /10,000 rows/],
+      [
+        '1,000 columns over 10,000 one-cell rows',
+        `${headers(1_000)}\n${'v\n'.repeat(10_000)}`,
+        /1,000,000 cells/,
+      ],
+    ])('says so instead of offering a mapping, for %s', async (_label, csv, limit) => {
+      await pasteGenericCsv(csv);
+
+      expect(screen.getByText(limit)).toBeInTheDocument();
+      expect(screen.queryByText('Map CSV Columns')).not.toBeInTheDocument();
+      expect(mappingSelects()).toHaveLength(0);
+
+      // Pressing Import anyway names the same limit, never the missing mapping.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+      });
+      const titles = mockToast.mock.calls.map(([arg]) => (arg as { title: string }).title);
+      expect(titles).toHaveLength(1);
+      expect(titles[0]).toMatch(limit);
+      expect(mockImportVaultApi).not.toHaveBeenCalled();
+    });
+
+    it('offers a mapping for each of 1,000 columns', async () => {
+      await pasteGenericCsv(`${headers(1_000)}\nv\n`);
+
+      expect(screen.getByText('Map CSV Columns')).toBeInTheDocument();
+      expect(mappingSelects()).toHaveLength(1_000);
+      expect(screen.queryByText(/the maximum is/)).not.toBeInTheDocument();
+    });
+
+    it('drops the mapping of the last file for the message, and the message for the next file', async () => {
+      await pasteGenericCsv('name,username\nv,v\n');
+      expect(mappingSelects()).toHaveLength(2);
+
+      pasteCsv(`${headers(1_001)}\nv\n`);
+      expect(mappingSelects()).toHaveLength(0);
+      expect(screen.getByText(/1,000 columns/)).toBeInTheDocument();
+
+      pasteCsv('name,username,password\nv,v,v\n');
+      expect(mappingSelects()).toHaveLength(3);
+      expect(screen.queryByText(/1,000 columns/)).not.toBeInTheDocument();
+
+      // Clearing the box takes the message with it, as it does the mapping.
+      pasteCsv(`${headers(1_001)}\nv\n`);
+      pasteCsv('');
+      expect(screen.queryByText(/1,000 columns/)).not.toBeInTheDocument();
+    });
+
+    it('previews no more cells of a row than the header has columns', async () => {
+      await pasteGenericCsv(`name,username\n${'v,'.repeat(5_000)}v\n`);
+
+      const table = screen.getByText('Preview (1 of 1 rows)').parentElement?.querySelector('table');
+      expect(table?.querySelectorAll('tbody td')).toHaveLength(2);
+    });
+  });
+
   it('surfaces the parse error for a native file with no items array', async () => {
     await renderSettings();
     fireEvent.click(screen.getByText('Import Vault'));

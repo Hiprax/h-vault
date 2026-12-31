@@ -1,7 +1,8 @@
 import { createModuleLogger, errorMessage } from '../utils/logger.js';
-import type { ClientSession, Types } from 'mongoose';
+import mongoose, { type ClientSession, type Types } from 'mongoose';
 import {
   AUDIT_COALESCE_WINDOW_MS,
+  AUDIT_METADATA_MAX_BYTES,
   MAX_ACTIVITY_AUDIT_ROWS_PER_USER,
   MAX_STRANGER_AUDIT_ROWS_PER_USER,
   STRANGER_WRITABLE_AUDIT_ACTIONS,
@@ -120,9 +121,60 @@ function isStrangerWritable(action: string): boolean {
   return (STRANGER_WRITABLE_AUDIT_ACTIONS as readonly string[]).includes(action);
 }
 
-// ── Coalescing ──────────────────────────────────────────────────────────────
+// ── The size of one row ─────────────────────────────────────────────────────
 
 type AuditMetadata = Record<string, unknown>;
+
+/** A row id as the application writes it into metadata: 24 hex digits, nothing else. */
+const ROW_ID = /^[0-9a-f]{24}$/i;
+
+/**
+ * Whether `metadata` takes at most {@link AUDIT_METADATA_MAX_BYTES} once stored.
+ * Measured with the driver's own serializer, and with the option the driver writes
+ * under: a field that is `undefined` is stored as null, not left out. Metadata it
+ * cannot serialize at all cannot be stored either, and counts as over.
+ */
+function fitsAuditRow(metadata: AuditMetadata): boolean {
+  try {
+    const stored = mongoose.mongo.BSON.serialize(metadata, { ignoreUndefined: false });
+    return stored.byteLength <= AUDIT_METADATA_MAX_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The metadata a row is stored with: what the caller passed, or, when that is over
+ * {@link AUDIT_METADATA_MAX_BYTES}, only what the row is ABOUT and `truncated: true`.
+ *
+ * The class rules bound how many rows an account can add, and nothing counts their
+ * bytes, so a row whose details came from a request or an uploaded file could be as
+ * large as a document may be (16 MB), of a class that is never trimmed. Both writers
+ * below pass every row through here, before the coalescing step, whose `$set` writes
+ * metadata too. No row the application writes on purpose comes near the limit, so
+ * one that is replaced is a caller to fix, and is logged by name and never by content.
+ *
+ * What is kept are the fields {@link COALESCE_TARGET} reads, so an oversized edit
+ * still counts into the row of the same edit before it, and each only in the shape
+ * the application writes: kept as they came, an `itemId` of a megabyte would carry
+ * the limit's whole point past it.
+ */
+function boundedMetadata(action: AuditAction, metadata: AuditMetadata): AuditMetadata {
+  if (fitsAuditRow(metadata)) return metadata;
+  logger.warn('Audit metadata over its size limit was replaced', {
+    action,
+    limitBytes: AUDIT_METADATA_MAX_BYTES,
+  });
+  const { itemId, folderId, contentChanged } = metadata;
+  return {
+    ...(typeof itemId === 'string' && ROW_ID.test(itemId) ? { itemId } : {}),
+    ...(typeof folderId === 'string' && ROW_ID.test(folderId) ? { folderId } : {}),
+    ...(typeof contentChanged === 'boolean' ? { contentChanged } : {}),
+    truncated: true,
+  };
+}
+
+// ── Coalescing ──────────────────────────────────────────────────────────────
 
 /**
  * The only actions ever counted into an earlier row, and for each, the TARGET a
@@ -178,7 +230,9 @@ function coalesceTarget(action: AuditAction, metadata: AuditMetadata | undefined
  * The newest row is read from the primary, sorted on `timestamp` alone: every
  * generation of the account's index serves that (a worker may serve while
  * another is still building migration v2's indexes), and a tie within one
- * millisecond can only make an edit a row of its own, never merge two actors.
+ * millisecond can only make an edit a row of its own, never merge two actors. Of
+ * its metadata only the fields {@link COALESCE_TARGET} reads are asked for: a row
+ * written before {@link AUDIT_METADATA_MAX_BYTES} existed can hold megabytes.
  */
 async function coalesceIntoNewest(
   userId: string,
@@ -196,7 +250,9 @@ async function coalesceIntoNewest(
 
   const newest = await AuditLog.findOne({ userId })
     .sort({ timestamp: -1 })
-    .select('action metadata ipAddress userAgent timestamp')
+    .select(
+      'action metadata.itemId metadata.folderId metadata.contentChanged ipAddress userAgent timestamp',
+    )
     .read('primary')
     .session(session ?? null)
     .lean();
@@ -278,7 +334,8 @@ export interface CreateAuditLogOptions {
  * persistence-layer safety net. Callers SHOULD already pass a pre-truncated
  * value via {@link getRequestContext} in `controllerHelpers.ts` — that helper
  * normalises the IP/UA at the request boundary so this function is never the
- * sole guard against oversized values.
+ * sole guard against oversized values. `metadata` over its limit is replaced
+ * ({@link boundedMetadata}).
  *
  * Never throws: an audit write must not break the request it records.
  *
@@ -301,6 +358,7 @@ export async function createAuditLog(
 ): Promise<void> {
   const account = userId === null ? null : String(userId);
   try {
+    const stored = metadata === undefined ? undefined : boundedMetadata(action, metadata);
     const truncatedUserAgent =
       userAgent.length > MAX_USER_AGENT_LENGTH
         ? userAgent.slice(0, MAX_USER_AGENT_LENGTH)
@@ -309,7 +367,7 @@ export async function createAuditLog(
 
     if (
       account !== null &&
-      (await tryCoalesce(account, action, metadata, ipAddress, truncatedUserAgent, now, options))
+      (await tryCoalesce(account, action, stored, ipAddress, truncatedUserAgent, now, options))
     ) {
       logger.debug('Audit log coalesced', { userId: account, action });
       return;
@@ -321,7 +379,7 @@ export async function createAuditLog(
       ipAddress,
       userAgent: truncatedUserAgent,
       timestamp: now,
-      ...(metadata !== undefined ? { metadata } : {}),
+      ...(stored !== undefined ? { metadata: stored } : {}),
     };
 
     if (options.session) {
@@ -359,7 +417,8 @@ export interface JobAuditEntry {
  * The writer for background jobs, which record one row per account per batch.
  * The rows go in as ONE `insertMany`, as the jobs always wrote them, and each
  * then counts toward its account's sampled trim exactly as a request's row does
- * — a job is not a way around the cap.
+ * — a job is not a way around the cap, nor around the limit on a row's metadata
+ * ({@link boundedMetadata}).
  *
  * Unlike {@link createAuditLog} this THROWS when the insert fails. The jobs rely
  * on that: a purge whose record could not be written stops, rather than going on
@@ -369,7 +428,13 @@ export interface JobAuditEntry {
 export async function recordJobAuditEntries(entries: readonly JobAuditEntry[]): Promise<void> {
   if (entries.length === 0) return;
   const timestamp = new Date();
-  await AuditLog.insertMany(entries.map((entry) => ({ ...entry, timestamp })));
+  await AuditLog.insertMany(
+    entries.map((entry) => ({
+      ...entry,
+      metadata: boundedMetadata(entry.action, entry.metadata),
+      timestamp,
+    })),
+  );
   for (const entry of entries) {
     if (entry.userId !== null) {
       await noteAuditInsert(entry.userId, entry.action);

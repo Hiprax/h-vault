@@ -107,6 +107,7 @@ import {
   updateDocumentApi,
 } from '../services/api/documentsApi.js';
 import { checkHeldVaultKey } from './heldVaultKey.js';
+import { requestListPage } from '../lib/listPage.js';
 import { cryptoService } from '../services/crypto/cryptoService.js';
 import {
   decryptMeta,
@@ -365,6 +366,10 @@ export interface StartUploadInput {
    * of its own. Until then nothing is on screen for it, which is why the upload
    * panel keeps the file and the details it collected until this fires: a start
    * the server refuses, or one attempted offline, must not throw them away.
+   *
+   * Called a SECOND time, with a new id, when the server will take no more bytes for
+   * the first upload and the file is sent again as a new one: the first id is dead by
+   * then, so a caller that keeps an id keeps the latest.
    */
   onRegistered?: ((uploadId: string) => void) | undefined;
 }
@@ -893,12 +898,13 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
         const opened = await fetchAllPages(
           (page) => listDocumentsApi({ page, limit: DOCUMENT_PAGE_SIZE }),
           vaultKey,
+          () => myGeneration === fetchDocumentsGeneration,
         );
         // A lock, a logout or a newer fetch superseded this run while its pages
         // were in flight. The captured vault key would still decrypt — clearing a
         // key zeroes an exported copy, not the live handle — so without this the
         // just-emptied store would be repopulated with plaintext.
-        if (myGeneration !== fetchDocumentsGeneration) return;
+        if (opened === null || myGeneration !== fetchDocumentsGeneration) return;
         set({
           // A row deleted while these pages were being read is NOT put back. The
           // pages predate the delete, and a generation guard cannot help: a
@@ -939,6 +945,8 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     // the trash was emptied while it was reading.
     const myInvalidation = trashInvalidatedAt;
     inFlightTrashInvalidation = myInvalidation;
+    const stillWanted = (): boolean =>
+      myGeneration === fetchTrashGeneration && myInvalidation === trashInvalidatedAt;
 
     const run = async (): Promise<void> => {
       try {
@@ -953,8 +961,9 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
         const opened = await fetchAllPages(
           (page) => listDocumentTrashApi({ page, limit: DOCUMENT_PAGE_SIZE }),
           vaultKey,
+          stillWanted,
         );
-        if (myGeneration !== fetchTrashGeneration || myInvalidation !== trashInvalidatedAt) return;
+        if (opened === null || !stillWanted()) return;
         // `trashLoaded` is set HERE, in the success path, and never in the
         // `finally` below: the `finally` also runs when the request failed, and a
         // failed read has loaded nothing. `deleteDocument` moves a row into this
@@ -1021,149 +1030,22 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     // clean up.
     const recovery = await loadUploadRecovery();
     if (myGeneration !== mutationGeneration) throw new UploadCancelledError();
-    const vaultKey = getVaultKey();
-
-    const totalBytes = input.source.size;
-    const chunkCount = documentChunkCountFor(totalBytes, DOCUMENT_PLAINTEXT_CHUNK_BYTES);
-    const capturedAt = input.restored?.capturedAt ?? new Date().toISOString();
-
-    // The metadata bounds are checked HERE, before a byte crosses the network,
-    // rather than only inside `encryptMeta` at the very end. A name, a note or a
-    // serialized blob over its bound would otherwise be discovered after the whole
-    // file had been uploaded, and the retry would re-read and re-hash all of it
-    // only to fail the same way — the shape `vaultStore` avoids by running
-    // `assertValidItemData` before it encrypts anything.
-    //
-    // The digest is not known yet, so a placeholder of the right SHAPE stands in
-    // for it. Every SHA-256 is the same length, so the byte budget this checks is
-    // the byte budget the real blob will have. A refusal is the first issue's own
-    // sentence, never a serialized issue list: the upload panel runs the fuller
-    // `uploadRefusal` before it calls this, so this is the backstop for any other
-    // caller.
-    const preflight = documentMetaSchema.safeParse({
-      ...metaShapeFor(input, totalBytes, chunkCount, capturedAt),
-      sha256: PLACEHOLDER_DIGEST,
-    });
-    if (!preflight.success) {
-      throw new DocumentDetailsRefusedError(
-        preflight.error.issues[0]?.message ?? 'These document details cannot be stored.',
-      );
-    }
-
-    const dek = generateDek();
-    const streamSalt = randomBytes(DOCUMENT_STREAM_SALT_BYTES);
-    const noncePrefix = randomBytes(DOCUMENT_NONCE_PREFIX_BYTES);
-
-    let init: { uploadId: string; vaultKeyVersion: number; chunkPlaintextBytes: number };
+    const run = { generation: myGeneration, epoch, user };
     try {
-      // The wrapped key sent HERE is provisional, and the server never reads it
-      // back: the committed row takes its key from the COMPLETION body, and the
-      // staging row's copy is echoed to nobody. It has to be well-formed because
-      // the wire schema requires it, and it cannot be the real one because the real
-      // one is bound to the document id — which is the id this very request mints.
-      // So it is a genuine wrap under a discarded id: indistinguishable from the
-      // real thing on the wire, openable by no one, and revealing nothing.
-      const provisional = await wrapDek(dek, await deriveWrapKey(vaultKey, randomDocumentId()));
-      // Nothing is awaited from here to the send. A request carries whatever session
-      // the auth store holds when it leaves, so one prepared before a lock would open
-      // a transfer in the NEXT session. Nothing exists to abort yet.
-      if (myGeneration !== mutationGeneration) throw new UploadCancelledError();
-      init = payloadOf(
-        await initDocumentUploadApi({
-          ...provisional,
-          streamSalt: bytesToBase64(streamSalt),
-          noncePrefix: bytesToBase64(noncePrefix),
-          declaredPlaintextBytes: totalBytes,
-          declaredChunkCount: chunkCount,
-          ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
-        }),
-        'start the upload',
-      );
+      return await openTransfer(set, input, recovery, run, true);
     } catch (error) {
-      // Nothing was registered, so there is no session to end and no key to zero
-      // but this one. Zeroing here rather than in a `finally` further down keeps
-      // the DEK's lifetime equal to the transfer's, with no window in which a
-      // refused init leaves one resident.
-      zeroDek(dek);
-      // Whatever it failed with, the session it was for is over: cancelled, not failed.
+      if (!(error instanceof recovery.TransferBudgetSpentError)) throw error;
+      // The server will take no more bytes for that upload, so the file is sent again
+      // as a new one, ONCE. The old one is released first and its answer waited for:
+      // until then it holds one of the account's few upload slots and every copy the
+      // storage engine kept of its parts.
+      const released = await fireAbort(error.uploadId, true, epoch);
       if (myGeneration !== mutationGeneration) throw new UploadCancelledError();
-      throw error;
+      if (!released) throw recovery.toStoppedError(error);
     }
-
-    // `init.vaultKeyVersion` is deliberately NOT kept: it is the SERVER's current
-    // generation, which says nothing about the key this session holds, and the
-    // completion needs the one thing it cannot answer. See `completeTransfer`.
-    const { uploadId, chunkPlaintextBytes } = init;
-
-    // A lock, a logout or a teardown landed while this transfer was being opened.
-    // Registering it now would put a live key and a progress row into a store that
-    // has just been emptied, and `clearStore()` has already been past this map — so
-    // the session is ended before it exists rather than after. The server hears of it
-    // only while the sign-in is still the one that opened it: a lock keeps it, and so does
-    // a sign-out until the server has answered.
-    if (myGeneration !== mutationGeneration) {
-      zeroDek(dek);
-      const signedIn = useAuthStore.getState().user === user;
-      fireAbort(uploadId, true, signedIn ? sessionEpoch() : epoch);
-      throw new UploadCancelledError();
-    }
-
-    // The server states the framing it will record, and the client declared a
-    // chunk count derived from its own constant. If the two disagree, every
-    // segment boundary after the first is wrong and the file would be stored
-    // mis-framed, so the transfer stops before a byte is sealed.
-    if (chunkPlaintextBytes !== DOCUMENT_PLAINTEXT_CHUNK_BYTES) {
-      zeroDek(dek);
-      fireAbort(uploadId);
-      throw new Error(
-        'This server frames documents differently from this client; the upload was not started.',
-      );
-    }
-
-    sessions.set(uploadId, {
-      controller: new AbortController(),
-      recovery,
-      wake: null,
-      retrying: false,
-      dek,
-      source: input.source,
-      sourceSize: totalBytes,
-      sliceDigests: [],
-      name: input.name,
-      originalName: input.originalName,
-      restored: input.restored,
-      mime: input.mime,
-      tags: input.tags ?? [],
-      ...(input.note === undefined ? {} : { note: input.note }),
-      ...(input.transform === undefined ? {} : { transform: input.transform }),
-      capturedAt,
-      streamSalt,
-      noncePrefix,
-      chunkCount,
-      chunkPlaintextBytes,
-    });
-    set((state) => ({
-      uploads: {
-        ...state.uploads,
-        [uploadId]: {
-          id: uploadId,
-          fileName: input.name,
-          totalBytes,
-          sentBytes: 0,
-          status: 'uploading',
-        },
-      },
-    }));
-    // The transfer has its row now, so the caller may let go of what it holds. A
-    // callback that throws is the caller's bug and must not strand a registered
-    // transfer with nothing running it.
-    try {
-      input.onRegistered?.(uploadId);
-    } catch (error) {
-      logger.error('An upload registration callback failed', { error });
-    }
-
-    return runTransfer(set, uploadId, new Set<number>());
+    // Nothing is awaited since that check, and the new run is held to the FIRST one's
+    // start: a lock or a sign-out at any point since then ends both.
+    return openTransfer(set, input, recovery, run, false);
   },
 
   retryUpload: async (uploadId: string): Promise<string> => {
@@ -1262,7 +1144,7 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
       // rather than ask for the file to be uploaded a second time.
       return adoptCommittedRow(set, uploadId, plan.row, getVaultKey(), session.controller.signal);
     }
-    return runTransfer(set, uploadId, plan.held);
+    return runTransfer(set, uploadId, plan.held, false);
   },
 
   resumeUploadNow: (uploadId: string): void => {
@@ -1273,7 +1155,7 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
     const session = sessions.get(uploadId);
     if (!session) return;
     session.controller.abort();
-    fireAbort(uploadId);
+    void fireAbort(uploadId);
     endSession(set, uploadId, { zero: true });
   },
 
@@ -1595,7 +1477,7 @@ export const useDocumentsStore = create<DocumentsState>((set, get) => ({
       session.controller.abort();
       zeroDek(session.dek);
       zeroSliceDigests(session);
-      fireAbort(uploadId);
+      void fireAbort(uploadId);
     }
     sessions.clear();
 
@@ -1627,20 +1509,32 @@ type SetState = (
  * and its reserved bytes until it expired a day later. A second failure is left
  * to that expiry; this is a courtesy, never a loop. Nor is it made for an account that
  * has signed out since: the retry stays bound to the session this was first sent in.
+ *
+ * Never rejects. Resolves with whether the upload is certainly gone from the server
+ * (cancelled now, or not there any more), which only `startUpload`'s restart waits for.
  */
-function fireAbort(uploadId: string, retryWhenOnline = true, epoch = sessionEpoch()): void {
-  void abortDocumentUploadApi(uploadId, ABORT_TIMEOUT_MS, epoch).catch((err: unknown) => {
+async function fireAbort(
+  uploadId: string,
+  retryWhenOnline = true,
+  epoch = sessionEpoch(),
+): Promise<boolean> {
+  try {
+    await abortDocumentUploadApi(uploadId, ABORT_TIMEOUT_MS, epoch);
+    return true;
+  } catch (err) {
     logger.warn('Failed to cancel an upload server-side', err);
-    if (retryWhenOnline && isAxiosError(err) && err.response === undefined) {
+    if (!isAxiosError(err)) return false;
+    if (retryWhenOnline && err.response === undefined) {
       window.addEventListener(
         'online',
         () => {
-          fireAbort(uploadId, false, epoch);
+          void fireAbort(uploadId, false, epoch);
         },
         { once: true },
       );
     }
-  });
+    return err.response?.status === 404;
+  }
 }
 
 /**
@@ -1814,11 +1708,15 @@ async function patchDocument(set: SetState, id: string, body: UpdateDocumentInpu
   });
 }
 
-/** Page through a list endpoint, opening every row as it arrives. */
+/**
+ * Page through a list endpoint, opening every row as it arrives. `null` when the walk
+ * stopped being wanted while it waited to ask again for a page the server refused.
+ */
 async function fetchAllPages(
   request: (page: number) => Promise<{ data: PaginatedResponse<DocumentResponse> }>,
   vaultKey: CryptoKey,
-): Promise<{ documents: DecryptedDocument[]; degraded: number; invalid: number }> {
+  stillWanted: () => boolean,
+): Promise<{ documents: DecryptedDocument[]; degraded: number; invalid: number } | null> {
   const documents: DecryptedDocument[] = [];
   let degraded = 0;
   let invalid = 0;
@@ -1826,7 +1724,9 @@ async function fetchAllPages(
   let totalPages = 1;
 
   do {
-    const body = (await request(page)).data;
+    const response = await requestListPage(() => request(page), stillWanted);
+    if (response === null) return null;
+    const body = response.data;
     if (!body.success) throw new Error('Failed to list documents');
     totalPages = Math.min(body.pagination.totalPages, MAX_DOCUMENT_PAGES);
     const opened = await mapWithConcurrency(body.data, DECRYPTION_CONCURRENCY, (raw) =>
@@ -1850,6 +1750,169 @@ async function fetchAllPages(
   return { documents, degraded, invalid };
 }
 
+/** What a start of an upload was made under, so a second run of it is judged by the same. */
+interface UploadRun {
+  readonly generation: number;
+  readonly epoch: number;
+  readonly user: ReturnType<typeof useAuthStore.getState>['user'];
+}
+
+/**
+ * Open one transfer for `input` and run it to its end: {@link DocumentsState.startUpload}
+ * without its one restart. `restartable` is handed to {@link runTransfer}.
+ */
+async function openTransfer(
+  set: SetState,
+  input: StartUploadInput,
+  recovery: UploadRecoveryModule,
+  run: UploadRun,
+  restartable: boolean,
+): Promise<string> {
+  const vaultKey = getVaultKey();
+
+  const totalBytes = input.source.size;
+  const chunkCount = documentChunkCountFor(totalBytes, DOCUMENT_PLAINTEXT_CHUNK_BYTES);
+  const capturedAt = input.restored?.capturedAt ?? new Date().toISOString();
+
+  // The metadata bounds are checked HERE, before a byte crosses the network,
+  // rather than only inside `encryptMeta` at the very end. A name, a note or a
+  // serialized blob over its bound would otherwise be discovered after the whole
+  // file had been uploaded, and the retry would re-read and re-hash all of it
+  // only to fail the same way — the shape `vaultStore` avoids by running
+  // `assertValidItemData` before it encrypts anything.
+  //
+  // The digest is not known yet, so a placeholder of the right SHAPE stands in
+  // for it. Every SHA-256 is the same length, so the byte budget this checks is
+  // the byte budget the real blob will have. A refusal is the first issue's own
+  // sentence, never a serialized issue list: the upload panel runs the fuller
+  // `uploadRefusal` before it calls this, so this is the backstop for any other
+  // caller.
+  const preflight = documentMetaSchema.safeParse({
+    ...metaShapeFor(input, totalBytes, chunkCount, capturedAt),
+    sha256: PLACEHOLDER_DIGEST,
+  });
+  if (!preflight.success) {
+    throw new DocumentDetailsRefusedError(
+      preflight.error.issues[0]?.message ?? 'These document details cannot be stored.',
+    );
+  }
+
+  const dek = generateDek();
+  const streamSalt = randomBytes(DOCUMENT_STREAM_SALT_BYTES);
+  const noncePrefix = randomBytes(DOCUMENT_NONCE_PREFIX_BYTES);
+
+  let init: { uploadId: string; vaultKeyVersion: number; chunkPlaintextBytes: number };
+  try {
+    // The wrapped key sent HERE is provisional, and the server never reads it
+    // back: the committed row takes its key from the COMPLETION body, and the
+    // staging row's copy is echoed to nobody. It has to be well-formed because
+    // the wire schema requires it, and it cannot be the real one because the real
+    // one is bound to the document id — which is the id this very request mints.
+    // So it is a genuine wrap under a discarded id: indistinguishable from the
+    // real thing on the wire, openable by no one, and revealing nothing.
+    const provisional = await wrapDek(dek, await deriveWrapKey(vaultKey, randomDocumentId()));
+    // Nothing is awaited from here to the send. A request carries whatever session
+    // the auth store holds when it leaves, so one prepared before a lock would open
+    // a transfer in the NEXT session. Nothing exists to abort yet.
+    if (run.generation !== mutationGeneration) throw new UploadCancelledError();
+    init = payloadOf(
+      await initDocumentUploadApi({
+        ...provisional,
+        streamSalt: bytesToBase64(streamSalt),
+        noncePrefix: bytesToBase64(noncePrefix),
+        declaredPlaintextBytes: totalBytes,
+        declaredChunkCount: chunkCount,
+        ...(input.folderId === undefined ? {} : { folderId: input.folderId }),
+      }),
+      'start the upload',
+    );
+  } catch (error) {
+    // Nothing was registered, so there is no session to end and no key to zero
+    // but this one. Zeroing here rather than in a `finally` further down keeps
+    // the DEK's lifetime equal to the transfer's, with no window in which a
+    // refused init leaves one resident.
+    zeroDek(dek);
+    // Whatever it failed with, the session it was for is over: cancelled, not failed.
+    if (run.generation !== mutationGeneration) throw new UploadCancelledError();
+    throw error;
+  }
+
+  // `init.vaultKeyVersion` is deliberately NOT kept: it is the SERVER's current
+  // generation, which says nothing about the key this session holds, and the
+  // completion needs the one thing it cannot answer. See `completeTransfer`.
+  const { uploadId, chunkPlaintextBytes } = init;
+
+  // A lock, a logout or a teardown landed while this transfer was being opened.
+  // Registering it now would put a live key and a progress row into a store that
+  // has just been emptied, and `clearStore()` has already been past this map — so
+  // the session is ended before it exists rather than after. The server hears of it
+  // only while the sign-in is still the one that opened it: a lock keeps it, and so does
+  // a sign-out until the server has answered.
+  if (run.generation !== mutationGeneration) {
+    zeroDek(dek);
+    const signedIn = useAuthStore.getState().user === run.user;
+    void fireAbort(uploadId, true, signedIn ? sessionEpoch() : run.epoch);
+    throw new UploadCancelledError();
+  }
+
+  // The server states the framing it will record, and the client declared a
+  // chunk count derived from its own constant. If the two disagree, every
+  // segment boundary after the first is wrong and the file would be stored
+  // mis-framed, so the transfer stops before a byte is sealed.
+  if (chunkPlaintextBytes !== DOCUMENT_PLAINTEXT_CHUNK_BYTES) {
+    zeroDek(dek);
+    void fireAbort(uploadId);
+    throw new Error(
+      'This server frames documents differently from this client; the upload was not started.',
+    );
+  }
+
+  sessions.set(uploadId, {
+    controller: new AbortController(),
+    recovery,
+    wake: null,
+    retrying: false,
+    dek,
+    source: input.source,
+    sourceSize: totalBytes,
+    sliceDigests: [],
+    name: input.name,
+    originalName: input.originalName,
+    restored: input.restored,
+    mime: input.mime,
+    tags: input.tags ?? [],
+    ...(input.note === undefined ? {} : { note: input.note }),
+    ...(input.transform === undefined ? {} : { transform: input.transform }),
+    capturedAt,
+    streamSalt,
+    noncePrefix,
+    chunkCount,
+    chunkPlaintextBytes,
+  });
+  set((state) => ({
+    uploads: {
+      ...state.uploads,
+      [uploadId]: {
+        id: uploadId,
+        fileName: input.name,
+        totalBytes,
+        sentBytes: 0,
+        status: 'uploading',
+      },
+    },
+  }));
+  // The transfer has its row now, so the caller may let go of what it holds. A
+  // callback that throws is the caller's bug and must not strand a registered
+  // transfer with nothing running it.
+  try {
+    input.onRegistered?.(uploadId);
+  } catch (error) {
+    logger.error('An upload registration callback failed', { error });
+  }
+
+  return runTransfer(set, uploadId, new Set<number>(), restartable);
+}
+
 /**
  * Walk the file: hash every slice, seal and send the parts the server does not
  * already hold, then seal the metadata and commit.
@@ -1859,11 +1922,17 @@ async function fetchAllPages(
  * metadata covers the whole file and a resumed transfer must arrive at the same
  * one. Every request goes through the recovery engine, which decides what a
  * failure means (see `services/documents/uploadRecovery.ts`).
+ *
+ * An upload the server will take no more bytes for ends here either way. A
+ * `restartable` one is thrown on as the engine's own error, for `startUpload` to
+ * cancel and start again; any other is cancelled and reported as stopped, because a
+ * resumed upload no longer has the choices the file was added with.
  */
 async function runTransfer(
   set: SetState,
   uploadId: string,
   alreadyHeld: Set<number>,
+  restartable: boolean,
 ): Promise<string> {
   const session = sessions.get(uploadId);
   if (!session) throw new UploadCancelledError();
@@ -1892,7 +1961,7 @@ async function runTransfer(
         // plaintext under segment `index`'s nonce, and skipping a held part would
         // seal a whole-file digest of bytes the server does not hold: the transfer
         // cannot continue either way, so it ends here, key zeroed, row released.
-        fireAbort(uploadId);
+        void fireAbort(uploadId);
         throw new recovery.UnresumableUploadError(new Error(SOURCE_CHANGED_MESSAGE));
       }
       hasher.update(slice);
@@ -1969,6 +2038,12 @@ async function runTransfer(
     if (error instanceof recovery.UnresumableUploadError) {
       endSession(set, uploadId, { zero: true });
       throw new recovery.UploadStoppedError(error.message, error.cause);
+    }
+    if (error instanceof recovery.TransferBudgetSpentError) {
+      endSession(set, uploadId, { zero: true });
+      if (restartable) throw error;
+      void fireAbort(uploadId);
+      throw recovery.toStoppedError(error);
     }
     // RESUMABLE: the entry and the DEK both survive, so the UI can offer a retry
     // that re-sends under the same key (parts the server holds would otherwise

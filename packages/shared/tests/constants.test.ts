@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { findPackageJSON } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
@@ -110,6 +111,10 @@ import {
   MAX_IN_FLIGHT_PART_UPLOADS_PER_USER,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS,
   MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER,
+  MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS,
+  MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER,
+  MAX_IN_FLIGHT_LIST_READS,
+  MAX_IN_FLIGHT_LIST_READS_PER_USER,
   MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND,
   MAX_DOCUMENT_NAME_LENGTH,
   MAX_DOCUMENT_MIME_LENGTH,
@@ -447,6 +452,14 @@ describe('Document-store constants', () => {
     ['MAX_IN_FLIGHT_PART_UPLOADS_PER_USER', MAX_IN_FLIGHT_PART_UPLOADS_PER_USER, 3],
     ['MAX_IN_FLIGHT_LARGE_BODY_REQUESTS', MAX_IN_FLIGHT_LARGE_BODY_REQUESTS, 2],
     ['MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER', MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER, 1],
+    ['MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS', MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS, 12],
+    [
+      'MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER',
+      MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER,
+      3,
+    ],
+    ['MAX_IN_FLIGHT_LIST_READS', MAX_IN_FLIGHT_LIST_READS, 40],
+    ['MAX_IN_FLIGHT_LIST_READS_PER_USER', MAX_IN_FLIGHT_LIST_READS_PER_USER, 8],
     ['MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND', MIN_SUSTAINED_UPLOAD_BYTES_PER_SECOND, 131_072],
     ['MAX_DOCUMENT_NAME_LENGTH', MAX_DOCUMENT_NAME_LENGTH, 255],
     ['MAX_DOCUMENT_MIME_LENGTH', MAX_DOCUMENT_MIME_LENGTH, 255],
@@ -522,6 +535,23 @@ describe('Document-store constants', () => {
     );
     // …and at least one, or no account could ever restore or rotate at all.
     expect(MAX_IN_FLIGHT_LARGE_BODY_REQUESTS_PER_USER).toBeGreaterThanOrEqual(1);
+  });
+
+  it('shares the in-flight account-body budget so one account can never hold all of it', () => {
+    // The same relation again: one account's stalled saves must leave room for another's.
+    expect(MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER).toBeLessThan(
+      MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS,
+    );
+    // …and at least two, so saving a large entry beside a running import is served.
+    expect(MAX_IN_FLIGHT_ACCOUNT_BODY_REQUESTS_PER_USER).toBeGreaterThanOrEqual(2);
+  });
+
+  it('shares the in-flight list-read budget so one account can never hold all of it', () => {
+    // The same relation again: one account's stalled readers must leave room for others.
+    expect(MAX_IN_FLIGHT_LIST_READS_PER_USER).toBeLessThan(MAX_IN_FLIGHT_LIST_READS);
+    // …and at least the four lists one tab reads at once, or the app's own first
+    // load (items, trash, documents, document trash) would refuse itself.
+    expect(MAX_IN_FLIGHT_LIST_READS_PER_USER).toBeGreaterThanOrEqual(4);
   });
 
   it('lets a rotation name every row an account can actually hold, not just the advertised limit', () => {
@@ -1645,7 +1675,7 @@ describe('TRANSFORM_SYNTAXES, transformSyntaxForName and canRepairSyntax', () =>
     // ordering between the three is the property worth pinning rather than the
     // three numbers on their own.
     expect(MAX_PREVIEW_TABLE_COLUMNS).toBe(1_000);
-    expect(MAX_PREVIEW_TABLE_CELLS).toBe(250_000);
+    expect(MAX_PREVIEW_TABLE_CELLS).toBe(100_000);
     // A budget smaller than one full-width row would render no table at all.
     expect(MAX_PREVIEW_TABLE_CELLS).toBeGreaterThan(MAX_PREVIEW_TABLE_COLUMNS);
     // And the product cap has to be the binding one, or it is decoration: the
@@ -1694,13 +1724,12 @@ describe('the hand-pinned tool labels', () => {
   // must name the releases actually installed. The client suite checks this
   // too; it lives here as well because these constants are this package's,
   // and a dependency bump that forgets them should fail where they are defined.
+  // Found the way an import finds it, not by a path: a mutation sandbox can lie below
+  // the directory that holds `node_modules`.
   const installedVersion = (pkg: string): string => {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-    return (
-      JSON.parse(
-        readFileSync(path.join(repoRoot, 'node_modules', pkg, 'package.json'), 'utf-8'),
-      ) as { version: string }
-    ).version;
+    const manifest = findPackageJSON(pkg, import.meta.url);
+    if (manifest === undefined) throw new Error(`${pkg} is not installed`);
+    return (JSON.parse(readFileSync(manifest, 'utf-8')) as { version: string }).version;
   };
 
   it('names the jsonrepair and prettier releases actually installed', () => {

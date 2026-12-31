@@ -290,6 +290,7 @@ beforeEach(async () => {
     isAuthenticated: true,
     isLocked: false,
     accessToken: 'access-token',
+    user: { userId: 'user-1', email: 'owner@example.com' },
     vaultKey,
     mek,
     vaultKeyVersion: 3,
@@ -297,7 +298,13 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  useAuthStore.setState({ vaultKey: null, mek: null, accessToken: null, isAuthenticated: false });
+  useAuthStore.setState({
+    vaultKey: null,
+    mek: null,
+    accessToken: null,
+    user: null,
+    isAuthenticated: false,
+  });
   apiDefaults.adapter = originalApiAdapter;
   axiosDefaults.adapter = originalGlobalAdapter;
   vi.restoreAllMocks();
