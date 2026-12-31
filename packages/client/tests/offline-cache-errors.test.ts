@@ -1110,18 +1110,24 @@ describe('offlineCache — another tab upgrading part-way through an operation',
     const mod = await freshImport();
     await mod.offlineCache.setUser(uniqueUser());
     const transaction = IDBDatabase.prototype.transaction;
-    let calls = 0;
+    const asked: unknown[] = [];
     vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (
       this: IDBDatabase,
       ...args: Parameters<IDBDatabase['transaction']>
     ) {
-      calls += 1;
-      if (calls === 2) throw new DOMException('The connection is closing.', 'InvalidStateError');
+      asked.push(args[0]);
+      // The write of the rows itself. An upgrade opens its own transaction inside the
+      // engine and is not counted here (fake-indexeddb 6.2.9; earlier it was call one).
+      if (asked.length === 1) {
+        throw new DOMException('The connection is closing.', 'InvalidStateError');
+      }
       return transaction.apply(this, args);
     });
 
     const err = asCacheError(mod, await rejection(mod.offlineCache.cacheItems([])));
     expect(err.type).toBe('unknown');
     expect(err.message).toBe('The connection is closing.');
+    // Refused at the rows, so no sync time was asked for either.
+    expect(asked).toEqual(['items']);
   });
 });

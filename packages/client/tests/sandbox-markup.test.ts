@@ -612,6 +612,23 @@ describe('the HTML renderer', () => {
     expect(notices.some((text) => text === HTML_PREVIEW_NOTICE)).toBe(true);
   });
 
+  it.each([
+    ['svg', '<svg><template><p>inside</p></template></svg>'],
+    ['math', '<math><template><p>inside</p></template></math>'],
+  ])('previews a page with a <template> inside <%s>', async (_where, markup) => {
+    // The parser gives such a template no `content`, and hast-util-from-parse5 up to
+    // 8.0.3 read it all the same: the whole page failed instead of being shown.
+    const rendered = await renderHtml(
+      document,
+      bytesOf(`<h1>Before</h1>${markup}<p>After the drawing.</p>`),
+    );
+
+    const article = rendered.querySelector('article');
+    expect(article?.querySelector('h1')?.textContent).toBe('Before');
+    expect(article?.textContent).toContain('After the drawing.');
+    expect(article?.querySelector('svg, math, template')).toBeNull();
+  });
+
   it('shows a page with no markup at all rather than an empty frame', async () => {
     const rendered = await renderHtml(document, bytesOf('just text, no tags'));
     expect(rendered.textContent).toContain('just text, no tags');

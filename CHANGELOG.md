@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - **A password breach check answers 502 instead of 500 when the address of Have I Been Pwned cannot be resolved (server).** Other connection failures were already answered this way. The app shows the same message as before.
 - **A list parameter that is sent both as a value and with nested names (`tags=a&tags[x]=b`) keeps both (server).** The later one used to replace the earlier one silently. The web app never sends one.
 
+### Fixed
+
+- **A stored web page with a `<template>` inside an SVG drawing or a formula is previewed again (client).** The preview failed on such a page and showed nothing of it.
+
 ### Security
 
 - **Repeated request parameters can no longer be hidden from the parameter filter (server).** `hppx` 0.6.0 closes GHSA-9vfc-f38h-32cj, and drops a parameter whose name holds an invisible line separator.
