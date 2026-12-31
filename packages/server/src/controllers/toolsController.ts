@@ -303,8 +303,9 @@ export function setHibpCacheEntry(key: string, entry: HibpCacheEntry): void {
 // full hash, and nothing user-linked is stored. Fail-safe: a cache miss falls
 // through to HIBP, and an HIBP failure with no cache surfaces as a 5xx (single)
 // / errors[] (batch) — never a false "not breached". The single endpoint's
-// status is whatever the error middleware maps the rejection to: a real
-// `AxiosError` with no `.response` becomes 502, a non-axios rejection 500.
+// status is whatever the error middleware maps the rejection to: an axios error
+// passes a known upstream 4xx/5xx status on and is a 502 without one, whatever its
+// `name` (@hiprax/errors 0.9); a non-axios rejection is a 500.
 
 /**
  * What a shared lookup settles with when its CREATOR's fetch budget refused it:

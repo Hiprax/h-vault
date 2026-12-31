@@ -893,8 +893,11 @@ describe('Tools routes', () => {
         .set('Cookie', csrfCookie)
         .send({ hashPrefix: 'ABCDE' });
 
-      expect(res.status).toBe(500);
+      // The failure is upstream, so it is a 502, and never an answer that reads as
+      // "not breached".
+      expect(res.status).toBe(502);
       expect(res.body.success).toBe(false);
+      expect(res.body.data).toBeUndefined();
 
       getSpy.mockRestore();
     });
@@ -916,8 +919,13 @@ describe('Tools routes', () => {
         .set('Cookie', csrfCookie)
         .send({ hashPrefix: 'ABCDE' });
 
-      expect(res.status).toBe(500);
+      // axios gives a connection failure the name of the error it wraps ("Error"), so
+      // it is recognised by `isAxiosError` alone (@hiprax/errors 0.9). Its own text
+      // names the host that could not be resolved, and the message must not.
+      expect(res.status).toBe(502);
       expect(res.body.success).toBe(false);
+      expect(res.body.data).toBeUndefined();
+      expect(res.body.message).toBe('Error communicating with an external service');
 
       getSpy.mockRestore();
     });
@@ -939,8 +947,10 @@ describe('Tools routes', () => {
         .set('Cookie', csrfCookie)
         .send({ hashPrefix: 'ABCDE' });
 
-      expect(res.status).toBe(500);
+      // A known upstream status is passed on.
+      expect(res.status).toBe(429);
       expect(res.body.success).toBe(false);
+      expect(res.body.data).toBeUndefined();
 
       getSpy.mockRestore();
     });

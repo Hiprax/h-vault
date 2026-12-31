@@ -393,12 +393,9 @@ describe('an oversized HIBP response is refused safely', () => {
       .set('Cookie', cookie)
       .send({ hashPrefix: 'ABCDE' });
 
-    // 502, not 500, and measured rather than assumed: `handleCommonErrors`
-    // switches on `err.name`, and a REAL `AxiosError` carrying no `response`
-    // maps to "Error communicating with an external service" / 502. (The
-    // neighbouring HIBP failure tests in `tools.test.ts` assert 500 because
-    // their mocks are plain `Error`s wearing an `isAxiosError` property, so they
-    // fall through to the default branch — those never exercise this mapping.)
+    // 502, not 500, and measured rather than assumed: `handleCommonErrors` maps an
+    // axios error that carries no upstream `response` to "Error communicating with
+    // an external service" / 502.
     expect(res.status).toBe(502);
     expect(res.body.success).toBe(false);
     // THE NEGATIVE THAT MATTERS, asserted independently of which 5xx it is: a
