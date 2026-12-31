@@ -1120,7 +1120,8 @@ without the build, Compose starts the old engine from an image that is still on 
 check out another version, undo the change with `git checkout -- docker/garage.Dockerfile`; if that
 version is 0.24.0 or older, make the change and the build again there.
 
-Releases before 0.10.0 have no document storage and need none of this.
+Releases before 0.10.0 have no document storage and need none of this, until you update from there to
+0.10.0 or later, up to 0.24.0: then make the change above first.
 
 Then switch to the older version:
 
