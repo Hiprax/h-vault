@@ -44,8 +44,8 @@ long-term support branches.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.24.x  | Yes       |
-| < 0.24  | No        |
+| 0.25.x  | Yes       |
+| < 0.25  | No        |
 
 ## Threat model
 

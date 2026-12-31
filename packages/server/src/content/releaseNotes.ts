@@ -2,6 +2,51 @@ import type { ReleaseNote } from '@hvault/shared';
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: '0.25.0',
+    date: '2026-12-31',
+    title: 'Missing web page previews are back, and security updates',
+    summary:
+      'Some saved web pages that showed no preview are displayed again. Behind the scenes, many of the components H-Vault is built from were updated, which closes published security flaws in five of them.',
+    highlights: [
+      {
+        icon: 'file',
+        title: 'Saved web pages that stayed empty',
+        body: 'A saved web page with a hidden template inside a drawing or a formula showed no preview at all. It is displayed again. The stored file itself was never affected.',
+      },
+      {
+        icon: 'server',
+        title: 'Before you go back to an older version',
+        body: 'The document storage now runs on a newer engine. Once it has opened your files, an older engine must not be used on them. Before you go back to 0.24.0 or older, read Roll back in the README: it shows how to keep the newer engine.',
+        audience: 'administrators',
+      },
+    ],
+    changes: [
+      {
+        kind: 'fixed',
+        text: 'The preview of a saved web page no longer fails when a drawing or a formula in the page contains a hidden template.',
+      },
+      {
+        kind: 'security',
+        text: 'Many of the components H-Vault is built from were updated. Five of those the server uses had published security flaws, which the newer versions close.',
+      },
+      {
+        kind: 'fixed',
+        text: 'On a server that runs in a local time zone, for example under PM2, every hourly job was left out once on the night the clocks go back, automatic backups due in that hour included. They now run every hour. The Docker images were not affected.',
+        audience: 'administrators',
+      },
+      {
+        kind: 'changed',
+        text: 'BREACH_SEED_REFRESH_CRON no longer accepts a range past the end of its field, such as 0-60/7. The refresh of the breached-password list is then switched off, with a warning in the log. Minutes go from 0 to 59.',
+        audience: 'administrators',
+      },
+      {
+        kind: 'changed',
+        text: 'If you call the check for a single breached password from a script of your own, it now answers 502 instead of 500 when the address of Have I Been Pwned cannot be found.',
+        audience: 'administrators',
+      },
+    ],
+  },
+  {
     version: '0.24.0',
     date: '2026-12-31',
     title: 'Older vault keys refused, sessions that end for good and a steadier viewer',

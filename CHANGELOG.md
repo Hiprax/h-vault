@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-31
+
 ### Changed
 
 - **Behaviour change: the document storage engine moves from Garage 2.3 to 2.6, and does not go back (deployment).** Garage's developers rule out opening its storage with an older release once 2.5 or newer has opened it. Save the database and the document storage before you update. To return to 0.24.0 or older afterwards, read "Roll back" in the README first. Stored documents and unfinished uploads are kept.
@@ -17,7 +19,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
-- **Scheduled jobs no longer skip an hour on the night the clocks go back (server).** This concerned a server whose process runs in a local time zone, for example under PM2: the hourly maintenance was left out once. The Docker images run in UTC and were not affected.
+- **Scheduled jobs no longer skip an hour on the night the clocks go back (server).** This concerned a server whose process runs in a local time zone, for example under PM2: each hourly job was left out once, the maintenance, the document cleanup and the automatic backups due in that hour. The Docker images run in UTC and were not affected.
 - **A stored web page with a `<template>` inside an SVG drawing or a formula is previewed again (client).** The preview failed on such a page and showed nothing of it.
 
 ### Security
@@ -1331,7 +1333,8 @@ First public release.
 - Progressive Web App with offline read access via IndexedDB, dark/light/system themes, keyboard shortcuts, virtualized lists and WAI-ARIA-conformant components.
 - Local CI pipeline (`npm run ci`) running eleven gates — including container builds with Trivy scanning and CodeQL — from the `pre-push` hook.
 
-[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/Hiprax/h-vault/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/Hiprax/h-vault/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/Hiprax/h-vault/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/Hiprax/h-vault/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/Hiprax/h-vault/compare/v0.23.0...v0.23.1
