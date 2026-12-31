@@ -141,7 +141,34 @@ describe('hermeticGitEnv', () => {
     expect(base['HVAULT_DIFF_BASE']).toBe('f'.repeat(40));
   });
 
-  it('keeps every other variable, adds only its two overrides, and leaves the base untouched', () => {
+  it('names the author and the committer itself, so git never asks the OS account who it is', () => {
+    // An account without a display name (a hosted CI runner's) has no name to give:
+    // every git command that needs one then ends with "Committer identity unknown".
+    const { repo, base } = hostileWorld();
+    base['GIT_AUTHOR_NAME'] = 'inherited';
+    base['GIT_COMMITTER_EMAIL'] = 'inherited@example.test';
+    const env = hermeticGitEnv(base);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo, env });
+    // git refuses to guess here, which is what an account without a name amounts to.
+    execFileSync('git', ['config', 'user.useConfigOnly', 'true'], { cwd: repo, env });
+
+    // The premise: without the identity, this repository cannot be committed to.
+    const nameless = Object.fromEntries(
+      Object.entries(env).filter(([key]) => !/^GIT_(AUTHOR|COMMITTER)_/.test(key)),
+    );
+    expect(git(repo, nameless, 'commit', '-q', '--allow-empty', '-m', 'x').status).toBe(128);
+
+    const committed = git(repo, env, 'commit', '-q', '--allow-empty', '-m', 'x');
+    expect({ status: committed.status, stderr: committed.stderr }).toEqual({
+      status: 0,
+      stderr: '',
+    });
+    expect(git(repo, env, 'log', '-1', '--format=%an <%ae>|%cn <%ce>').stdout.trim()).toBe(
+      'Fixture <fixture@example.invalid>|Fixture <fixture@example.invalid>',
+    );
+  });
+
+  it('keeps every other variable, adds only its own overrides, and leaves the base untouched', () => {
     const { base } = hostileWorld({ gitDir: true });
     const before = { ...base };
     const env = hermeticGitEnv(base);
@@ -153,7 +180,14 @@ describe('hermeticGitEnv', () => {
       Object.keys(env)
         .filter((key) => key.startsWith('GIT_'))
         .sort(),
-    ).toEqual(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']);
+    ).toEqual([
+      'GIT_AUTHOR_EMAIL',
+      'GIT_AUTHOR_NAME',
+      'GIT_COMMITTER_EMAIL',
+      'GIT_COMMITTER_NAME',
+      'GIT_CONFIG_GLOBAL',
+      'GIT_CONFIG_NOSYSTEM',
+    ]);
     expect(env['GIT_CONFIG_GLOBAL']).toBe('/dev/null');
     expect(env['GIT_CONFIG_NOSYSTEM']).toBe('1');
     // Negative: the caller's environment is not mutated (a copy is returned).

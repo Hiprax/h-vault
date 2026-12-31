@@ -21,6 +21,12 @@
  * a foreign repository must clear; and `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
  * carry a parent's `git -c` settings past any file-level isolation.
  *
+ * The author and the committer are named here, for a reason the hiding creates: with
+ * no configuration left, git takes the name of the operating system account, and an
+ * account without one (a hosted CI runner's) makes every command that needs an
+ * identity fail, `git merge --no-commit` included. These variables also win over a
+ * `git -c user.name=...` or a repository's own `user.name`.
+ *
  * `HVAULT_DIFF_BASE` is dropped for the same reason as the location variables: it
  * names a commit of the REAL repository. `npm run ci` is run with it when a whole
  * branch is judged, and a per-change gate that a test starts in a throwaway
@@ -45,6 +51,10 @@ export function hermeticGitEnv(base = process.env) {
     ),
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   };
 }
 
