@@ -800,7 +800,7 @@ elsewhere in this document as closed.
   default, the import page takes files of up to 8 MB. A backup has no such difference.
 - **Closing the browser does not remove the offline copy.** The browser keeps a copy of the encrypted
   entries for reading without a connection. A lock and a sign-out clear it; closing the browser
-  does not, nor does the lock screen that a reload shows. It then stays until the same account signs in there again, or the site's data is cleared:
+  does not, nor does the lock screen that a reload shows. It then stays until the same account signs in or out there, or the site's data is cleared:
   another account's sign-in leaves it. Names and contents in it are encrypted; the rest of each row,
   such as tags, types and dates, is not. On a computer that is not yours, sign out before you close
   the browser.
@@ -2473,7 +2473,9 @@ devices via clipboard sync. H-Vault reduces the exposure window but cannot elimi
   the internet. That shuts out other machines, not the host: on an ordinary Docker installation any
   process on the host can connect to a container's address, `internal: true` or not, and what stops
   it there are the credentials both services require. With rootless Docker the host has no route to
-  them.
+  them. In the other direction, a container on an ordinary installation can reach the services of the
+  host that listen on all its addresses, or on that network's own, unless the host's firewall stops
+  it.
 - Secrets reach only the containers that use them. The application gets the root `.env`; the
   index-building one-shot, which runs the stack's largest image (its whole development toolchain),
   gets only the database URI, the pool sizes, the three retention settings and the mode, never a
@@ -2650,7 +2652,8 @@ test suite holds these parts of the bound: it sits on the internal network only,
 port; every capability is dropped and `no-new-privileges` is set; and it has a read-only root
 filesystem. The remaining part is the document store's design rather than the stack's: it holds
 nothing but ciphertext, sealed in the browser. Within the internal network it can still connect to the
-database and the application like any process there, so a compromise of it is a foothold on that
+database and the application like any process there, and to services of the host that listen where
+that network reaches them, so a compromise of it is a foothold on that
 network; using its root on the host would take a container-runtime escape, and where Docker runs
 rootless, the container's root is an unprivileged account on the host. It is not closed by
 default because the volumes an existing deployment's engine wrote are owned by root, and an engine

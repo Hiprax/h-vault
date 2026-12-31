@@ -546,7 +546,7 @@ services:
       MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?MONGO_APP_PASSWORD is required}
       HOME: /tmp
     networks:
-      # `data` only — it talks to MongoDB and nothing else, and has no route out.
+      # `data` only — it talks to MongoDB and nothing else, and has no route to the internet.
       - data
     depends_on:
       hvault-db:
@@ -922,11 +922,13 @@ services:
 #          the GitHub release check).
 #          Nginx never joins `data`, so it cannot reach MongoDB.
 #   data — app/bootstrap <-> MongoDB, and app <-> the object storage engine.
-#          `internal: true` denies this tier any route to the internet, so neither
-#          the database nor the storage engine can be reached from another machine
-#          or reach out itself. It does not shut out the host: unless Docker runs
-#          rootless, any process there can connect to a container's address, and
-#          only the credentials both services ask for stop it.
+#          `internal: true` denies this tier any route to the internet, so no other
+#          machine can reach the database or the storage engine, or be reached by
+#          them. It does not shut out the host: unless Docker runs rootless, any
+#          process there can connect to a container's address, and only the
+#          credentials both services ask for stop it. A container can in turn reach
+#          host services that listen on all addresses or on this network's gateway
+#          address, unless Docker runs rootless or the host's firewall stops it.
 #
 # The subnets are PINNED rather than auto-allocated. Docker hands an unpinned
 # bridge the next free block in its default pool, so the stack's addresses depend

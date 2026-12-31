@@ -759,11 +759,13 @@ flowchart TD
 ```
 
 `data` is an **internal** network: no published port, and no route to the internet. Nginx is not
-on it at all, and neither the database nor the object storage can be reached from another machine
-or reach out of the stack. **The host itself is not kept out.** On an ordinary Docker installation
-any process on the host, under any account, can open a connection to a container's address, on an
-internal network too, and what stops it there are the credentials that both of them ask for. With
+on it at all, and no other machine can reach the database or the object storage, or be reached by
+them. **The host itself is not kept out.** On an ordinary Docker installation any process on the
+host, under any account, can open a connection to a container's address, on an internal network too,
+and what stops it there are the credentials that both of them ask for. With
 [rootless Docker](https://docs.docker.com/engine/security/rootless/) the host has no route to them.
+The other way round, a container on an ordinary installation can reach the services of the host that
+listen on all its addresses, or on that network's own, unless the host's firewall stops it.
 
 The storage engine is [Garage](https://garagehq.deuxfleurs.fr) (AGPL-3.0), pinned by digest and
 running as a separate container — one static binary, about 6 MiB idle. `docker compose up` brings
@@ -1744,7 +1746,7 @@ start** rather than run misconfigured.
 | `HVAULT_STACK_NAME`    | `hvault`          | Namespaces the project, containers, networks and volumes                                                                                           |
 | `HVAULT_VERSION`       | `0.23.2`          | The release whose published images the stack pulls, and the tag a source build gets. Keep it equal to the checked-out release                      |
 | `HVAULT_EDGE_SUBNET`   | `172.31.240.0/24` | Nginx ↔ app, plus the app's egress                                                                                                                 |
-| `HVAULT_DATA_SUBNET`   | `172.31.241.0/24` | App ↔ MongoDB and the object storage. Internal: no published port, no route out                                                                    |
+| `HVAULT_DATA_SUBNET`   | `172.31.241.0/24` | App ↔ MongoDB and the object storage. Internal: no published port, no route to the internet                                                        |
 | `TRUST_PROXY_HOPS`     | `2`               | Becomes the app's `TRUST_PROXY`. Must match reality exactly                                                                                        |
 | `MONGO_ROOT_USERNAME`  | `hvault`          | Created on the database's first boot only. Held by `hvault-db` and `hvault-db-init` only                                                           |
 | `MONGO_ROOT_PASSWORD`  | — (**required**)  | Ships empty; the stack refuses to start without it. Must be URL-safe                                                                               |
